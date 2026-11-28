@@ -1,3 +1,4 @@
+from app.api.v1.endpoints.webhooks import resend_inbound_webhook
 import time
 import traceback
 from collections import defaultdict
@@ -10,6 +11,7 @@ from app.core.config import settings
 from app.core.database import get_database, init_db_indexes
 from app.core.ws import ws_manager
 from app.api.v1.api import api_router
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -31,12 +33,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json",
     lifespan=lifespan,
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None
 )
 
 # CORS Configuration
-configured_origins = list(settings.CORS_ORIGINS) if isinstance(settings.CORS_ORIGINS, list) else [settings.CORS_ORIGINS]
+configured_origins = list(settings.CORS_ORIGINS) if isinstance(
+    settings.CORS_ORIGINS, list) else [settings.CORS_ORIGINS]
 for origin in [
     "https://ametheus.games",
     "https://www.ametheus.games",
@@ -74,6 +79,7 @@ EXEMPT_PATHS = {
     f"{settings.API_V1_STR}/openapi.json",
 }
 
+
 @app.middleware("http")
 async def rate_limit_and_logging_middleware(request: Request, call_next):
     path = request.url.path
@@ -92,7 +98,8 @@ async def rate_limit_and_logging_middleware(request: Request, call_next):
             client_ip = request.client.host if request.client else "unknown"
 
         now = time.time()
-        timestamps = [ts for ts in _ip_request_timestamps[client_ip] if now - ts < RATE_LIMIT_WINDOW]
+        timestamps = [ts for ts in _ip_request_timestamps[client_ip]
+                      if now - ts < RATE_LIMIT_WINDOW]
         if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
             return JSONResponse(
                 status_code=429,
@@ -108,8 +115,10 @@ async def rate_limit_and_logging_middleware(request: Request, call_next):
     start_time = time.perf_counter()
     response = await call_next(request)
     duration_ms = (time.perf_counter() - start_time) * 1000
-    print(f"[AMETHEUS HTTP] {request.method} {path} -> {response.status_code} ({duration_ms:.1f}ms)")
+    print(
+        f"[AMETHEUS HTTP] {request.method} {path} -> {response.status_code} ({duration_ms:.1f}ms)")
     return response
+
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
@@ -126,12 +135,13 @@ async def global_exception_handler(request: Request, exc: Exception):
 app.include_router(api_router, prefix=settings.API_V1_STR)
 
 # Top-level webhook alias for Resend Inbound endpoint
-from app.api.v1.endpoints.webhooks import resend_inbound_webhook
+
 
 @app.post("/api/webhooks/resend/inbound")
 async def api_webhooks_resend_inbound_alias(request: Request):
     db = get_database()
     return await resend_inbound_webhook(request, db)
+
 
 @app.get("/")
 async def root():
@@ -143,9 +153,11 @@ async def root():
         "docs": "/docs",
     }
 
+
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "service": "ametheus-backend", "database": "mongodb"}
+
 
 @app.get("/health/db")
 async def db_health():
@@ -170,6 +182,7 @@ async def db_health():
         }
     except Exception as e:
         return {"status": "error", "error": str(e), "trace": traceback.format_exc()}
+
 
 @app.post("/health/seed")
 async def trigger_seed():
