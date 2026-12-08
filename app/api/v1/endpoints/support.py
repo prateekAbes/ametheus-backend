@@ -166,6 +166,75 @@ def _clean_ticket_doc(doc: dict) -> dict:
     return item
 
 
+def _archived_filter_clause(is_archived: bool) -> dict:
+    """Builds a consistent MongoDB filter for archived vs active support tickets."""
+    if is_archived:
+        return {
+            "$or": [
+                {"is_archived": True},
+                {"is_archived": "true"},
+                {"is_archived": "True"},
+                {"is_archived": 1},
+                {"status": "ARCHIVED"},
+            ]
+        }
+    return {
+        "$and": [
+            {"is_archived": {"$nin": [True, "true", "True", 1]}},
+            {"status": {"$ne": "ARCHIVED"}},
+        ]
+    }
+
+
+def _combine_and_clauses(clauses: List[dict]) -> dict:
+    """Combines multiple MongoDB filter conditions without overwriting $or keys."""
+    if not clauses:
+        return {}
+    if len(clauses) == 1:
+        return clauses[0]
+    return {"$and": clauses}
+
+
+async def _hydrate_ticket_docs(db: AsyncIOMotorDatabase, docs: List[dict]) -> List[dict]:
+    """
+    Cleans ticket documents and merges any standalone messages (with attachments)
+    from db.support_messages so conversation history is preserved in list and detail views.
+    """
+    if not docs:
+        return []
+
+    ticket_ids = []
+    for d in docs:
+        tid = d.get("ticket_id") or d.get("id") or (str(d["_id"]) if d.get("_id") is not None else None)
+        if tid:
+            ticket_ids.append(str(tid))
+
+    msgs_by_tid: dict[str, List[dict]] = {}
+    if ticket_ids:
+        cursor = db.support_messages.find({"ticket_id": {"$in": ticket_ids}}).sort("created_at", 1)
+        db_msgs = await cursor.to_list(length=2000)
+        for m in db_msgs:
+            m_tid = str(m.get("ticket_id") or "")
+            if m_tid:
+                msgs_by_tid.setdefault(m_tid, []).append(m)
+
+    cleaned_list: List[dict] = []
+    for doc in docs:
+        cleaned = _clean_ticket_doc(doc)
+        clean_tid = cleaned.get("ticket_id") or cleaned.get("id", "")
+        standalone = msgs_by_tid.get(clean_tid, [])
+        if standalone:
+            existing_ids = {m["id"] for m in cleaned.get("messages", [])}
+            for m in standalone:
+                m_id = str(m.get("id") or m.get("_id") or "")
+                if m_id and m_id not in existing_ids:
+                    cleaned.setdefault("messages", []).append(_clean_message_dict(m, clean_tid))
+                    existing_ids.add(m_id)
+            cleaned["messages"].sort(key=lambda x: str(x.get("created_at", "")))
+        cleaned_list.append(cleaned)
+    return cleaned_list
+
+
 @router.get("/settings", response_model=SupportSettingsResponse)
 async def get_support_settings():
     """Returns the currently configured support destination email from server environment."""
@@ -450,19 +519,31 @@ async def create_support_ticket(
 @router.get("/my-tickets", response_model=List[SupportTicketResponse])
 @router.get("/tickets/my", response_model=List[SupportTicketResponse])
 async def list_my_support_tickets(
+    is_archived: Optional[bool] = Query(False),
+    limit: int = Query(50, ge=1, le=200),
+    skip: int = Query(0, ge=0),
     current_user: User = Depends(get_current_user),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    query = {
-        "$or": [
-            {"user_id": current_user.id},
-            {"email": current_user.email.lower() if current_user.email else "---"},
-        ],
-        "is_archived": {"$ne": True},
-    }
-    cursor = db.support_tickets.find(query).sort("created_at", -1).limit(50)
-    docs = await cursor.to_list(length=50)
-    return [SupportTicketResponse(**_clean_ticket_doc(d)) for d in docs]
+    """Retrieves support tickets owned by the authenticated user (active or archived)."""
+    ownership_or = [{"user_id": current_user.id}]
+    if current_user.clerk_user_id and current_user.clerk_user_id != current_user.id:
+        ownership_or.append({"user_id": current_user.clerk_user_id})
+    if current_user.email:
+        ownership_or.append({"email": current_user.email.strip().lower()})
+
+    conditions: List[dict] = [
+        {"$or": ownership_or},
+        {"is_dummy": {"$ne": True}},
+    ]
+    if is_archived is not None:
+        conditions.append(_archived_filter_clause(bool(is_archived)))
+
+    query = _combine_and_clauses(conditions)
+    cursor = db.support_tickets.find(query).sort([("created_at", -1), ("_id", -1)]).skip(skip).limit(limit)
+    docs = await cursor.to_list(length=limit)
+    hydrated = await _hydrate_ticket_docs(db, docs)
+    return [SupportTicketResponse(**d) for d in hydrated]
 
 
 @router.get("/tickets", response_model=SupportTicketListResponse)
@@ -477,43 +558,40 @@ async def list_support_tickets(
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     """Admin endpoint to retrieve and search support tickets with status and category filtering."""
-    query: dict = {}
-    if is_archived:
-        query["$or"] = [
-            {"is_archived": True},
-            {"is_archived": "true"},
-            {"is_archived": "True"},
-            {"status": "ARCHIVED"},
-        ]
-    else:
-        query["is_archived"] = {"$nin": [True, "true", "True"]}
-        query["status"] = {"$ne": "ARCHIVED"}
+    conditions: List[dict] = [
+        {"is_dummy": {"$ne": True}},
+        _archived_filter_clause(is_archived),
+    ]
 
     if status_filter and status_filter.upper() != "ALL":
         st = status_filter.upper()
         if st == "RESOLVED_CLOSED":
-            query["status"] = {"$in": ["RESOLVED", "CLOSED"]}
+            conditions.append({"status": {"$in": ["RESOLVED", "CLOSED"]}})
         else:
-            query["status"] = st
+            conditions.append({"status": st})
 
     if category and category.upper() != "ALL":
-        query["category"] = category.upper()
+        conditions.append({"category": category.upper()})
 
-    if search:
+    if search and search.strip():
         search_rgx = {"$regex": re.escape(search.strip()), "$options": "i"}
-        query["$or"] = [
-            {"ticket_id": search_rgx},
-            {"id": search_rgx},
-            {"name": search_rgx},
-            {"email": search_rgx},
-            {"description": search_rgx},
-        ]
+        conditions.append({
+            "$or": [
+                {"ticket_id": search_rgx},
+                {"id": search_rgx},
+                {"name": search_rgx},
+                {"email": search_rgx},
+                {"category": search_rgx},
+                {"description": search_rgx},
+            ]
+        })
 
+    query = _combine_and_clauses(conditions)
     total = await db.support_tickets.count_documents(query)
-    cursor = db.support_tickets.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    cursor = db.support_tickets.find(query).sort([("created_at", -1), ("_id", -1)]).skip(skip).limit(limit)
     docs = await cursor.to_list(length=limit)
 
-    tickets = [_clean_ticket_doc(d) for d in docs]
+    tickets = await _hydrate_ticket_docs(db, docs)
     return SupportTicketListResponse(tickets=tickets, total=total)
 
 
@@ -523,20 +601,12 @@ async def get_support_ticket_counts(
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     """Returns real-time totals of active (non-archived) vs archived support tickets."""
-    active_count = await db.support_tickets.count_documents({
-        "is_archived": {"$nin": [True, "true", "True"]},
-        "status": {"$ne": "ARCHIVED"},
-        "is_dummy": {"$ne": True},
-    })
-    archived_count = await db.support_tickets.count_documents({
-        "$or": [
-            {"is_archived": True},
-            {"is_archived": "true"},
-            {"is_archived": "True"},
-            {"status": "ARCHIVED"},
-        ],
-        "is_dummy": {"$ne": True},
-    })
+    active_count = await db.support_tickets.count_documents(
+        _combine_and_clauses([{"is_dummy": {"$ne": True}}, _archived_filter_clause(False)])
+    )
+    archived_count = await db.support_tickets.count_documents(
+        _combine_and_clauses([{"is_dummy": {"$ne": True}}, _archived_filter_clause(True)])
+    )
     return {
         "active": active_count,
         "archived": archived_count,
@@ -679,6 +749,10 @@ async def update_support_ticket(
             update_fields["status"] = st_upper
             if st_upper in ("RESOLVED", "CLOSED"):
                 update_fields["resolved_at"] = now_iso
+            elif st_upper == "ARCHIVED":
+                update_fields["is_archived"] = True
+                update_fields["archived_at"] = doc.get("archived_at") or now_iso
+                update_fields["archived_by"] = doc.get("archived_by") or actor_name
 
             status_log = SupportLogEntry(
                 ticket_id=doc.get("ticket_id", ticket_id),
@@ -725,34 +799,27 @@ async def get_users_with_support_tickets(
     User-centric 1st-level organization:
     Groups all tickets by user, reporting ticket counts, active statuses, and latest ticket activity.
     """
-    if is_archived:
-        match_query = {
-            "$or": [
-                {"is_archived": True},
-                {"is_archived": "true"},
-                {"is_archived": "True"},
-                {"status": "ARCHIVED"},
-            ],
-            "is_dummy": {"$ne": True},
-        }
-    else:
-        match_query = {
-            "is_archived": {"$nin": [True, "true", "True"]},
-            "status": {"$ne": "ARCHIVED"},
-            "is_dummy": {"$ne": True},
-        }
-    if search:
+    conditions: List[dict] = [
+        {"is_dummy": {"$ne": True}},
+        _archived_filter_clause(is_archived),
+    ]
+    if search and search.strip():
         search_rgx = {"$regex": re.escape(search.strip()), "$options": "i"}
-        match_query["$or"] = [
-            {"email": search_rgx},
-            {"name": search_rgx},
-            {"ticket_id": search_rgx},
-            {"description": search_rgx},
-        ]
+        conditions.append({
+            "$or": [
+                {"email": search_rgx},
+                {"name": search_rgx},
+                {"ticket_id": search_rgx},
+                {"id": search_rgx},
+                {"category": search_rgx},
+                {"description": search_rgx},
+            ]
+        })
+    match_query = _combine_and_clauses(conditions)
 
     pipeline = [
         {"$match": match_query},
-        {"$sort": {"created_at": -1}},
+        {"$sort": {"created_at": -1, "_id": -1}},
         {
             "$group": {
                 "_id": {"$ifNull": ["$email", "$user_id"]},
@@ -769,12 +836,12 @@ async def get_users_with_support_tickets(
                 "tickets": {"$push": "$$ROOT"},
             }
         },
-        {"$sort": {"open_tickets": -1, "latest_activity": -1}},
+        {"$sort": {"open_tickets": -1, "latest_activity": -1, "_id": 1}},
     ]
 
     results = await db.support_tickets.aggregate(pipeline).to_list(100)
     for r in results:
-        r["tickets"] = [_clean_ticket_doc(t) for t in r.get("tickets", [])]
+        r["tickets"] = await _hydrate_ticket_docs(db, r.get("tickets", []))
         user_id = r.get("user_id")
         email = r.get("email")
         u_doc = None
@@ -1050,21 +1117,4 @@ async def retry_support_ticket_email(
     updated_doc = await db.support_tickets.find_one({"_id": doc["_id"]})
     return SupportTicketResponse(**_clean_ticket_doc(updated_doc))
 
-
-
-@router.get("/my-tickets", response_model=List[SupportTicketResponse])
-async def get_my_support_tickets(
-    current_user: User = Depends(get_current_user),
-    db: AsyncIOMotorDatabase = Depends(get_db),
-):
-    """Retrieves tickets created by the authenticated user."""
-    query = {
-        "$or": [
-            {"user_id": current_user.id},
-            {"email": current_user.email.lower() if current_user.email else None},
-        ]
-    }
-    cursor = db.support_tickets.find(query).sort("created_at", -1)
-    docs = await cursor.to_list(length=50)
-    return [SupportTicketResponse(**_clean_ticket_doc(d)) for d in docs]
 

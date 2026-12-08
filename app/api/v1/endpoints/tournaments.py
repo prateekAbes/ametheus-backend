@@ -162,10 +162,12 @@ async def list_tournaments(
         reg_count = await db.tournament_registrations.count_documents({
             "$or": [{"tournament_id": tid}, {"tournament_id": t.get("slug")}],
             "payment_status": {"$in": ["PAID", "FREE"]},
+            "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
         })
         reserved_count = await db.tournament_registrations.count_documents({
             "$or": [{"tournament_id": tid}, {"tournament_id": t.get("slug")}],
             "payment_status": {"$in": ["PENDING", "PENDING_VERIFICATION"]},
+            "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
         })
         max_teams_val = int(t.get("max_teams", 16))
         avail_slots = max(0, max_teams_val - reg_count - reserved_count)
@@ -246,7 +248,15 @@ async def list_tournaments(
                 part_mode = "SQUAD"
         else:
             norm_p = str(raw_p_mode).upper().strip()
-            part_mode = norm_p if norm_p in {"SOLO", "DUO", "SQUAD"} else "SQUAD"
+            part_mode = norm_p if norm_p in {"SOLO", "DUO", "TRIO", "SQUAD", "TEAM"} else str(raw_p_mode).strip()
+
+        raw_comp_struct = (
+            t.get("competition_structure")
+            or (t.get("match_format") if not re.match(r"^(bo|best\s*of\s*)[1235]$", str(t.get("match_format") or "").strip(), re.I) else None)
+            or t.get("tournament_type")
+            or t.get("match_structure")
+            or t.get("format")
+        )
 
         cap_label = "Max Players" if part_mode == "SOLO" else "Max Teams"
         comp_unit = "Players" if is_solo else ("Duos" if part_mode == "DUO" else ("Squads" if norm_structure == "BATTLE_ROYALE" or calc_min_size == 4 else "Teams"))
@@ -288,6 +298,7 @@ async def list_tournaments(
                 room_capacity=t.get("room_capacity"),
                 rank_requirement=t.get("rank_requirement", "Open to All Ranks"),
                 format="Battle Royale" if norm_structure == "BATTLE_ROYALE" else ("Round Robin" if norm_structure == "ROUND_ROBIN" else "Knockout"),
+                competition_structure=raw_comp_struct,
                 tournament_type="Battle Royale" if norm_structure == "BATTLE_ROYALE" else ("Round Robin" if norm_structure == "ROUND_ROBIN" else "Knockout"),
                 match_format="Battle Royale" if norm_structure == "BATTLE_ROYALE" else ("Round Robin" if norm_structure == "ROUND_ROBIN" else "Knockout"),
                 series_format="BO3" if "3" in str(t.get("series_format") or "") or "3" in str(t.get("match_format") or "") else "BO1",
@@ -497,10 +508,12 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
     reg_count = await db.tournament_registrations.count_documents({
         "$or": [{"tournament_id": tid}, {"tournament_id": t.get("slug")}],
         "payment_status": {"$in": ["PAID", "FREE"]},
+        "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
     })
     reserved_count = await db.tournament_registrations.count_documents({
         "$or": [{"tournament_id": tid}, {"tournament_id": t.get("slug")}],
         "payment_status": {"$in": ["PENDING", "PENDING_VERIFICATION"]},
+        "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
     })
     max_teams_val = int(t.get("max_teams", 16))
     avail_slots = max(0, max_teams_val - reg_count - reserved_count)
@@ -551,7 +564,15 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
             part_mode = "SQUAD"
     else:
         norm_p = str(raw_p_mode).upper().strip()
-        part_mode = norm_p if norm_p in {"SOLO", "DUO", "SQUAD"} else "SQUAD"
+        part_mode = norm_p if norm_p in {"SOLO", "DUO", "TRIO", "SQUAD", "TEAM"} else str(raw_p_mode).strip()
+
+    raw_comp_struct = (
+        t.get("competition_structure")
+        or (t.get("match_format") if not re.match(r"^(bo|best\s*of\s*)[1235]$", str(t.get("match_format") or "").strip(), re.I) else None)
+        or t.get("tournament_type")
+        or t.get("match_structure")
+        or t.get("format")
+    )
 
     cap_label = "Max Players" if part_mode == "SOLO" else "Max Teams"
     comp_unit = "Players" if is_solo else ("Duos" if part_mode == "DUO" else ("Squads" if norm_structure == "BATTLE_ROYALE" or min_team_size == 4 else "Teams"))
@@ -624,6 +645,7 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
     reg_cursor = db.tournament_registrations.find({
         "$or": [{"tournament_id": tid}, {"tournament_id": t.get("slug")}],
         "payment_status": {"$in": ["PAID", "FREE"]},
+        "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
     })
     registrations = await reg_cursor.to_list(length=100)
     for reg in registrations:
@@ -637,6 +659,7 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
                     "name": team_doc.get("name", "Team"),
                     "captain": cap_user.get("username", "Captain") if cap_user else "Captain",
                     "members": members_handles,
+                    "logo_url": team_doc.get("logo_url"),
                 })
         elif reg.get("player_id"):
             p_user = await db.users.find_one({"$or": [{"_id": reg["player_id"]}, {"id": reg["player_id"]}]})
@@ -646,6 +669,7 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
                 "name": p_name,
                 "captain": p_name,
                 "members": [p_name],
+                "avatar_url": p_user.get("avatar_url") if p_user else None,
             })
 
     # Check for live matches belonging to this tournament
@@ -716,6 +740,7 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
         max_team_size=max_team_size,
         rank_requirement=t.get("rank_requirement", "Open to All Ranks"),
         format="Battle Royale" if norm_structure == "BATTLE_ROYALE" else ("Round Robin" if norm_structure == "ROUND_ROBIN" else "Knockout"),
+        competition_structure=raw_comp_struct,
         tournament_type="Battle Royale" if norm_structure == "BATTLE_ROYALE" else ("Round Robin" if norm_structure == "ROUND_ROBIN" else "Knockout"),
         match_format="Battle Royale" if norm_structure == "BATTLE_ROYALE" else ("Round Robin" if norm_structure == "ROUND_ROBIN" else "Knockout"),
         series_format="BO3" if "3" in str(t.get("series_format") or "") or "3" in str(t.get("match_format") or "") else "BO1",

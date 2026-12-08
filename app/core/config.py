@@ -57,7 +57,7 @@ class Settings(BaseSettings):
 
     NOREPLY_EMAIL: str = "noreply@ametheus.games"
     NOREPLY_EMAIL_NAME: str = "Ametheus"
-    NOREPLY_REPLY_TO: str = "support@ametheus.games"
+    NOREPLY_REPLY_TO: str = "support.inbound@ametheus.games"
 
     OFFICIAL_EMAIL: str = "official@ametheus.games"
     OFFICIAL_EMAIL_NAME: str = "Ametheus"

@@ -84,26 +84,26 @@ def build_archive_query(section: str, payload: ArchiveFilterRequest, for_active:
     If for_active=True, targets only non-archived records.
     If for_active=False, targets archived records.
     """
-    query: Dict[str, Any] = {}
+    and_conditions: List[Dict[str, Any]] = [{"is_dummy": {"$ne": True}}]
     if section == "support_tickets":
         if for_active:
-            query["is_archived"] = {"$nin": [True, "true", "True"]}
-            query["status"] = {"$ne": "ARCHIVED"}
+            and_conditions.append({"is_archived": {"$nin": [True, "true", "True", 1]}})
+            and_conditions.append({"status": {"$ne": "ARCHIVED"}})
         else:
-            query["$or"] = [
-                {"is_archived": True},
-                {"is_archived": "true"},
-                {"is_archived": "True"},
-                {"status": "ARCHIVED"},
-            ]
+            and_conditions.append({
+                "$or": [
+                    {"is_archived": True},
+                    {"is_archived": "true"},
+                    {"is_archived": "True"},
+                    {"is_archived": 1},
+                    {"status": "ARCHIVED"},
+                ]
+            })
     else:
         if for_active:
-            query["is_archived"] = {"$ne": True}
+            and_conditions.append({"is_archived": {"$ne": True}})
         else:
-            query["is_archived"] = True
-
-    # Exclude synthetic dummy records
-    query["is_dummy"] = {"$ne": True}
+            and_conditions.append({"is_archived": True})
 
     # Specific Target IDs
     if payload.target_ids and len(payload.target_ids) > 0:
@@ -116,53 +116,53 @@ def build_archive_query(section: str, payload: ArchiveFilterRequest, for_active:
                 id_clauses.append({"ticket_id": tid_s})
             if ObjectId.is_valid(tid_s):
                 id_clauses.append({"_id": ObjectId(tid_s)})
-        query["$or"] = id_clauses
-        return query
+        and_conditions.append({"$or": id_clauses})
+        return {"$and": and_conditions}
 
     # Status filter
     if payload.statuses and len(payload.statuses) > 0:
-        query["status"] = {"$in": [s.upper() for s in payload.statuses]}
+        and_conditions.append({"status": {"$in": [s.upper() for s in payload.statuses]}})
     elif payload.status and payload.status.upper() != "ALL":
         st = payload.status.upper()
         if st == "RESOLVED_CLOSED":
-            query["status"] = {"$in": ["RESOLVED", "CLOSED"]}
+            and_conditions.append({"status": {"$in": ["RESOLVED", "CLOSED"]}})
         else:
-            query["status"] = st
+            and_conditions.append({"status": st})
 
     # Category filter
     if payload.category and payload.category.upper() != "ALL":
-        query["category"] = payload.category.upper()
+        and_conditions.append({"category": payload.category.upper()})
 
     # Txn type (Wallet)
     if payload.txn_type and payload.txn_type.upper() != "ALL":
-        query["txn_type"] = payload.txn_type.upper()
+        and_conditions.append({"txn_type": payload.txn_type.upper()})
 
     # Payment type
     if payload.payment_type and payload.payment_type.upper() != "ALL":
-        query["payment_type"] = payload.payment_type.upper()
+        and_conditions.append({"payment_type": payload.payment_type.upper()})
 
     # Direction (Credit / Debit for Wallet)
     if payload.direction and payload.direction.upper() != "ALL":
         d_upper = payload.direction.upper()
         if d_upper == "CREDIT":
-            query["amount_paise"] = {"$gt": 0}
+            and_conditions.append({"amount_paise": {"$gt": 0}})
         elif d_upper == "DEBIT":
-            query["amount_paise"] = {"$lt": 0}
+            and_conditions.append({"amount_paise": {"$lt": 0}})
 
     # Action / Operator for Audit logs
     if payload.action and payload.action.upper() != "ALL":
-        query["action"] = payload.action.upper()
+        and_conditions.append({"action": payload.action.upper()})
     if payload.operator and payload.operator.strip():
-        query["operator"] = {"$regex": re.escape(payload.operator.strip()), "$options": "i"}
+        and_conditions.append({"operator": {"$regex": re.escape(payload.operator.strip()), "$options": "i"}})
 
     # User filter
     if payload.user_id and payload.user_id.strip():
         u = payload.user_id.strip()
-        query["$or"] = [{"user_id": u}, {"user_name": {"$regex": re.escape(u), "$options": "i"}}]
+        and_conditions.append({"$or": [{"user_id": u}, {"user_name": {"$regex": re.escape(u), "$options": "i"}}]})
 
     # Read status for Notifications
     if payload.is_read is not None:
-        query["is_read"] = payload.is_read
+        and_conditions.append({"is_read": payload.is_read})
 
     # Date filters (supports both Datetime and ISO String in Mongo)
     before_dt: Optional[datetime] = None
@@ -184,53 +184,46 @@ def build_archive_query(section: str, payload: ArchiveFilterRequest, for_active:
     if payload.date_to:
         to_dt = _parse_iso_or_date(payload.date_to)
 
-    date_conditions = []
     if before_dt:
-        date_conditions.append({
+        and_conditions.append({
             "$or": [
                 {"created_at": {"$lte": before_dt}},
                 {"created_at": {"$lte": before_dt.isoformat()}},
             ]
         })
     if from_dt:
-        date_conditions.append({
+        and_conditions.append({
             "$or": [
                 {"created_at": {"$gte": from_dt}},
                 {"created_at": {"$gte": from_dt.isoformat()}},
             ]
         })
     if to_dt:
-        date_conditions.append({
+        and_conditions.append({
             "$or": [
                 {"created_at": {"$lte": to_dt}},
                 {"created_at": {"$lte": to_dt.isoformat()}},
             ]
         })
 
-    if date_conditions:
-        if "$and" in query:
-            query["$and"].extend(date_conditions)
-        else:
-            query["$and"] = date_conditions
-
     # Text search
     if payload.search and payload.search.strip():
         s = payload.search.strip()
         rgx = {"$regex": re.escape(s), "$options": "i"}
         if section == "payments":
-            query["$or"] = [{"utr": rgx}, {"id": rgx}, {"_id": rgx}, {"user_id": rgx}, {"game_name": rgx}]
+            and_conditions.append({"$or": [{"utr": rgx}, {"id": rgx}, {"_id": rgx}, {"user_id": rgx}, {"game_name": rgx}]})
         elif section == "wallet_ledger":
-            query["$or"] = [{"reference_id": rgx}, {"description": rgx}, {"user_id": rgx}, {"id": rgx}]
+            and_conditions.append({"$or": [{"reference_id": rgx}, {"description": rgx}, {"user_id": rgx}, {"id": rgx}]})
         elif section == "audit_logs":
-            query["$or"] = [{"operator": rgx}, {"action": rgx}, {"target": rgx}, {"details": rgx}]
+            and_conditions.append({"$or": [{"operator": rgx}, {"action": rgx}, {"target": rgx}, {"details": rgx}]})
         elif section == "support_tickets":
-            query["$or"] = [{"ticket_id": rgx}, {"name": rgx}, {"email": rgx}, {"description": rgx}]
+            and_conditions.append({"$or": [{"ticket_id": rgx}, {"name": rgx}, {"email": rgx}, {"description": rgx}]})
         elif section == "notifications":
-            query["$or"] = [{"title": rgx}, {"message": rgx}, {"user_id": rgx}]
+            and_conditions.append({"$or": [{"title": rgx}, {"message": rgx}, {"user_id": rgx}]})
         elif section == "payouts":
-            query["$or"] = [{"user_id": rgx}, {"user_name": rgx}, {"upi_id": rgx}, {"outgoing_utr": rgx}]
+            and_conditions.append({"$or": [{"user_id": rgx}, {"user_name": rgx}, {"upi_id": rgx}, {"outgoing_utr": rgx}]})
 
-    return query
+    return {"$and": and_conditions} if len(and_conditions) > 1 else and_conditions[0]
 
 async def preview_archive(
     db: AsyncIOMotorDatabase,
@@ -423,6 +416,7 @@ async def unarchive_bulk_records(
                         {"is_archived": True},
                         {"is_archived": "true"},
                         {"is_archived": "True"},
+                        {"is_archived": 1},
                         {"status": "ARCHIVED"},
                     ]
                 },
@@ -438,9 +432,19 @@ async def unarchive_bulk_records(
                 "is_archived": False,
                 "unarchived_at": now_iso,
                 "unarchived_by": admin_username,
-            }
+            },
+            "$unset": {
+                "archived_at": "",
+                "archived_by": "",
+                "archive_reason": "",
+            },
         },
     )
+    if section == "support_tickets":
+        await db[cfg["collection"]].update_many(
+            {"$and": [{"$or": id_clauses}, {"status": "ARCHIVED"}]},
+            {"$set": {"status": "OPEN"}},
+        )
 
     restored_count = res.modified_count
     await record_audit_log(

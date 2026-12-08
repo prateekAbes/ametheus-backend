@@ -124,7 +124,7 @@ async def test_a_support_ticket_confirmation(client, mock_db, captured_emails):
     - Create a ticket via user path (POST /api/v1/support/tickets)
     - Verify outbound confirmation email:
       - From: noreply@ametheus.games
-      - Reply-To: support@ametheus.games
+      - Reply-To: support.inbound@ametheus.games
     """
     payload = {
         "name": "Jordan Player",
@@ -146,7 +146,7 @@ async def test_a_support_ticket_confirmation(client, mock_db, captured_emails):
     # Verification:
     assert conf["identity_key"] == "noreply"
     assert conf["from_email"] == "noreply@ametheus.games"
-    assert conf["reply_to"] == "support@ametheus.games"
+    assert conf["reply_to"] == "support.inbound@ametheus.games"
     assert "jordan@example.com" in conf["to_email"]
 
 
@@ -300,7 +300,7 @@ async def test_d_platform_notifications_and_alerts(captured_emails):
     - Dispatch platform notification, security alert, and match roster notification.
     - Verify:
       - From: noreply@ametheus.games
-      - Reply-To: support@ametheus.games
+      - Reply-To: support.inbound@ametheus.games
     """
     captured_emails.clear()
 
@@ -343,7 +343,7 @@ async def test_d_platform_notifications_and_alerts(captured_emails):
     for call in captured_emails:
         assert call["identity_key"] == "noreply"
         assert call["from_email"] == "noreply@ametheus.games"
-        assert call["reply_to"] == "support@ametheus.games"
+        assert call["reply_to"] == "support.inbound@ametheus.games"
 
 
 # =========================================================================
@@ -431,7 +431,7 @@ async def test_f_smtp_diagnostic_tester(captured_emails):
 
     prod_conf = resolve_email_identity(EmailType.SUPPORT_TICKET_CONFIRMATION)
     assert prod_conf["from_email"] == "noreply@ametheus.games"
-    assert prod_conf["reply_to"] == "support@ametheus.games"
+    assert prod_conf["reply_to"] == "support.inbound@ametheus.games"
 
 
 # =========================================================================

@@ -69,7 +69,7 @@ def resolve_email_identity(
         }
 
     # 2. Support Ticket Confirmation (automated confirmation to user)
-    # From: noreply@ametheus.games, Reply-To: support@ametheus.games
+    # From: noreply@ametheus.games, Reply-To: support.inbound@ametheus.games
     elif type_str == EmailType.SUPPORT_TICKET_CONFIRMATION.value:
         return {
             "email_type": EmailType.SUPPORT_TICKET_CONFIRMATION.value,
@@ -101,7 +101,7 @@ def resolve_email_identity(
         }
 
     # 4. User Platform Notifications & System alerts
-    # From: noreply@ametheus.games, Reply-To: support@ametheus.games
+    # From: noreply@ametheus.games, Reply-To: support.inbound@ametheus.games
     elif type_str in (
         EmailType.USER_PLATFORM_NOTIFICATION.value,
         EmailType.SECURITY_LOGIN_ALERT.value,
@@ -960,7 +960,7 @@ async def send_ticket_confirmation_email(ticket: dict, db: Optional[AsyncIOMotor
     """
     Sends automated confirmation receipt email to the user using EmailType.SUPPORT_TICKET_CONFIRMATION:
     - From: noreply@ametheus.games
-    - Reply-To: support@ametheus.games
+    - Reply-To: support.inbound@ametheus.games
     Uses the unified Ametheus email template system.
     """
     recipient = (ticket.get("email") or "").strip().lower()
@@ -1030,7 +1030,7 @@ async def send_notification_email(
     Sends an automated tournament/match/wallet/platform notification email to the user.
     EmailType: USER_PLATFORM_NOTIFICATION
     - From: noreply@ametheus.games
-    - Reply-To: support@ametheus.games
+    - Reply-To: support.inbound@ametheus.games
     """
     to_email_clean = (recipient or "").strip().lower()
     if not to_email_clean or "@" not in to_email_clean:
@@ -1071,7 +1071,7 @@ async def send_security_alert_email(
     Dispatches a high-priority security notification email when a sign-in is detected from a new/unrecognized IP.
     EmailType: SECURITY_LOGIN_ALERT
     - From: noreply@ametheus.games
-    - Reply-To: support@ametheus.games
+    - Reply-To: support.inbound@ametheus.games
     """
     to_email_clean = (to_email or "").strip().lower()
     if not to_email_clean or "@" not in to_email_clean:
@@ -1161,7 +1161,7 @@ async def send_match_roster_notification_email(
     Sends a branded, mobile-responsive match roster notification email to a Team Leader.
     EmailType: MATCH_ROSTER_SCHEDULE
     - From: noreply@ametheus.games
-    - Reply-To: support@ametheus.games
+    - Reply-To: support.inbound@ametheus.games
     """
     to_email_clean = (to_email or "").strip().lower()
     if not to_email_clean or "@" not in to_email_clean:
