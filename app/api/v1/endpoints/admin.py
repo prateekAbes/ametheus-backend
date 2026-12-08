@@ -547,18 +547,37 @@ async def set_user_role(
     )
     return {"status": "success", "message": f"User {user_doc['username']} role updated to {payload.role}"}
 
+def _format_user_inr_balance(u: dict) -> str:
+    """Formats a user's INR balance safely even if MongoDB fields are null or non-numeric."""
+    import math
+    paise = u.get("inr_balance_paise")
+    if paise is not None:
+        try:
+            val = float(str(paise))
+            if not math.isnan(val) and not math.isinf(val):
+                return str(round(val / 100, 2))
+        except (TypeError, ValueError):
+            pass
+    raw_bal = u.get("inr_balance")
+    if raw_bal is None or str(raw_bal).strip() == "":
+        return "0"
+    return str(raw_bal)
+
+
 @router.get("/users")
 async def list_platform_users(
     search: Optional[str] = None,
+    limit: int = Query(100, ge=1, le=500),
+    skip: int = Query(0, ge=0),
     admin_user: User = Depends(require_organizer),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     """
-    List platform users with search support for admin/organizer dashboards and notification dispatcher.
+    List platform users with search and pagination support for admin/organizer dashboards.
     """
     query: dict[str, Any] = {}
     if search and search.strip():
-        term = search.strip()
+        term = re.escape(search.strip())
         query = {
             "$or": [
                 {"username": {"$regex": term, "$options": "i"}},
@@ -566,21 +585,23 @@ async def list_platform_users(
                 {"display_name": {"$regex": term, "$options": "i"}},
             ]
         }
-    cursor = db.users.find(query).sort("created_at", -1)
-    users = await cursor.to_list(length=100)
-    return [
-        {
-            "id": str(u.get("_id", u.get("id"))),
+    cursor = db.users.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    users = await cursor.to_list(length=limit)
+    result = []
+    for u in users:
+        ca = u.get("created_at")
+        created_at_str = ca.isoformat() if hasattr(ca, "isoformat") else str(ca or "")
+        result.append({
+            "id": str(u.get("_id") or u.get("id") or ""),
             "clerk_user_id": u.get("clerk_user_id"),
-            "username": u.get("username", "user"),
+            "username": u.get("username") or u.get("display_name") or "user",
             "display_name": u.get("display_name"),
-            "email": u.get("email", ""),
-            "role": u.get("role", "PLAYER"),
-            "inr_balance": str(round(u.get("inr_balance_paise", 0) / 100, 2)) if "inr_balance_paise" in u else str(u.get("inr_balance", "0")),
-            "created_at": str(u.get("created_at")),
-        }
-        for u in users
-    ]
+            "email": u.get("email") or "",
+            "role": u.get("role") or "PLAYER",
+            "inr_balance": _format_user_inr_balance(u),
+            "created_at": created_at_str,
+        })
+    return result
 
 @router.get("/users/{user_id}/wallet-summary")
 async def get_user_wallet_summary(

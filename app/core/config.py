@@ -158,8 +158,17 @@ class Settings(BaseSettings):
     @classmethod
     def assemble_cors_origins(cls, v: Union[str, List[str]]) -> List[str]:
         if isinstance(v, str):
-            return [i.strip() for i in v.split(",") if i.strip()]
-        return v
+            raw = v.strip()
+            if raw.startswith("["):
+                try:
+                    import json
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, list):
+                        return [str(i).strip().rstrip("/") for i in parsed if str(i).strip()]
+                except Exception:
+                    pass
+            return [i.strip().strip("'\"").rstrip("/") for i in raw.split(",") if i.strip()]
+        return [str(i).strip().rstrip("/") for i in v if str(i).strip()]
 
 
 settings = Settings()

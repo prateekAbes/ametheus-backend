@@ -1,4 +1,5 @@
 from app.api.v1.endpoints.webhooks import resend_inbound_webhook
+import re
 import time
 import traceback
 from collections import defaultdict
@@ -40,8 +41,18 @@ app = FastAPI(
 )
 
 # CORS Configuration
-configured_origins = list(settings.CORS_ORIGINS) if isinstance(
-    settings.CORS_ORIGINS, list) else [settings.CORS_ORIGINS]
+CORS_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$|^https://.*\.vercel\.app$|^https://(www\.)?ametheus\.games$"
+_CORS_ORIGIN_RE = re.compile(CORS_ORIGIN_REGEX)
+
+configured_origins = [
+    str(o).strip().rstrip("/")
+    for o in (
+        list(settings.CORS_ORIGINS)
+        if isinstance(settings.CORS_ORIGINS, list)
+        else [settings.CORS_ORIGINS]
+    )
+    if str(o).strip()
+]
 for origin in [
     "https://ametheus.games",
     "https://www.ametheus.games",
@@ -54,16 +65,16 @@ for origin in [
     if origin not in configured_origins:
         configured_origins.append(origin)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=configured_origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$|^https://.*\.vercel\.app$|^https://(www\.)?ametheus\.games$",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Rate Limiting & Request Logging Middleware
+def is_allowed_cors_origin(origin: str | None) -> bool:
+    if not origin:
+        return False
+    clean = origin.strip().rstrip("/")
+    return clean in configured_origins or bool(_CORS_ORIGIN_RE.match(clean))
+
+
+# Rate Limiting & Request Logging Middleware (registered BEFORE CORSMiddleware so
+# Starlette executes CORSMiddleware as the outermost user middleware)
 RATE_LIMIT_WINDOW = 60.0  # seconds
 RATE_LIMIT_MAX_REQUESTS = 300
 _ip_request_timestamps: dict[str, list[float]] = defaultdict(list)
@@ -89,8 +100,13 @@ async def rate_limit_and_logging_middleware(request: Request, call_next):
     if "/.git" in lower_path or "/.env" in lower_path or lower_path.endswith((".git", ".env", ".yaml", ".yml")):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
-    # Rate Limiting Check (exempt health, docs, openapi, and WebSocket paths)
-    if path not in EXEMPT_PATHS and not path.startswith("/ws/") and not path.startswith(f"{settings.API_V1_STR}/ws/"):
+    # Rate Limiting Check (exempt health, docs, openapi, OPTIONS preflight, and WebSocket paths)
+    if (
+        request.method != "OPTIONS"
+        and path not in EXEMPT_PATHS
+        and not path.startswith("/ws/")
+        and not path.startswith(f"{settings.API_V1_STR}/ws/")
+    ):
         forwarded_for = request.headers.get("x-forwarded-for")
         if forwarded_for:
             client_ip = forwarded_for.split(",")[0].strip()
@@ -120,12 +136,33 @@ async def rate_limit_and_logging_middleware(request: Request, call_next):
     return response
 
 
+# Register CORSMiddleware AFTER http middlewares so it wraps outermost around
+# all route responses, middleware early returns, and OPTIONS preflight requests.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=configured_origins,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     error_trace = traceback.format_exc()
     print(f"[AMETHEUS Error]: {error_trace}")
+    headers = {}
+    origin = request.headers.get("origin")
+    if is_allowed_cors_origin(origin):
+        headers = {
+            "Access-Control-Allow-Origin": origin.strip().rstrip("/"),
+            "Access-Control-Allow-Credentials": "true",
+            "Vary": "Origin",
+        }
     return JSONResponse(
         status_code=500,
+        headers=headers,
         content={
             "detail": str(exc),
             "type": type(exc).__name__,

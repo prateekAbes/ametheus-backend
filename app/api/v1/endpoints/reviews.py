@@ -24,7 +24,7 @@ def sanitize_review_text(text: str) -> str:
     return cleaned.strip()
 
 def serialize_review_doc(doc: dict) -> ReviewResponse:
-    rid = str(doc.get("_id", doc.get("id")))
+    rid = str(doc.get("_id") or doc.get("id") or "")
     created_at_str = None
     ca = doc.get("created_at")
     if isinstance(ca, datetime):
@@ -32,17 +32,26 @@ def serialize_review_doc(doc: dict) -> ReviewResponse:
     elif ca:
         created_at_str = str(ca)
 
+    raw_rating = doc.get("rating")
+    try:
+        parsed_rating = int(raw_rating) if raw_rating is not None else 5
+    except (TypeError, ValueError):
+        parsed_rating = 5
+
+    raw_verified = doc.get("is_verified")
+    is_verified = True if raw_verified is None else bool(raw_verified)
+
     return ReviewResponse(
         id=rid,
-        user_id=str(doc.get("user_id", "")),
-        user_name=doc.get("user_name", "Player"),
+        user_id=str(doc.get("user_id") or ""),
+        user_name=str(doc.get("user_name") or "Player"),
         avatar_url=doc.get("avatar_url"),
-        rating=int(doc.get("rating", 5)),
-        review_text=doc.get("review_text", ""),
-        category=doc.get("category", "PLATFORM"),
-        status=doc.get("status", "PENDING"),
-        is_verified=bool(doc.get("is_verified", True)),
-        is_featured=bool(doc.get("is_featured", False)),
+        rating=parsed_rating,
+        review_text=str(doc.get("review_text") or ""),
+        category=str(doc.get("category") or "PLATFORM"),
+        status=str(doc.get("status") or "PENDING"),
+        is_verified=is_verified,
+        is_featured=bool(doc.get("is_featured") or False),
         admin_notes=doc.get("admin_notes"),
         created_at=created_at_str,
     )
@@ -51,28 +60,36 @@ async def populate_review_usernames(db: AsyncIOMotorDatabase, docs: List[dict]) 
     if not docs:
         return []
 
+    from bson import ObjectId
+
     # Extract all unique user_ids
     user_ids = list({str(d.get("user_id")) for d in docs if d.get("user_id") and d.get("user_id") != "guest_player"})
+    object_ids = []
+    for uid in user_ids:
+        try:
+            if ObjectId.is_valid(uid):
+                object_ids.append(ObjectId(uid))
+        except Exception:
+            pass
+
     user_map: Dict[str, dict] = {}
     if user_ids:
-        query = {
-            "$or": [
-                {"_id": {"$in": user_ids}},
-                {"id": {"$in": user_ids}},
-                {"clerk_user_id": {"$in": user_ids}},
-            ]
-        }
-        cursor = db.users.find(query)
+        or_clauses = [
+            {"_id": {"$in": user_ids}},
+            {"id": {"$in": user_ids}},
+            {"clerk_user_id": {"$in": user_ids}},
+        ]
+        if object_ids:
+            or_clauses.append({"_id": {"$in": object_ids}})
+        cursor = db.users.find({"$or": or_clauses})
         matched_users = await cursor.to_list(length=1000)
         for u in matched_users:
-            uname = u.get("username") or u.get("display_name")
-            if uname:
-                if u.get("_id"):
-                    user_map[str(u["_id"])] = u
-                if u.get("id"):
-                    user_map[str(u["id"])] = u
-                if u.get("clerk_user_id"):
-                    user_map[str(u["clerk_user_id"])] = u
+            if u.get("_id"):
+                user_map[str(u["_id"])] = u
+            if u.get("id"):
+                user_map[str(u["id"])] = u
+            if u.get("clerk_user_id"):
+                user_map[str(u["clerk_user_id"])] = u
 
     results: List[ReviewResponse] = []
     for d in docs:
@@ -225,22 +242,25 @@ async def submit_review(
 async def list_admin_reviews(
     status_filter: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
+    limit: int = Query(200, ge=1, le=500),
+    skip: int = Query(0, ge=0),
     admin_user: User = Depends(require_organizer),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    await seed_reviews_if_needed(db)
+    await cleanup_legacy_seed_reviews(db)
     query: Dict[str, any] = {}
     if status_filter and status_filter.upper() != "ALL":
         query["status"] = status_filter.upper()
-    if search:
+    if search and search.strip():
+        escaped = re.escape(search.strip())
         query["$or"] = [
-            {"user_name": {"$regex": search, "$options": "i"}},
-            {"review_text": {"$regex": search, "$options": "i"}},
-            {"category": {"$regex": search, "$options": "i"}},
+            {"user_name": {"$regex": escaped, "$options": "i"}},
+            {"review_text": {"$regex": escaped, "$options": "i"}},
+            {"category": {"$regex": escaped, "$options": "i"}},
         ]
 
-    cursor = db.reviews.find(query).sort("created_at", -1)
-    docs = await cursor.to_list(length=200)
+    cursor = db.reviews.find(query).sort("created_at", -1).skip(skip).limit(limit)
+    docs = await cursor.to_list(length=limit)
     return await populate_review_usernames(db, docs)
 
 @admin_router.patch("/{id}/status", response_model=ReviewResponse)
