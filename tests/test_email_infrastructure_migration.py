@@ -30,13 +30,16 @@ def mock_db():
 
 
 @pytest.mark.asyncio
-async def test_migration_identity_configurations():
-    """Verify that all 3 sender identities adhere strictly to the migration requirements."""
+async def test_migration_identity_configurations(monkeypatch):
+    """Verify that all 3 sender identities adhere strictly to centralized Reply-To env routing."""
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+
     # 1. Automated / No-Reply
     noreply_cfg = get_identity_config("noreply")
     assert noreply_cfg["email"] == "noreply@ametheus.games"
     assert noreply_cfg["name"] == "Ametheus"
-    assert noreply_cfg["reply_to"] == ""
+    assert noreply_cfg["reply_to"] == "support.inbound@ametheus.games"
     assert noreply_cfg["host"] == "smtp-relay.brevo.com"
     assert noreply_cfg["port"] == 587
 
@@ -44,7 +47,7 @@ async def test_migration_identity_configurations():
     support_cfg = get_identity_config("support")
     assert support_cfg["email"] == "support@ametheus.games"
     assert support_cfg["name"] == "Ametheus Support"
-    assert support_cfg["reply_to"] == "support@ametheus.games"
+    assert support_cfg["reply_to"] == "support.inbound@ametheus.games"
     assert support_cfg["host"] == "smtp-relay.brevo.com"
     assert support_cfg["port"] == 587
 
@@ -54,19 +57,21 @@ async def test_migration_identity_configurations():
     assert official_cfg["name"] == "Ametheus"
     assert official_cfg["host"] == "smtp-relay.brevo.com"
     assert official_cfg["port"] == 587
-    # When OFFICIAL_REPLY_TO is not set in env, reply_to is empty string
-    assert official_cfg["reply_to"] == (settings.OFFICIAL_REPLY_TO or "")
+    assert official_cfg["reply_to"] == "support@ametheus.games"
 
 
 @pytest.mark.asyncio
 async def test_migration_outbound_headers_and_centralized_abstractions(monkeypatch):
     """
     Test 1, 2, 3: Verify outbound delivery headers:
-    - noreply: From noreply@ametheus.games, no Reply-To header
-    - support: From support@ametheus.games, Reply-To support@inbound.ametheus.games
-    - official: From official@ametheus.games, Reply-To empty or OFFICIAL_REPLY_TO
+    - noreply: From noreply@ametheus.games, Reply-To INBOUND_REPLY_TO_EMAIL
+    - support: From support@ametheus.games, Reply-To INBOUND_REPLY_TO_EMAIL
+    - official: From official@ametheus.games, Reply-To OFFICIAL_REPLY_TO_EMAIL
     """
     import app.services.email_service as email_srv
+
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
 
     captured_smtp = []
 
@@ -96,7 +101,7 @@ async def test_migration_outbound_headers_and_centralized_abstractions(monkeypat
     call = captured_smtp[0]
     assert call["identity_key"] == "noreply"
     assert call["to_email"] == "player@example.com"
-    assert call["reply_to"] is None or call["reply_to"] == ""
+    assert call["reply_to"] == "support.inbound@ametheus.games"
 
     # Test alias sendSystemEmail
     captured_smtp.clear()
@@ -108,6 +113,7 @@ async def test_migration_outbound_headers_and_centralized_abstractions(monkeypat
     )
     assert ok is True
     assert captured_smtp[0]["identity_key"] == "noreply"
+    assert captured_smtp[0]["reply_to"] == "support.inbound@ametheus.games"
 
     # 2. Support email (send_support_email / sendSupportEmail)
     captured_smtp.clear()
@@ -122,7 +128,7 @@ async def test_migration_outbound_headers_and_centralized_abstractions(monkeypat
     call = captured_smtp[0]
     assert call["identity_key"] == "support"
     assert call["to_email"] == "contender@example.com"
-    assert call["reply_to"] == settings.SUPPORT_EMAIL.strip()
+    assert call["reply_to"] == "support.inbound@ametheus.games"
 
     # Test dict-based invocation: sendSupportEmail({"to": ..., "subject": ..., "html": ...})
     captured_smtp.clear()
@@ -133,7 +139,7 @@ async def test_migration_outbound_headers_and_centralized_abstractions(monkeypat
     })
     assert ok is True
     assert captured_smtp[0]["identity_key"] == "support"
-    assert captured_smtp[0]["reply_to"] == settings.SUPPORT_EMAIL.strip()
+    assert captured_smtp[0]["reply_to"] == "support.inbound@ametheus.games"
 
     # 3. Support threaded reply
     captured_smtp.clear()
@@ -149,7 +155,7 @@ async def test_migration_outbound_headers_and_centralized_abstractions(monkeypat
     assert len(captured_smtp) == 1
     call = captured_smtp[0]
     assert call["identity_key"] == "support"
-    assert call["reply_to"] == settings.SUPPORT_REPLY_TO.strip()
+    assert call["reply_to"] == "support.inbound@ametheus.games"
     assert call["in_reply_to"] == "<ORIGINAL-MSGID@ametheus.games>"
     assert call["references"] == "<ORIGINAL-MSGID@ametheus.games>"
 
@@ -166,11 +172,14 @@ async def test_migration_outbound_headers_and_centralized_abstractions(monkeypat
     call = captured_smtp[0]
     assert call["identity_key"] == "official"
     assert call["to_email"] == "partner@organization.com"
+    assert call["reply_to"] == "support@ametheus.games"
 
 
 @pytest.mark.asyncio
-async def test_resend_inbound_duplicate_webhook_idempotency(mock_db):
+async def test_resend_inbound_duplicate_webhook_idempotency(mock_db, monkeypatch):
     """Test 4: Verify duplicate inbound webhook event does not create duplicate support messages."""
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
     msg_id = "<UNIQUE-INBOUND-MSG-001@mail.example.com>"
     payload = {
         "from": "user@example.com",

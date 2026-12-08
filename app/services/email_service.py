@@ -20,6 +20,36 @@ from app.schemas.email_settings import (
 
 logger = logging.getLogger("ametheus.email")
 
+_EMAIL_ADDRESS_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _require_configured_email(setting_name: str) -> str:
+    """
+    Resolves a required email setting from environment-backed configuration.
+    Raises RuntimeError with a clear message (never exposing secrets or falling back to hardcoded addresses).
+    """
+    raw = getattr(settings, setting_name, None)
+    val = raw.strip() if isinstance(raw, str) else ""
+    if not val:
+        raise RuntimeError(
+            f"Missing required email configuration: {setting_name} environment variable is not set."
+        )
+    if not _EMAIL_ADDRESS_RE.match(val):
+        raise RuntimeError(
+            f"Invalid email configuration: {setting_name} must be a valid email address."
+        )
+    return val
+
+
+def get_inbound_reply_to() -> str:
+    """Returns the shared Reply-To address for ALL Support and No-Reply emails."""
+    return _require_configured_email("INBOUND_REPLY_TO_EMAIL")
+
+
+def get_official_reply_to() -> str:
+    """Returns the dedicated Reply-To address for Official emails."""
+    return _require_configured_email("OFFICIAL_REPLY_TO_EMAIL")
+
 
 class EmailType(str, Enum):
     SUPPORT_TICKET_CONFIRMATION = "SUPPORT_TICKET_CONFIRMATION"
@@ -52,7 +82,7 @@ def resolve_email_identity(
 
     # 1. PRIMARY DEFENSIVE GUARD: SUPPORT_ADMIN_REPLY
     # A Support Admin Reply MUST always be sent from support@ametheus.games
-    # with Reply-To: support@inbound.ametheus.games.
+    # with Reply-To: INBOUND_REPLY_TO_EMAIL.
     # It must NEVER fall back to noreply@ametheus.games.
     if type_str == EmailType.SUPPORT_ADMIN_REPLY.value:
         return {
@@ -60,7 +90,7 @@ def resolve_email_identity(
             "identity_key": "support",
             "from_email": settings.SUPPORT_EMAIL.strip(),
             "from_name": settings.SUPPORT_EMAIL_NAME.strip(),
-            "reply_to": settings.SUPPORT_REPLY_TO.strip(),
+            "reply_to": get_inbound_reply_to(),
             "host": host,
             "port": port,
             "username": username,
@@ -69,14 +99,14 @@ def resolve_email_identity(
         }
 
     # 2. Support Ticket Confirmation (automated confirmation to user)
-    # From: noreply@ametheus.games, Reply-To: support.inbound@ametheus.games
+    # From: noreply@ametheus.games, Reply-To: INBOUND_REPLY_TO_EMAIL
     elif type_str == EmailType.SUPPORT_TICKET_CONFIRMATION.value:
         return {
             "email_type": EmailType.SUPPORT_TICKET_CONFIRMATION.value,
             "identity_key": "noreply",
             "from_email": settings.NOREPLY_EMAIL.strip(),
             "from_name": settings.NOREPLY_EMAIL_NAME.strip(),
-            "reply_to": settings.NOREPLY_REPLY_TO.strip(),
+            "reply_to": get_inbound_reply_to(),
             "host": host,
             "port": port,
             "username": username,
@@ -85,14 +115,14 @@ def resolve_email_identity(
         }
 
     # 3. Admin Ticket Alert (internal notification of new support ticket)
-    # From: official@ametheus.games, Reply-To: support@inbound.ametheus.games
+    # From: official@ametheus.games, Reply-To: INBOUND_REPLY_TO_EMAIL
     elif type_str == EmailType.ADMIN_TICKET_ALERT.value:
         return {
             "email_type": EmailType.ADMIN_TICKET_ALERT.value,
             "identity_key": "official",
             "from_email": settings.OFFICIAL_EMAIL.strip(),
             "from_name": settings.OFFICIAL_EMAIL_NAME.strip(),
-            "reply_to": settings.SUPPORT_REPLY_TO.strip(),
+            "reply_to": get_inbound_reply_to(),
             "host": host,
             "port": port,
             "username": username,
@@ -101,7 +131,7 @@ def resolve_email_identity(
         }
 
     # 4. User Platform Notifications & System alerts
-    # From: noreply@ametheus.games, Reply-To: support.inbound@ametheus.games
+    # From: noreply@ametheus.games, Reply-To: INBOUND_REPLY_TO_EMAIL
     elif type_str in (
         EmailType.USER_PLATFORM_NOTIFICATION.value,
         EmailType.SECURITY_LOGIN_ALERT.value,
@@ -112,7 +142,7 @@ def resolve_email_identity(
             "identity_key": "noreply",
             "from_email": settings.NOREPLY_EMAIL.strip(),
             "from_name": settings.NOREPLY_EMAIL_NAME.strip(),
-            "reply_to": settings.NOREPLY_REPLY_TO.strip(),
+            "reply_to": get_inbound_reply_to(),
             "host": host,
             "port": port,
             "username": username,
@@ -121,7 +151,7 @@ def resolve_email_identity(
         }
 
     # 5. Official Platform Announcements & Organizer Communications
-    # From: official@ametheus.games, Reply-To: official@ametheus.games
+    # From: official@ametheus.games, Reply-To: OFFICIAL_REPLY_TO_EMAIL
     elif type_str in (
         EmailType.OFFICIAL_PLATFORM_ANNOUNCEMENT.value,
         EmailType.ORGANIZER_COMMUNICATION.value,
@@ -131,7 +161,7 @@ def resolve_email_identity(
             "identity_key": "official",
             "from_email": settings.OFFICIAL_EMAIL.strip(),
             "from_name": settings.OFFICIAL_EMAIL_NAME.strip(),
-            "reply_to": (settings.OFFICIAL_REPLY_TO or settings.OFFICIAL_EMAIL).strip(),
+            "reply_to": get_official_reply_to(),
             "host": host,
             "port": port,
             "username": username,
@@ -148,7 +178,7 @@ def resolve_email_identity(
                 "identity_key": "noreply",
                 "from_email": settings.NOREPLY_EMAIL.strip(),
                 "from_name": settings.NOREPLY_EMAIL_NAME.strip(),
-                "reply_to": settings.NOREPLY_REPLY_TO.strip(),
+                "reply_to": get_inbound_reply_to(),
                 "host": host,
                 "port": port,
                 "username": username,
@@ -161,7 +191,7 @@ def resolve_email_identity(
                 "identity_key": "official",
                 "from_email": settings.OFFICIAL_EMAIL.strip(),
                 "from_name": settings.OFFICIAL_EMAIL_NAME.strip(),
-                "reply_to": (settings.OFFICIAL_REPLY_TO or settings.OFFICIAL_EMAIL).strip(),
+                "reply_to": get_official_reply_to(),
                 "host": host,
                 "port": port,
                 "username": username,
@@ -174,7 +204,7 @@ def resolve_email_identity(
                 "identity_key": "support",
                 "from_email": settings.SUPPORT_EMAIL.strip(),
                 "from_name": settings.SUPPORT_EMAIL_NAME.strip(),
-                "reply_to": settings.SUPPORT_REPLY_TO.strip(),
+                "reply_to": get_inbound_reply_to(),
                 "host": host,
                 "port": port,
                 "username": username,
@@ -211,7 +241,7 @@ def get_identity_config(identity: str) -> Dict[str, Any]:
             "username": username,
             "password": password,
             "use_tls": use_tls,
-            "reply_to": settings.SUPPORT_EMAIL.strip(),
+            "reply_to": get_inbound_reply_to(),
         }
     elif norm in ("noreply", "no-reply", "automated", "system"):
         return {
@@ -223,10 +253,9 @@ def get_identity_config(identity: str) -> Dict[str, Any]:
             "username": username,
             "password": password,
             "use_tls": use_tls,
-            "reply_to": "",  # noreply identity: no reply-to header
+            "reply_to": get_inbound_reply_to(),
         }
     elif norm in ("official", "business", "general"):
-        official_reply_to = getattr(settings, "OFFICIAL_REPLY_TO", None) or ""
         return {
             "key": "official",
             "email": settings.OFFICIAL_EMAIL.strip(),
@@ -236,7 +265,7 @@ def get_identity_config(identity: str) -> Dict[str, Any]:
             "username": username,
             "password": password,
             "use_tls": use_tls,
-            "reply_to": official_reply_to.strip() if official_reply_to else "",
+            "reply_to": get_official_reply_to(),
         }
     else:
         raise ValueError(f"Unknown email identity: '{identity}'. Must be 'official', 'support', or 'noreply'.")
@@ -270,28 +299,32 @@ def _send_identity_smtp_sync(
         return False, "RECIPIENT_REJECTED", f"Invalid recipient email address: '{to_email}'", None, ""
 
     # Identity Resolution: If explicit email_type is provided, resolve via resolve_email_identity
+    inbound_reply_to = get_inbound_reply_to()
     if email_type:
         cfg = resolve_email_identity(email_type, diagnostic_identity=diagnostic_identity or identity_key)
         resolved_type = str(getattr(email_type, "value", email_type))
     else:
         norm_key = (identity_key or "").strip().lower()
-        if (norm_key in ("support", "help") and (in_reply_to or references)) or (reply_to and reply_to.strip().lower() == settings.SUPPORT_REPLY_TO.strip().lower() and norm_key in ("support", "help")):
+        if (norm_key in ("support", "help") and (in_reply_to or references)) or (reply_to and reply_to.strip().lower() == inbound_reply_to.lower() and norm_key in ("support", "help")):
             resolved_type = EmailType.SUPPORT_ADMIN_REPLY.value
         elif norm_key in ("support", "help"):
             resolved_type = EmailType.SUPPORT_TICKET_CONFIRMATION.value
         elif norm_key in ("official", "business"):
-            if reply_to and reply_to.strip().lower() == settings.SUPPORT_REPLY_TO.strip().lower():
+            if reply_to and reply_to.strip().lower() == inbound_reply_to.lower():
                 resolved_type = EmailType.ADMIN_TICKET_ALERT.value
             else:
                 resolved_type = EmailType.OFFICIAL_PLATFORM_ANNOUNCEMENT.value
         elif norm_key in ("noreply", "automated"):
-            if reply_to and reply_to.strip().lower() == settings.NOREPLY_REPLY_TO.strip().lower():
+            if reply_to and reply_to.strip().lower() == inbound_reply_to.lower():
                 resolved_type = EmailType.SUPPORT_TICKET_CONFIRMATION.value
             else:
                 resolved_type = EmailType.USER_PLATFORM_NOTIFICATION.value
         else:
             resolved_type = identity_key.upper()
-        cfg = get_identity_config(identity_key)
+        if resolved_type == EmailType.ADMIN_TICKET_ALERT.value:
+            cfg = resolve_email_identity(EmailType.ADMIN_TICKET_ALERT)
+        else:
+            cfg = get_identity_config(identity_key)
 
     if not ticket_id and subject:
         m = re.search(r"\[(?:Ticket\s+)?([A-Za-z0-9_\-]+)\]", subject, re.IGNORECASE)
@@ -299,23 +332,23 @@ def _send_identity_smtp_sync(
             ticket_id = m.group(1)
 
     # DEFENSIVE SENDER GUARD (Section 9):
-    # If this is a Support Admin Reply, hard-enforce From: support@ametheus.games and Reply-To: support@inbound.ametheus.games
+    # If this is a Support Admin Reply, hard-enforce From: support@ametheus.games and Reply-To: INBOUND_REPLY_TO_EMAIL
     # Even if someone passed identity_key="noreply" or custom from/reply_to
     is_support_admin_reply = (
         (email_type and str(getattr(email_type, "value", email_type)).upper() == EmailType.SUPPORT_ADMIN_REPLY.value)
         or (identity_key.strip().lower() in ("support", "help") and (in_reply_to or references))
-        or (reply_to and reply_to.strip().lower() == settings.SUPPORT_REPLY_TO.strip().lower() and identity_key.strip().lower() in ("support", "help"))
+        or (reply_to and reply_to.strip().lower() == inbound_reply_to.lower() and identity_key.strip().lower() in ("support", "help"))
     )
     if is_support_admin_reply:
-        if identity_key.strip().lower() != "support" or (reply_to and reply_to.strip().lower() != settings.SUPPORT_REPLY_TO.strip().lower()):
+        if identity_key.strip().lower() != "support" or (reply_to and reply_to.strip().lower() != inbound_reply_to.lower()):
             logger.warning(
                 f"[Ametheus Email] Defensive override applied: attempted to send SUPPORT_ADMIN_REPLY with invalid sender/reply-to "
-                f"(identity={identity_key}, reply_to={reply_to}). Overriding to From: {settings.SUPPORT_EMAIL}, Reply-To: {settings.SUPPORT_REPLY_TO}"
+                f"(identity={identity_key}, reply_to={reply_to}). Overriding to From: {settings.SUPPORT_EMAIL}, Reply-To: {inbound_reply_to}"
             )
         resolved_type = EmailType.SUPPORT_ADMIN_REPLY.value
         cfg["email"] = settings.SUPPORT_EMAIL.strip()
         cfg["name"] = settings.SUPPORT_EMAIL_NAME.strip()
-        cfg["reply_to"] = settings.SUPPORT_REPLY_TO.strip()
+        cfg["reply_to"] = inbound_reply_to
         identity_key = "support"
 
     from_email = cfg.get("from_email") or cfg.get("email")
@@ -463,10 +496,10 @@ async def send_support_email(
 ) -> Tuple[bool, Optional[str]]:
     """
     Sends an email using the SUPPORT identity (support@ametheus.games).
-    Reply-To automatically defaults to support@ametheus.games.
+    Reply-To defaults to INBOUND_REPLY_TO_EMAIL.
     Supports either standard positional arguments or a dict / kwargs payload.
     """
-    support_reply_to = settings.SUPPORT_EMAIL.strip()
+    support_reply_to = get_inbound_reply_to()
     if isinstance(to_email, dict):
         d = to_email
         target = d.get("to") or d.get("recipient") or d.get("to_email")
@@ -544,7 +577,7 @@ async def send_support_email_threaded(
     Sends an email using the SUPPORT identity (support@ametheus.games) with email threading headers (In-Reply-To, References).
     Strictly classified as EmailType.SUPPORT_ADMIN_REPLY:
     - From: support@ametheus.games
-    - Reply-To: support@inbound.ametheus.games
+    - Reply-To: INBOUND_REPLY_TO_EMAIL
     - Sender can NEVER fall back to noreply@ametheus.games.
     Returns: (success: bool, error_details: Optional[str], message_id: Optional[str])
     """
@@ -555,7 +588,7 @@ async def send_support_email_threaded(
         subject,
         text_content,
         html_content,
-        settings.SUPPORT_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         in_reply_to,
         references,
     )
@@ -574,15 +607,16 @@ async def send_noreply_email(
     Sends an email using the NO-REPLY / SYSTEM identity (noreply@ametheus.games).
     Used for registration confirmations, account verification, password resets,
     automated notifications, tournament/game notifications, match reminders, and system alerts.
-    Does NOT include a Reply-To header unless explicitly provided.
+    Reply-To defaults to INBOUND_REPLY_TO_EMAIL.
     """
+    inbound_rep = get_inbound_reply_to()
     if isinstance(to_email, dict):
         d = to_email
         target = d.get("to") or d.get("recipient") or d.get("to_email")
         sub = d.get("subject") or subject or ""
         html = d.get("html") or d.get("html_content") or html_content or ""
         text = d.get("text") or d.get("text_content") or text_content or ""
-        rep = d.get("reply_to") or reply_to
+        rep = d.get("reply_to") or reply_to or inbound_rep
         return await send_email(
             sender_type="noreply",
             recipient=target,
@@ -596,7 +630,7 @@ async def send_noreply_email(
     sub = subject or kwargs.get("subject", "")
     html = html_content or kwargs.get("html", "")
     text = text_content or kwargs.get("text", "")
-    rep = reply_to or kwargs.get("reply_to")
+    rep = reply_to or kwargs.get("reply_to") or inbound_rep
 
     return await send_email(
         sender_type="noreply",
@@ -641,9 +675,9 @@ async def send_official_email(
     """
     Sends an email using the OFFICIAL identity (official@ametheus.games).
     Used for official announcements, organizational correspondence, and administrative communications.
-    Reply-To defaults to OFFICIAL_REPLY_TO if configured.
+    Reply-To uses OFFICIAL_REPLY_TO_EMAIL.
     """
-    official_rep = getattr(settings, "OFFICIAL_REPLY_TO", None) or ""
+    official_rep = get_official_reply_to()
 
     if isinstance(to_email, dict):
         d = to_email
@@ -724,17 +758,43 @@ def get_email_system_status() -> EmailSystemStatusResponse:
     Never exposes passwords, tokens, or raw secrets.
     """
     services_map: Dict[str, EmailServiceStatusItem] = {}
+    smtp_host = settings.SMTP_HOST.strip() if settings.SMTP_HOST else "smtp-relay.brevo.com"
+    smtp_port = int(settings.SMTP_PORT or 587)
+    use_tls = bool(settings.SMTP_USE_TLS)
+    has_smtp_creds = bool(settings.SMTP_PASSWORD and settings.SMTP_USERNAME and smtp_host)
 
     for key in ("support", "noreply", "official"):
-        cfg = get_identity_config(key)
-        is_configured = bool(cfg["password"] and cfg["username"] and cfg["host"])
+        try:
+            cfg = get_identity_config(key)
+            is_configured = has_smtp_creds
+            email_addr = cfg["email"]
+            display_name = cfg["name"]
+            host = cfg["host"]
+            port = cfg["port"]
+            tls = cfg["use_tls"]
+        except RuntimeError:
+            is_configured = False
+            email_addr = (
+                settings.SUPPORT_EMAIL if key == "support"
+                else settings.NOREPLY_EMAIL if key == "noreply"
+                else settings.OFFICIAL_EMAIL
+            ).strip()
+            display_name = (
+                settings.SUPPORT_EMAIL_NAME if key == "support"
+                else settings.NOREPLY_EMAIL_NAME if key == "noreply"
+                else settings.OFFICIAL_EMAIL_NAME
+            ).strip()
+            host = smtp_host
+            port = smtp_port
+            tls = use_tls
+
         services_map[key] = EmailServiceStatusItem(
             service=key,
-            email=cfg["email"],
-            display_name=cfg["name"],
-            smtp_host=cfg["host"],
-            smtp_port=cfg["port"],
-            use_tls=cfg["use_tls"],
+            email=email_addr,
+            display_name=display_name,
+            smtp_host=host,
+            smtp_port=port,
+            use_tls=tls,
             configured=is_configured,
             status="Configured" if is_configured else "Not Configured",
         )
@@ -745,24 +805,58 @@ def get_email_system_status() -> EmailSystemStatusResponse:
     )
 
 
-def validate_email_configuration() -> Dict[str, bool]:
+def validate_email_configuration(raise_on_error: bool = False) -> Dict[str, bool]:
     """
     Startup diagnostic validator called during FastAPI application lifespan.
-    Logs human-readable configuration status without printing passwords.
+    Validates Reply-To environment configuration and Brevo SMTP availability
+    without printing passwords or secrets.
     """
-    logger.info("[Ametheus Email] Validating Brevo SMTP configuration & sender identities...")
-    status = {}
+    logger.info("[Ametheus Email] Validating Brevo SMTP configuration, Reply-To routing, & sender identities...")
+    status: Dict[str, bool] = {}
     is_brevo_configured = bool(settings.SMTP_USERNAME and settings.SMTP_PASSWORD and settings.SMTP_HOST)
+    config_errors = []
+
+    try:
+        inbound_rt = get_inbound_reply_to()
+        status["inbound_reply_to"] = True
+        logger.info(f"[Ametheus Email] INBOUND_REPLY_TO_EMAIL configured: {inbound_rt}")
+    except RuntimeError as e:
+        status["inbound_reply_to"] = False
+        config_errors.append(str(e))
+        logger.error(f"[Ametheus Email] {e}")
+        print(f"[AMETHEUS EMAIL ERROR] {e}")
+
+    try:
+        official_rt = get_official_reply_to()
+        status["official_reply_to"] = True
+        logger.info(f"[Ametheus Email] OFFICIAL_REPLY_TO_EMAIL configured: {official_rt}")
+    except RuntimeError as e:
+        status["official_reply_to"] = False
+        config_errors.append(str(e))
+        logger.error(f"[Ametheus Email] {e}")
+        print(f"[AMETHEUS EMAIL ERROR] {e}")
 
     for key in ("support", "noreply", "official"):
-        cfg = get_identity_config(key)
-        status[key] = is_brevo_configured
+        status[key] = is_brevo_configured and status["inbound_reply_to"] and status["official_reply_to"]
+        identity_email = (
+            settings.SUPPORT_EMAIL if key == "support"
+            else settings.NOREPLY_EMAIL if key == "noreply"
+            else settings.OFFICIAL_EMAIL
+        ).strip()
+        identity_name = (
+            settings.SUPPORT_EMAIL_NAME if key == "support"
+            else settings.NOREPLY_EMAIL_NAME if key == "noreply"
+            else settings.OFFICIAL_EMAIL_NAME
+        ).strip()
         if is_brevo_configured:
-            logger.info(f"[Ametheus Email] {cfg['name']} ({key} -> {cfg['email']}): Configured via Brevo SMTP ({cfg['host']}:{cfg['port']})")
-            print(f"[AMETHEUS EMAIL] {cfg['name']} ({cfg['email']}): Configured (Brevo)")
+            logger.info(f"[Ametheus Email] {identity_name} ({key} -> {identity_email}): Configured via Brevo SMTP ({settings.SMTP_HOST}:{settings.SMTP_PORT})")
+            print(f"[AMETHEUS EMAIL] {identity_name} ({identity_email}): Configured (Brevo)")
         else:
-            logger.warning(f"[Ametheus Email] {cfg['name']} ({key} -> {cfg['email']}): Not Configured (SMTP_PASSWORD or SMTP_USERNAME missing in environment).")
-            print(f"[AMETHEUS EMAIL] {cfg['name']} ({cfg['email']}): Not Configured (Brevo)")
+            logger.warning(f"[Ametheus Email] {identity_name} ({key} -> {identity_email}): Not Configured (SMTP_PASSWORD or SMTP_USERNAME missing in environment).")
+            print(f"[AMETHEUS EMAIL] {identity_name} ({identity_email}): Not Configured (Brevo)")
+
+    if raise_on_error and config_errors:
+        raise RuntimeError(" | ".join(config_errors))
     return status
 
 
@@ -782,6 +876,19 @@ def _check_smtp_health_sync(identity: str = "support") -> Dict[str, Any]:
             "host": None,
             "port": 587,
             "secure": True,
+        }
+    except RuntimeError as e:
+        return {
+            "configured": False,
+            "connected": False,
+            "authenticated": False,
+            "sender": "Unknown",
+            "service": identity,
+            "status_code": "NOT_CONFIGURED",
+            "message": str(e),
+            "host": settings.SMTP_HOST.strip() if settings.SMTP_HOST else "smtp-relay.brevo.com",
+            "port": int(settings.SMTP_PORT or 587),
+            "secure": bool(settings.SMTP_USE_TLS),
         }
 
     if not cfg["password"] or not cfg["username"] or not cfg["host"]:
@@ -978,7 +1085,7 @@ async def send_ticket_confirmation_email(ticket: dict, db: Optional[AsyncIOMotor
         subject,
         text_body,
         html_body,
-        settings.NOREPLY_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         None,
         None,
     )
@@ -994,7 +1101,7 @@ async def send_admin_ticket_notification_email(
     Sends notification to the configured support desk email with complete ticket information.
     EmailType: ADMIN_TICKET_ALERT
     - From: official@ametheus.games
-    - Reply-To: support@inbound.ametheus.games
+    - Reply-To: INBOUND_REPLY_TO_EMAIL
     Uses the unified Ametheus template system.
     """
     target_recipient = admin_recipient or getattr(settings, "SUPPORT_ADMIN_EMAIL", None) or "support@tenetadmissions.com"
@@ -1010,7 +1117,7 @@ async def send_admin_ticket_notification_email(
         subject,
         text_body,
         html_body,
-        settings.SUPPORT_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         None,
         None,
     )
@@ -1030,7 +1137,7 @@ async def send_notification_email(
     Sends an automated tournament/match/wallet/platform notification email to the user.
     EmailType: USER_PLATFORM_NOTIFICATION
     - From: noreply@ametheus.games
-    - Reply-To: support.inbound@ametheus.games
+    - Reply-To: INBOUND_REPLY_TO_EMAIL
     """
     to_email_clean = (recipient or "").strip().lower()
     if not to_email_clean or "@" not in to_email_clean:
@@ -1052,7 +1159,7 @@ async def send_notification_email(
         subject,
         text_body,
         html_body,
-        settings.NOREPLY_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         None,
         None,
     )
@@ -1071,7 +1178,7 @@ async def send_security_alert_email(
     Dispatches a high-priority security notification email when a sign-in is detected from a new/unrecognized IP.
     EmailType: SECURITY_LOGIN_ALERT
     - From: noreply@ametheus.games
-    - Reply-To: support.inbound@ametheus.games
+    - Reply-To: INBOUND_REPLY_TO_EMAIL
     """
     to_email_clean = (to_email or "").strip().lower()
     if not to_email_clean or "@" not in to_email_clean:
@@ -1093,7 +1200,7 @@ async def send_security_alert_email(
         subject,
         text_body,
         html_body,
-        settings.NOREPLY_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         None,
         None,
     )
@@ -1123,7 +1230,7 @@ async def send_official_announcement_to_recipient(
     """
     Sends an official announcement using EmailType.OFFICIAL_PLATFORM_ANNOUNCEMENT:
     - From: official@ametheus.games
-    - Reply-To: official@ametheus.games
+    - Reply-To: OFFICIAL_REPLY_TO_EMAIL
     """
     text_body, html_body = render_official_announcement_email(subject, message, recipient_name)
     ok, err_code, err_det, msg_id, _ = await asyncio.to_thread(
@@ -1133,7 +1240,7 @@ async def send_official_announcement_to_recipient(
         subject,
         text_body,
         html_body,
-        (settings.OFFICIAL_REPLY_TO or settings.OFFICIAL_EMAIL).strip(),
+        get_official_reply_to(),
         None,
         None,
     )
@@ -1161,7 +1268,7 @@ async def send_match_roster_notification_email(
     Sends a branded, mobile-responsive match roster notification email to a Team Leader.
     EmailType: MATCH_ROSTER_SCHEDULE
     - From: noreply@ametheus.games
-    - Reply-To: support.inbound@ametheus.games
+    - Reply-To: INBOUND_REPLY_TO_EMAIL
     """
     to_email_clean = (to_email or "").strip().lower()
     if not to_email_clean or "@" not in to_email_clean:
@@ -1192,7 +1299,7 @@ async def send_match_roster_notification_email(
         subject,
         text_body,
         html_body,
-        settings.NOREPLY_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         None,
         None,
     )
@@ -1280,7 +1387,7 @@ Good luck and play fair!
         subject,
         text_body,
         html_body,
-        settings.NOREPLY_REPLY_TO.strip(),
+        get_inbound_reply_to(),
         None,
         None,
     )

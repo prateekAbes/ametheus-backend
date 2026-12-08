@@ -267,10 +267,13 @@ async def test_noreply_reply_to_and_actual_mime_headers(monkeypatch):
     - Unrelated identities (SUPPORT_ADMIN_REPLY -> support@inbound.ametheus.games,
       OFFICIAL -> official@ametheus.games) remain unchanged.
     """
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+
     assert settings.NOREPLY_EMAIL == "noreply@ametheus.games"
-    assert settings.NOREPLY_REPLY_TO == "support.inbound@ametheus.games"
+    assert settings.INBOUND_REPLY_TO_EMAIL == "support.inbound@ametheus.games"
     assert settings.SUPPORT_EMAIL == "support@ametheus.games"
-    assert settings.SUPPORT_REPLY_TO == "support@inbound.ametheus.games"
+    assert settings.OFFICIAL_REPLY_TO_EMAIL == "support@ametheus.games"
 
     sent_raw_messages = []
 
@@ -392,8 +395,8 @@ async def test_noreply_reply_to_and_actual_mime_headers(monkeypatch):
 
     support_msg = sent_raw_messages[0]["parsed"]
     assert support_msg.get_all("From") == ["Ametheus Support <support@ametheus.games>"]
-    assert support_msg.get_all("Reply-To") == ["support@inbound.ametheus.games"]
+    assert support_msg.get_all("Reply-To") == ["support.inbound@ametheus.games"]
 
     official_msg = sent_raw_messages[1]["parsed"]
     assert official_msg.get_all("From") == ["Ametheus <official@ametheus.games>"]
-    assert official_msg.get_all("Reply-To") == ["official@ametheus.games"]
+    assert official_msg.get_all("Reply-To") == ["support@ametheus.games"]

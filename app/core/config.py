@@ -50,23 +50,21 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: Optional[str] = None
     SMTP_USE_TLS: bool = True
 
-    # Sender Identities & Reply-To Routing
+    # Sender Identities & Centralized Reply-To Routing
     SUPPORT_EMAIL: str = "support@ametheus.games"
     SUPPORT_EMAIL_NAME: str = "Ametheus Support"
-    SUPPORT_REPLY_TO: str = "support@inbound.ametheus.games"
 
     NOREPLY_EMAIL: str = "noreply@ametheus.games"
     NOREPLY_EMAIL_NAME: str = "Ametheus"
-    NOREPLY_REPLY_TO: str = "support.inbound@ametheus.games"
 
     OFFICIAL_EMAIL: str = "official@ametheus.games"
     OFFICIAL_EMAIL_NAME: str = "Ametheus"
-    OFFICIAL_REPLY_TO: str = "official@ametheus.games"
 
-    # Technical inbound reply-to & compatibility aliases
-    SUPPORT_INBOUND_EMAIL: str = "support@inbound.ametheus.games"
-    EMAIL_REPLY_TO: str = "support@ametheus.games"
     AUTOMATED_EMAIL: str = "noreply@ametheus.games"
+
+    # Centralized Reply-To Routing (loaded from environment; no hardcoded fallback)
+    INBOUND_REPLY_TO_EMAIL: Optional[str] = None
+    OFFICIAL_REPLY_TO_EMAIL: Optional[str] = None
 
     # =========================================================
     # RESEND INBOUND EMAIL CONFIGURATION
@@ -131,6 +129,14 @@ class Settings(BaseSettings):
             if val and val.strip():
                 return val.strip().strip("'\"")
         return None
+
+    @field_validator("INBOUND_REPLY_TO_EMAIL", "OFFICIAL_REPLY_TO_EMAIL", mode="before")
+    @classmethod
+    def resolve_optional_reply_to(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = str(v).strip().strip("'\"")
+        return cleaned if cleaned else None
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod

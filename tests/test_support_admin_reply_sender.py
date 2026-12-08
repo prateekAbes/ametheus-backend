@@ -63,6 +63,8 @@ def captured_emails(monkeypatch):
     Patches _send_identity_smtp_sync to capture all outbound dispatches,
     returning the identity used, recipient, headers, and resolved addresses.
     """
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
     captured = []
 
     def mock_send(
@@ -81,17 +83,18 @@ def captured_emails(monkeypatch):
         # Emulate the server's defensive override guard
         from_email = cfg["email"]
         eff_reply_to = reply_to or cfg.get("reply_to")
+        inbound_rt = (settings.INBOUND_REPLY_TO_EMAIL or "").strip()
         
         # If defensive override guard in _send_identity_smtp_sync would trigger:
         email_type = kwargs.get("email_type") or (args[0] if len(args) > 0 else None)
         is_support_admin_reply = (
             (email_type and str(getattr(email_type, "value", email_type)).upper() == EmailType.SUPPORT_ADMIN_REPLY.value)
             or (identity_key.strip().lower() in ("support", "help") and (in_reply_to or references))
-            or (reply_to and reply_to.strip().lower() == settings.SUPPORT_REPLY_TO.strip().lower() and identity_key.strip().lower() in ("support", "help"))
+            or (reply_to and reply_to.strip().lower() == inbound_rt.lower() and identity_key.strip().lower() in ("support", "help"))
         )
         if is_support_admin_reply:
             from_email = settings.SUPPORT_EMAIL.strip()
-            eff_reply_to = settings.SUPPORT_REPLY_TO.strip()
+            eff_reply_to = inbound_rt
             identity_key = "support"
 
         record = {
@@ -206,7 +209,7 @@ async def test_b_support_admin_reply_primary(client, mock_db, captured_emails):
     # PRIMARY ASSERTIONS:
     assert reply["identity_key"] == "support"
     assert reply["from_email"] == "support@ametheus.games"
-    assert reply["reply_to"] == "support@inbound.ametheus.games"
+    assert reply["reply_to"] == "support.inbound@ametheus.games"
 
     # STRICT EXCLUSION ASSERTIONS:
     assert reply["from_email"] != "noreply@ametheus.games"
@@ -264,7 +267,7 @@ async def test_c_second_admin_reply_threading(client, mock_db, captured_emails):
     assert len(captured_emails) == 1
     reply1 = captured_emails[0]
     assert reply1["from_email"] == "support@ametheus.games"
-    assert reply1["reply_to"] == "support@inbound.ametheus.games"
+    assert reply1["reply_to"] == "support.inbound@ametheus.games"
     first_reply_msg_id = reply1["in_reply_to"]
     assert first_reply_msg_id == "<AMT-USER-C01@ametheus.games>"
 
@@ -281,7 +284,7 @@ async def test_c_second_admin_reply_threading(client, mock_db, captured_emails):
 
     # Verify identical sender and reply-to on subsequent replies
     assert reply2["from_email"] == "support@ametheus.games"
-    assert reply2["reply_to"] == "support@inbound.ametheus.games"
+    assert reply2["reply_to"] == "support.inbound@ametheus.games"
     assert reply2["from_email"] != "noreply@ametheus.games"
 
     # Threading headers must reference prior messages
@@ -372,7 +375,7 @@ async def test_e_official_announcements(captured_emails):
     call1 = captured_emails[0]
     assert call1["identity_key"] == "official"
     assert call1["from_email"] == "official@ametheus.games"
-    assert call1["reply_to"] == "official@ametheus.games"
+    assert call1["reply_to"] == "support@ametheus.games"
 
     # 2. Organizer Communication via send_email_by_type
     captured_emails.clear()
@@ -388,7 +391,7 @@ async def test_e_official_announcements(captured_emails):
     call2 = captured_emails[0]
     assert call2["identity_key"] == "official"
     assert call2["from_email"] == "official@ametheus.games"
-    assert call2["reply_to"] == "official@ametheus.games"
+    assert call2["reply_to"] == "support@ametheus.games"
 
 
 # =========================================================================
@@ -427,7 +430,7 @@ async def test_f_smtp_diagnostic_tester(captured_emails):
     # Verify diagnostic calls did NOT mutate standard configs or production identity resolvers
     prod_supp = resolve_email_identity(EmailType.SUPPORT_ADMIN_REPLY)
     assert prod_supp["from_email"] == "support@ametheus.games"
-    assert prod_supp["reply_to"] == "support@inbound.ametheus.games"
+    assert prod_supp["reply_to"] == "support.inbound@ametheus.games"
 
     prod_conf = resolve_email_identity(EmailType.SUPPORT_TICKET_CONFIRMATION)
     assert prod_conf["from_email"] == "noreply@ametheus.games"
@@ -439,20 +442,23 @@ async def test_f_smtp_diagnostic_tester(captured_emails):
 # =========================================================================
 
 @pytest.mark.asyncio
-async def test_g_defensive_guard_tampered_headers():
+async def test_g_defensive_guard_tampered_headers(monkeypatch):
     """
     Test G: Defensive Guard Test
     - Call email dispatcher with corrupted/tampered headers attempting to send a
       Support Admin Reply with From: noreply@ametheus.games or spoofed Reply-To.
     - Verify the server hard-overrides it:
       - From: support@ametheus.games
-      - Reply-To: support@inbound.ametheus.games
+      - Reply-To: INBOUND_REPLY_TO_EMAIL
     """
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+
     # 1. Attempt resolve_email_identity with SUPPORT_ADMIN_REPLY:
-    # Guaranteed to return support@ametheus.games and support@inbound.ametheus.games
+    # Guaranteed to return support@ametheus.games and INBOUND_REPLY_TO_EMAIL
     identity_res = resolve_email_identity(EmailType.SUPPORT_ADMIN_REPLY)
     assert identity_res["from_email"] == "support@ametheus.games"
-    assert identity_res["reply_to"] == "support@inbound.ametheus.games"
+    assert identity_res["reply_to"] == "support.inbound@ametheus.games"
     assert identity_res["from_email"] != "noreply@ametheus.games"
 
     # 2. Directly invoke _send_identity_smtp_sync with spoofed identity_key="noreply" and corrupted reply_to

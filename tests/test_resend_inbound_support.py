@@ -367,11 +367,13 @@ async def test_duplicate_webhook_idempotency(mock_db):
 
 
 @pytest.mark.asyncio
-async def test_subject_ticket_id_mismatched_sender_isolation(mock_db):
+async def test_subject_ticket_id_mismatched_sender_isolation(mock_db, monkeypatch):
     """
     Test 8: If an email subject contains a ticket ID belonging to someone else,
     it must NOT attach to that ticket. Instead, a new ticket should be created or fallback.
     """
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
     victim_ticket_id = "AMT-VICTIM1"
     now = "2026-10-06T12:00:00Z"
 
@@ -503,10 +505,13 @@ async def test_outbound_support_emails_have_correct_from_and_reply_to_headers(mo
     )
     import app.services.email_service as email_srv
 
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+
     # 1. Verify identity config for support identity
     support_cfg = get_identity_config("support")
     assert support_cfg["email"] == settings.SUPPORT_EMAIL.strip()
-    assert support_cfg["reply_to"] == settings.SUPPORT_EMAIL.strip()
+    assert support_cfg["reply_to"] == settings.INBOUND_REPLY_TO_EMAIL.strip()
 
     captured_calls = []
 
@@ -538,8 +543,8 @@ async def test_outbound_support_emails_have_correct_from_and_reply_to_headers(mo
     # Automated ticket confirmation uses noreply identity (From: noreply@ametheus.games)
     assert conf_call["identity_key"] == "noreply"
     assert conf_call["to_email"] == "alex@example.com"
-    # Reply-To must be support@ametheus.games
-    assert conf_call["reply_to"] == settings.NOREPLY_REPLY_TO.strip()
+    # Reply-To must be INBOUND_REPLY_TO_EMAIL
+    assert conf_call["reply_to"] == settings.INBOUND_REPLY_TO_EMAIL.strip()
 
     # 3. Test admin support reply email with threading
     captured_calls.clear()
@@ -556,8 +561,8 @@ async def test_outbound_support_emails_have_correct_from_and_reply_to_headers(mo
     reply_call = captured_calls[0]
     assert reply_call["identity_key"] == "support"
     assert reply_call["to_email"] == "alex@example.com"
-    # Reply-To must be support@inbound.ametheus.games
-    assert reply_call["reply_to"] == settings.SUPPORT_REPLY_TO.strip()
+    # Reply-To must be INBOUND_REPLY_TO_EMAIL
+    assert reply_call["reply_to"] == settings.INBOUND_REPLY_TO_EMAIL.strip()
     # Threading headers preserved
     assert reply_call["in_reply_to"] == "<AMT-CONF01-USER@mail.com>"
     assert reply_call["references"] == "<AMT-CONF01-USER@mail.com>"
