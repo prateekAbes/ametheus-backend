@@ -1,21 +1,125 @@
-from typing import Dict, Any, Optional
+import math
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from typing import Dict, Any, Optional, Tuple
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from fastapi import HTTPException, status
 from app.models.payment import WalletLedger
+
+
+def _parse_paise(raw_val: Any) -> Optional[int]:
+    """Safely parse a stored paise value (int, Decimal, Decimal128, float, or string) into integer paise."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, int):
+        return raw_val
+    if isinstance(raw_val, float):
+        if math.isnan(raw_val) or math.isinf(raw_val):
+            return None
+        return int(round(raw_val))
+    if hasattr(raw_val, "to_decimal"):
+        try:
+            raw_val = raw_val.to_decimal()
+        except Exception:
+            return None
+    if isinstance(raw_val, Decimal):
+        if not raw_val.is_finite():
+            return None
+        return int(raw_val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if isinstance(raw_val, str):
+        cleaned = raw_val.strip().replace(",", "").replace("₹", "")
+        if not cleaned:
+            return None
+        try:
+            dec = Decimal(cleaned)
+            if not dec.is_finite():
+                return None
+            return int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        except (InvalidOperation, ValueError):
+            return None
+    return None
+
+
+def _parse_rupees_to_paise(raw_val: Any) -> Optional[int]:
+    """Safely convert a rupee amount (str, float, Decimal, int) to integer paise without float drift."""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if hasattr(raw_val, "to_decimal"):
+        try:
+            raw_val = raw_val.to_decimal()
+        except Exception:
+            return None
+    cleaned = str(raw_val).strip().replace(",", "").replace("₹", "")
+    if not cleaned:
+        return None
+    try:
+        dec = Decimal(cleaned)
+        if not dec.is_finite():
+            return None
+        return int((dec * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _compute_wallet_paise(user: Dict[str, Any]) -> Tuple[int, int]:
+    """Compute authoritative integer (available_paise, reserved_paise) from a user document."""
+    avail_paise = _parse_paise(user.get("inr_balance_paise"))
+    rupee_paise = _parse_rupees_to_paise(user.get("inr_balance"))
+
+    if avail_paise is None:
+        avail_paise = rupee_paise if rupee_paise is not None else 0
+    elif avail_paise == 0 and rupee_paise is not None and rupee_paise > 0:
+        avail_paise = rupee_paise
+
+    reserved_paise = _parse_paise(user.get("inr_reserved_paise"))
+    if reserved_paise is None:
+        reserved_paise = 0
+
+    return avail_paise, reserved_paise
+
+
+async def _normalize_user_wallet_fields(
+    db: AsyncIOMotorDatabase, user: Dict[str, Any]
+) -> Tuple[int, int]:
+    """
+    Resolve integer wallet paise balances and persist integer types to MongoDB if
+    stored fields are missing, null, strings, floats, or legacy out-of-sync values.
+    """
+    avail_paise, reserved_paise = _compute_wallet_paise(user)
+    raw_avail = user.get("inr_balance_paise")
+    raw_reserved = user.get("inr_reserved_paise")
+
+    needs_avail_sync = (
+        isinstance(raw_avail, bool)
+        or not isinstance(raw_avail, int)
+        or raw_avail != avail_paise
+    )
+    needs_reserved_sync = (
+        isinstance(raw_reserved, bool)
+        or not isinstance(raw_reserved, int)
+        or raw_reserved != reserved_paise
+    )
+
+    if needs_avail_sync or needs_reserved_sync:
+        await db.users.update_one(
+            {"_id": user["_id"]},
+            {
+                "$set": {
+                    "inr_balance_paise": avail_paise,
+                    "inr_reserved_paise": reserved_paise,
+                    "inr_balance": f"{avail_paise / 100:.2f}",
+                }
+            },
+        )
+
+    return avail_paise, reserved_paise
+
 
 async def get_user_wallet_balances(db: AsyncIOMotorDatabase, user_id: str) -> Dict[str, Any]:
     user = await db.users.find_one({"$or": [{"_id": user_id}, {"id": user_id}]})
     if not user:
         raise HTTPException(status_code=404, detail="User account not found")
 
-    avail_paise = int(user.get("inr_balance_paise", 0))
-    if avail_paise == 0 and user.get("inr_balance"):
-        try:
-            avail_paise = int(float(user["inr_balance"]) * 100)
-        except Exception:
-            avail_paise = 0
-
-    reserved_paise = int(user.get("inr_reserved_paise", 0))
+    avail_paise, reserved_paise = _compute_wallet_paise(user)
 
     return {
         "available_paise": avail_paise,
@@ -25,6 +129,7 @@ async def get_user_wallet_balances(db: AsyncIOMotorDatabase, user_id: str) -> Di
         "total_paise": avail_paise + reserved_paise,
         "total_inr": (avail_paise + reserved_paise) / 100,
     }
+
 
 async def credit_wallet_funds(
     db: AsyncIOMotorDatabase,
@@ -38,6 +143,7 @@ async def credit_wallet_funds(
     """
     Credits funds to user's available wallet balance atomically and inserts ledger entry.
     """
+    amount_paise = int(amount_paise)
     if amount_paise <= 0:
         raise HTTPException(status_code=400, detail="Credit amount must be greater than zero")
 
@@ -45,20 +151,17 @@ async def credit_wallet_funds(
     if not user:
         raise HTTPException(status_code=404, detail="User account not found")
 
-    current_avail = int(user.get("inr_balance_paise", 0))
-    if current_avail == 0 and user.get("inr_balance"):
-        try:
-            current_avail = int(float(user["inr_balance"]) * 100)
-            await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance_paise": current_avail}})
-        except Exception:
-            current_avail = 0
+    current_avail, _ = await _normalize_user_wallet_fields(db, user)
 
     updated = await db.users.find_one_and_update(
         {"_id": user["_id"]},
         {"$inc": {"inr_balance_paise": amount_paise}},
         return_document=True,
     )
-    new_avail = int(updated.get("inr_balance_paise", current_avail + amount_paise))
+    new_avail = _parse_paise(updated.get("inr_balance_paise")) if updated else None
+    if new_avail is None:
+        new_avail = current_avail + amount_paise
+
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance": f"{new_avail / 100:.2f}"}})
 
     ledger = WalletLedger(
@@ -74,6 +177,7 @@ async def credit_wallet_funds(
     await db.wallet_ledger.insert_one(ledger.to_mongo())
     return new_avail
 
+
 async def debit_wallet_funds(
     db: AsyncIOMotorDatabase,
     user_id: str,
@@ -86,12 +190,15 @@ async def debit_wallet_funds(
     Debits funds from user's available balance atomically.
     Raises 400 if insufficient funds.
     """
+    amount_paise = int(amount_paise)
     if amount_paise <= 0:
         raise HTTPException(status_code=400, detail="Debit amount must be greater than zero")
 
     user = await db.users.find_one({"$or": [{"_id": user_id}, {"id": user_id}]})
     if not user:
         raise HTTPException(status_code=404, detail="User account not found")
+
+    current_avail, _ = await _normalize_user_wallet_fields(db, user)
 
     # Idempotency check: if transaction already processed for this reference, do not debit twice
     if reference_id:
@@ -101,29 +208,23 @@ async def debit_wallet_funds(
             "txn_type": txn_type,
         })
         if existing_txn:
-            return int(user.get("inr_balance_paise", 0))
+            return current_avail
 
-    current_avail = int(user.get("inr_balance_paise", 0))
-    if current_avail == 0 and user.get("inr_balance"):
-        try:
-            current_avail = int(float(user["inr_balance"]) * 100)
-            await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance_paise": current_avail}})
-        except Exception:
-            current_avail = 0
-
-    # Atomic condition: only decrement if inr_balance_paise >= amount_paise
+    # Atomic condition: only decrement if integer inr_balance_paise >= amount_paise
     updated = await db.users.find_one_and_update(
         {"_id": user["_id"], "inr_balance_paise": {"$gte": amount_paise}},
         {"$inc": {"inr_balance_paise": -amount_paise}},
         return_document=True,
     )
     if not updated:
+        latest_user = await db.users.find_one({"_id": user["_id"]})
+        latest_avail, _ = _compute_wallet_paise(latest_user or user)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Insufficient wallet balance. Required: ₹{amount_paise/100:.2f}, Available: ₹{current_avail/100:.2f}",
+            detail=f"Insufficient wallet balance. Required: ₹{amount_paise/100:.2f}, Available: ₹{latest_avail/100:.2f}",
         )
 
-    new_avail = int(updated.get("inr_balance_paise", 0))
+    new_avail = _parse_paise(updated.get("inr_balance_paise")) or 0
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance": f"{new_avail / 100:.2f}"}})
 
     ledger = WalletLedger(
@@ -138,6 +239,7 @@ async def debit_wallet_funds(
     await db.wallet_ledger.insert_one(ledger.to_mongo())
     return new_avail
 
+
 async def reserve_wallet_funds(
     db: AsyncIOMotorDatabase,
     user_id: str,
@@ -146,6 +248,7 @@ async def reserve_wallet_funds(
     """
     Moves funds from available to reserved balance for pending withdrawal atomically.
     """
+    amount_paise = int(amount_paise)
     if amount_paise <= 0:
         raise HTTPException(status_code=400, detail="Reservation amount must be greater than zero")
 
@@ -153,15 +256,9 @@ async def reserve_wallet_funds(
     if not user:
         raise HTTPException(status_code=404, detail="User account not found")
 
-    current_avail = int(user.get("inr_balance_paise", 0))
-    if current_avail == 0 and user.get("inr_balance"):
-        try:
-            current_avail = int(float(user["inr_balance"]) * 100)
-            await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance_paise": current_avail}})
-        except Exception:
-            current_avail = 0
+    await _normalize_user_wallet_fields(db, user)
 
-    # Atomic condition: only reserve if inr_balance_paise >= amount_paise
+    # Atomic condition: only reserve if integer inr_balance_paise >= amount_paise
     updated = await db.users.find_one_and_update(
         {"_id": user["_id"], "inr_balance_paise": {"$gte": amount_paise}},
         {
@@ -173,19 +270,22 @@ async def reserve_wallet_funds(
         return_document=True,
     )
     if not updated:
+        latest_user = await db.users.find_one({"_id": user["_id"]})
+        latest_avail, _ = _compute_wallet_paise(latest_user or user)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Insufficient available balance to reserve ₹{amount_paise/100:.2f}. Available: ₹{current_avail/100:.2f}",
+            detail=f"Insufficient available balance to reserve ₹{amount_paise/100:.2f}. Available: ₹{latest_avail/100:.2f}",
         )
 
-    new_avail = int(updated.get("inr_balance_paise", 0))
-    new_reserved = int(updated.get("inr_reserved_paise", 0))
+    new_avail = _parse_paise(updated.get("inr_balance_paise")) or 0
+    new_reserved = _parse_paise(updated.get("inr_reserved_paise")) or 0
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance": f"{new_avail / 100:.2f}"}})
 
     return {
         "available_paise": new_avail,
         "reserved_paise": new_reserved,
     }
+
 
 async def release_reserved_funds(
     db: AsyncIOMotorDatabase,
@@ -195,11 +295,12 @@ async def release_reserved_funds(
     """
     Returns reserved funds back to available balance upon payout/withdrawal rejection atomically.
     """
+    amount_paise = int(amount_paise)
     user = await db.users.find_one({"$or": [{"_id": user_id}, {"id": user_id}]})
     if not user:
         return
 
-    current_res = int(user.get("inr_reserved_paise", 0))
+    _, current_res = await _normalize_user_wallet_fields(db, user)
     deduct_res = min(current_res, amount_paise)
 
     updated = await db.users.find_one_and_update(
@@ -212,8 +313,10 @@ async def release_reserved_funds(
         },
         return_document=True,
     )
-    new_avail = int(updated.get("inr_balance_paise", 0))
+    new_avail = _parse_paise(updated.get("inr_balance_paise")) if updated else 0
+    new_avail = new_avail or 0
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance": f"{new_avail / 100:.2f}"}})
+
 
 async def finalize_reserved_deduction(
     db: AsyncIOMotorDatabase,
@@ -227,12 +330,12 @@ async def finalize_reserved_deduction(
     Permanently deducts reserved funds when admin completes a withdrawal payment.
     Inserts WALLET_WITHDRAWAL transaction into ledger.
     """
+    amount_paise = int(amount_paise)
     user = await db.users.find_one({"$or": [{"_id": user_id}, {"id": user_id}]})
     if not user:
         return
 
-    current_avail = int(user.get("inr_balance_paise", 0))
-    current_reserved = int(user.get("inr_reserved_paise", 0))
+    current_avail, current_reserved = await _normalize_user_wallet_fields(db, user)
     deduct_res = min(current_reserved, amount_paise)
 
     updated = await db.users.find_one_and_update(
@@ -240,7 +343,8 @@ async def finalize_reserved_deduction(
         {"$inc": {"inr_reserved_paise": -deduct_res}},
         return_document=True,
     )
-    new_reserved = int(updated.get("inr_reserved_paise", 0))
+    new_reserved = _parse_paise(updated.get("inr_reserved_paise")) if updated else 0
+    new_reserved = new_reserved or 0
 
     ledger = WalletLedger(
         user_id=user_id,

@@ -54,6 +54,7 @@ async def get_wallet_ledger(
     return txns
 
 @router.post("/withdraw")
+@router.post("/withdraw/", include_in_schema=False)
 async def request_wallet_withdrawal(
     payload: WalletWithdrawRequest,
     current_user: User = Depends(get_current_user),
@@ -133,7 +134,9 @@ class WalletDepositPayload(BaseModel):
     screenshot_url: Optional[str] = None
 
 @router.post("/deposit")
+@router.post("/deposit/", include_in_schema=False)
 @router.post("/topup")
+@router.post("/topup/", include_in_schema=False)
 async def deposit_wallet_funds(
     payload: WalletDepositPayload,
     current_user: User = Depends(get_current_user),
