@@ -467,6 +467,18 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
             },
         )
 
+        try:
+            from app.core.ws import ws_manager
+            await ws_manager.broadcast({
+                "type": "SUPPORT_TICKET_UPDATED",
+                "ticket_id": ticket_id,
+                "status": new_status,
+                "has_new_reply": True,
+                "last_message_at": now_iso,
+            })
+        except Exception:
+            pass
+
         logger.info(f"[RESEND INBOUND] Message saved to Ticket #{ticket_id}. Status: {new_status}. New reply flag: True")
         return {
             "status": "success",

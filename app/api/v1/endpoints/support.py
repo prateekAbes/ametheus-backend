@@ -1,16 +1,29 @@
 import asyncio
+import base64
+import os
 import re
+import secrets
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.api.deps import get_db, get_current_user, get_current_user_optional, require_organizer
+from app.core.ws import ws_manager
 from app.models.user import User
-from app.models.support import SupportTicket, SupportMessage, SupportLogEntry, generate_ticket_id
+from app.models.support import (
+    SupportAttachment,
+    SupportTicket,
+    SupportMessage,
+    SupportLogEntry,
+    generate_ticket_id,
+)
 from app.schemas.support import (
+    SupportAttachmentInput,
+    SupportAttachmentResponse,
     SupportTicketCreateRequest,
     SupportTicketUpdateRequest,
     SupportTicketReplyRequest,
+    SupportTicketUserReplyRequest,
     SupportTicketResponse,
     SupportTicketPublicResponse,
     SupportTicketListResponse,
@@ -258,8 +271,32 @@ async def _hydrate_ticket_docs(db: AsyncIOMotorDatabase, docs: List[dict]) -> Li
                 msgs_by_tid.setdefault(m_tid, []).append(m)
 
     cleaned_list: List[dict] = []
+    # Collect user_ids/emails lacking user_handle for batch lookup
+    lookup_uids = {str(doc.get("user_id")) for doc in docs if doc.get("user_id") and not doc.get("user_handle")}
+    lookup_emails = {str(doc.get("email")).strip().lower() for doc in docs if doc.get("email") and not doc.get("user_handle")}
+    users_by_key: dict[str, str] = {}
+    if lookup_uids or lookup_emails:
+        u_or = []
+        if lookup_uids:
+            u_or.extend([{"_id": {"$in": list(lookup_uids)}}, {"id": {"$in": list(lookup_uids)}}, {"clerk_user_id": {"$in": list(lookup_uids)}}])
+        if lookup_emails:
+            u_or.append({"email": {"$in": list(lookup_emails)}})
+        async for u in db.users.find({"$or": u_or}, {"_id": 1, "id": 1, "clerk_user_id": 1, "email": 1, "username": 1}):
+            uname = u.get("username")
+            if not uname:
+                continue
+            for k in (u.get("_id"), u.get("id"), u.get("clerk_user_id")):
+                if k:
+                    users_by_key[str(k)] = uname
+            if u.get("email"):
+                users_by_key[str(u["email"]).strip().lower()] = uname
+
     for doc in docs:
         cleaned = _clean_ticket_doc(doc)
+        if not cleaned.get("user_handle"):
+            uid_k = str(cleaned.get("user_id") or "")
+            email_k = str(cleaned.get("email") or "").strip().lower()
+            cleaned["user_handle"] = users_by_key.get(uid_k) or users_by_key.get(email_k) or None
         clean_tid = cleaned.get("ticket_id") or cleaned.get("id", "")
         standalone = msgs_by_tid.get(clean_tid, [])
         if standalone:
@@ -272,6 +309,185 @@ async def _hydrate_ticket_docs(db: AsyncIOMotorDatabase, docs: List[dict]) -> Li
             cleaned["messages"].sort(key=lambda x: str(x.get("created_at", "")))
         cleaned_list.append(cleaned)
     return cleaned_list
+
+
+MAX_SUPPORT_ATTACHMENT_BYTES = 10 * 1024 * 1024
+ALLOWED_SUPPORT_ATTACHMENT_TYPES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/markdown": ".md",
+    "application/json": ".json",
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+}
+ALLOWED_SUPPORT_ATTACHMENT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".txt", ".log", ".csv", ".json", ".md", ".zip"}
+
+
+def _sanitize_attachment_filename(filename: Optional[str]) -> str:
+    base = os.path.basename((filename or "attachment").strip()).replace('"', "").replace("\r", "").replace("\n", "")
+    cleaned = re.sub(r"[^a-zA-Z0-9._\-\s]", "_", base).strip()
+    return cleaned or "attachment"
+
+
+def _normalize_ticket_attachments(attachments: Optional[List[SupportAttachmentInput]]) -> List[SupportAttachment]:
+    normalized: List[SupportAttachment] = []
+    for att in attachments or []:
+        att_id = (att.id or f"att_{secrets.token_hex(6)}").strip()
+        att_url = att.url or f"/api/v1/support/attachments/{att_id}"
+        normalized.append(
+            SupportAttachment(
+                id=att_id,
+                filename=_sanitize_attachment_filename(att.filename),
+                content_type=att.content_type or "application/octet-stream",
+                size=max(0, int(att.size or 0)),
+                url=att_url,
+            )
+        )
+    return normalized
+
+
+async def _user_owns_ticket(doc: dict, current_user: User) -> bool:
+    role_upper = str(getattr(current_user, "role", "") or "").upper()
+    if role_upper in ("SUPER_ADMIN", "ORGANIZER", "ADMIN"):
+        return True
+    ticket_uid = str(doc.get("user_id") or "")
+    if ticket_uid and ticket_uid in {str(current_user.id or ""), str(current_user.clerk_user_id or "")}:
+        return True
+    ticket_email = str(doc.get("email") or "").strip().lower()
+    user_email = str(current_user.email or "").strip().lower()
+    if ticket_email and user_email and ticket_email == user_email:
+        return True
+    return False
+
+
+async def _resolve_ticket_username(db: AsyncIOMotorDatabase, cleaned: dict) -> dict:
+    if not cleaned.get("user_handle"):
+        u_or = []
+        if cleaned.get("user_id"):
+            uid = str(cleaned["user_id"])
+            u_or.extend([{"_id": uid}, {"id": uid}, {"clerk_user_id": uid}])
+        if cleaned.get("email"):
+            u_or.append({"email": str(cleaned["email"]).strip().lower()})
+        if u_or:
+            u_doc = await db.users.find_one({"$or": u_or}, {"username": 1})
+            if u_doc and u_doc.get("username"):
+                cleaned["user_handle"] = u_doc["username"]
+    return cleaned
+
+
+@router.post("/attachments", response_model=SupportAttachmentResponse, status_code=status.HTTP_201_CREATED)
+async def upload_support_attachment(
+    file: UploadFile = File(...),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Stores a user-submitted support attachment (image, PDF, log, text, JSON, ZIP) in MongoDB."""
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Attachment file is empty.")
+    if len(content) > MAX_SUPPORT_ATTACHMENT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Attachment exceeds the 10MB file size limit.",
+        )
+
+    clean_filename = _sanitize_attachment_filename(file.filename)
+    _, ext = os.path.splitext(clean_filename.lower())
+    raw_ctype = (file.content_type or "application/octet-stream").split(";")[0].strip().lower()
+
+    if ext not in ALLOWED_SUPPORT_ATTACHMENT_EXTS and raw_ctype not in ALLOWED_SUPPORT_ATTACHMENT_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Allowed: PNG, JPG, WEBP, GIF, PDF, TXT, LOG, CSV, JSON, MD, ZIP.",
+        )
+
+    if raw_ctype in ("", "application/octet-stream"):
+        ext_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+            ".pdf": "application/pdf",
+            ".txt": "text/plain",
+            ".log": "text/plain",
+            ".csv": "text/csv",
+            ".md": "text/markdown",
+            ".json": "application/json",
+            ".zip": "application/zip",
+        }
+        raw_ctype = ext_map.get(ext, "application/octet-stream")
+
+    att_id = f"att_{secrets.token_hex(8)}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    await db.support_attachments.insert_one({
+        "_id": att_id,
+        "id": att_id,
+        "filename": clean_filename,
+        "content_type": raw_ctype,
+        "size": len(content),
+        "data": base64.b64encode(content).decode("utf-8"),
+        "uploaded_by": current_user.id if current_user else None,
+        "created_at": now_iso,
+    })
+
+    return SupportAttachmentResponse(
+        id=att_id,
+        filename=clean_filename,
+        content_type=raw_ctype,
+        size=len(content),
+        url=f"/api/v1/support/attachments/{att_id}",
+    )
+
+
+@router.get("/attachments/{attachment_id}")
+async def get_support_attachment(
+    attachment_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Fetches a stored support attachment strictly on demand for authorized admins or the ticket owner."""
+    att_doc = await db.support_attachments.find_one({"$or": [{"_id": attachment_id}, {"id": attachment_id}]})
+    if not att_doc:
+        raise HTTPException(status_code=404, detail="Support attachment not found")
+
+    role_upper = str(getattr(current_user, "role", "") or "").upper()
+    is_staff = role_upper in ("SUPER_ADMIN", "ORGANIZER", "ADMIN")
+    if not is_staff:
+        uploader = str(att_doc.get("uploaded_by") or "")
+        uid_set = {str(current_user.id or ""), str(current_user.clerk_user_id or "")}
+        allowed = bool(uploader and uploader in uid_set)
+        if not allowed:
+            ticket_match = await db.support_tickets.find_one({"messages.attachments.id": attachment_id})
+            if ticket_match and await _user_owns_ticket(ticket_match, current_user):
+                allowed = True
+        if not allowed:
+            raise HTTPException(status_code=403, detail="Not authorized to access this attachment")
+
+    try:
+        raw_bytes = base64.b64decode(att_doc.get("data", ""))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Failed to decode stored attachment")
+
+    content_type = att_doc.get("content_type") or "application/octet-stream"
+    filename = _sanitize_attachment_filename(att_doc.get("filename"))
+    is_inline = content_type.startswith("image/") or content_type in ("application/pdf", "text/plain", "text/csv", "text/markdown", "application/json")
+    disposition = "inline" if is_inline else "attachment"
+
+    return Response(
+        content=raw_bytes,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/settings", response_model=SupportSettingsResponse)
@@ -355,6 +571,7 @@ async def create_support_ticket(
         updated_at=now_iso,
     )
 
+    initial_attachments = _normalize_ticket_attachments(payload.attachments)
     initial_user_msg = SupportMessage(
         ticket_id=ticket_id,
         thread_id=ticket_id,
@@ -369,6 +586,7 @@ async def create_support_ticket(
         direction="inbound",
         message_type="USER",
         sender_role="USER",
+        attachments=initial_attachments,
         created_at=now_iso,
     )
     initial_user_msg_doc = initial_user_msg.to_mongo()
@@ -749,7 +967,143 @@ async def get_support_ticket_details(
             if l.get("id") not in log_ids:
                 cleaned.setdefault("logs", []).append(l)
 
+    cleaned = await _resolve_ticket_username(db, cleaned)
     return SupportTicketResponse(**cleaned)
+
+
+@router.get("/my-tickets/{ticket_id}", response_model=SupportTicketResponse)
+async def get_my_support_ticket_details(
+    ticket_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Allows the authenticated ticket owner (or staff) to fetch the full ticket conversation thread."""
+    doc = await db.support_tickets.find_one({"$or": [{"_id": ticket_id}, {"ticket_id": ticket_id}, {"id": ticket_id}]})
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Support ticket '{ticket_id}' not found.")
+    if not await _user_owns_ticket(doc, current_user):
+        raise HTTPException(status_code=403, detail="Not authorized to view this support ticket.")
+
+    clean_tid = doc.get("ticket_id", ticket_id)
+    msg_cursor = db.support_messages.find({"ticket_id": clean_tid}).sort("created_at", 1)
+    db_msgs = await msg_cursor.to_list(length=200)
+    log_cursor = db.support_logs.find({"ticket_id": clean_tid}).sort("timestamp", 1)
+    db_logs = await log_cursor.to_list(length=100)
+
+    cleaned = _clean_ticket_doc(doc)
+    if db_msgs:
+        existing_msg_ids = {m["id"] for m in cleaned.get("messages", [])}
+        for m in db_msgs:
+            m_id = str(m.get("id") or m.get("_id"))
+            if m_id not in existing_msg_ids:
+                cleaned.setdefault("messages", []).append(_clean_message_dict(m, clean_tid))
+        cleaned["messages"].sort(key=lambda x: str(x.get("created_at", "")))
+    if db_logs:
+        log_ids = {l["id"] for l in cleaned.get("logs", [])}
+        for l in db_logs:
+            if l.get("id") not in log_ids:
+                cleaned.setdefault("logs", []).append(l)
+    cleaned = await _resolve_ticket_username(db, cleaned)
+    return SupportTicketResponse(**cleaned)
+
+
+@router.post("/my-tickets/{ticket_id}/reply", response_model=SupportTicketResponse)
+async def user_reply_support_ticket(
+    ticket_id: str,
+    payload: SupportTicketUserReplyRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Allows the ticket owner to post a follow-up message and optional file attachments inside the ticket thread."""
+    doc = await db.support_tickets.find_one({"$or": [{"_id": ticket_id}, {"ticket_id": ticket_id}, {"id": ticket_id}]})
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Support ticket '{ticket_id}' not found.")
+    if not await _user_owns_ticket(doc, current_user):
+        raise HTTPException(status_code=403, detail="Not authorized to reply to this support ticket.")
+
+    clean_msg = (payload.message or "").strip()
+    user_attachments = _normalize_ticket_attachments(payload.attachments)
+    if not clean_msg and not user_attachments:
+        raise HTTPException(status_code=400, detail="Reply message or at least one attachment is required.")
+    if not clean_msg and user_attachments:
+        clean_msg = f"Attached {len(user_attachments)} file(s)."
+
+    clean_tid = doc.get("ticket_id", ticket_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    actor_name = current_user.username or current_user.display_name or doc.get("name") or "Contender"
+    actor_email = (current_user.email or doc.get("email") or "").strip().lower()
+
+    user_msg = SupportMessage(
+        ticket_id=clean_tid,
+        thread_id=clean_tid,
+        sender_id=current_user.id,
+        sender_email=actor_email,
+        sender_name=actor_name,
+        recipient_email=settings.SUPPORT_EMAIL,
+        subject=f"Re: [Ticket {clean_tid}] {doc.get('category')}",
+        body_text=clean_msg,
+        message=clean_msg,
+        message_id=f"<AMT-USER-{secrets.token_hex(6)}@ametheus.games>",
+        direction="inbound",
+        message_type="USER",
+        sender_role="USER",
+        attachments=user_attachments,
+        created_at=now_iso,
+    )
+    user_msg_doc = user_msg.to_mongo()
+    await db.support_messages.insert_one(user_msg_doc)
+
+    reply_log = SupportLogEntry(
+        ticket_id=clean_tid,
+        action="USER_REPLY",
+        timestamp=now_iso,
+        actor=actor_name,
+        actor_role="USER",
+        details=f"User replied in thread ({len(user_attachments)} attachment(s)).",
+    )
+    await db.support_logs.insert_one(reply_log.to_mongo())
+
+    new_status = "WAITING_FOR_ADMIN"
+    update_fields = {
+        "status": new_status,
+        "has_new_reply": True,
+        "last_message_at": now_iso,
+        "last_message_by": actor_name,
+        "updated_at": now_iso,
+    }
+    if not doc.get("user_handle") and current_user.username:
+        update_fields["user_handle"] = current_user.username
+
+    await db.support_tickets.update_one(
+        {"_id": doc["_id"]},
+        {
+            "$set": update_fields,
+            "$push": {
+                "messages": user_msg_doc,
+                "logs": reply_log.to_mongo(),
+            },
+        },
+    )
+
+    try:
+        await ws_manager.broadcast({
+            "type": "SUPPORT_TICKET_UPDATED",
+            "ticket_id": clean_tid,
+            "status": new_status,
+            "has_new_reply": True,
+            "last_message_at": now_iso,
+            "message": _clean_message_dict(user_msg_doc, clean_tid),
+        })
+    except Exception:
+        pass
+
+    refreshed = await db.support_tickets.find_one({"_id": doc["_id"]})
+    clean_resp = _clean_ticket_doc(refreshed)
+    all_current_msgs = await db.support_messages.find({"ticket_id": clean_tid}).sort("created_at", 1).to_list(length=200)
+    if all_current_msgs:
+        clean_resp["messages"] = [_clean_message_dict(m, clean_tid) for m in all_current_msgs]
+    clean_resp = await _resolve_ticket_username(db, clean_resp)
+    return SupportTicketResponse(**clean_resp)
 
 
 @router.patch("/tickets/{ticket_id}", response_model=SupportTicketResponse)
@@ -975,6 +1329,7 @@ async def reply_support_ticket(
         admin_msg_id = f"<AMT-REPLY-{secrets.token_hex(6)}@ametheus.games>"
 
     # Save ADMIN SupportMessage
+    admin_attachments = _normalize_ticket_attachments(payload.attachments)
     admin_msg = SupportMessage(
         ticket_id=clean_tid,
         thread_id=clean_tid,
@@ -991,6 +1346,7 @@ async def reply_support_ticket(
         direction="outbound",
         message_type="ADMIN",
         sender_role="ADMIN",
+        attachments=admin_attachments,
         created_at=now_iso,
     )
     admin_msg_doc = admin_msg.to_mongo()
@@ -1047,12 +1403,25 @@ async def reply_support_ticket(
         except Exception:
             pass
 
+    try:
+        await ws_manager.broadcast({
+            "type": "SUPPORT_TICKET_UPDATED",
+            "ticket_id": clean_tid,
+            "status": new_status,
+            "has_new_reply": False,
+            "last_message_at": now_iso,
+            "message": _clean_message_dict(admin_msg_doc, clean_tid),
+        })
+    except Exception:
+        pass
+
     refreshed = await db.support_tickets.find_one({"_id": doc["_id"]})
     clean_resp = _clean_ticket_doc(refreshed)
     # Ensure all messages including newest are returned
     all_current_msgs = await db.support_messages.find({"ticket_id": clean_tid}).sort("created_at", 1).to_list(length=200)
     if all_current_msgs:
         clean_resp["messages"] = [_clean_message_dict(m, clean_tid) for m in all_current_msgs]
+    clean_resp = await _resolve_ticket_username(db, clean_resp)
     return SupportTicketResponse(**clean_resp)
 
 

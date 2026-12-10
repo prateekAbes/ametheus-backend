@@ -480,3 +480,106 @@ async def test_update_profile_username_excludes_objectid_and_clerk_id_from_confl
             assert saved["needs_username"] is False
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_support_attachments_user_reply_and_access_control(mock_db):
+    """Users can upload attachments, attach them to tickets and replies, and fetch on demand with owner/admin RBAC."""
+    from app.api.deps import get_current_user_optional
+
+    player = User(
+        id="player_att_1",
+        clerk_user_id="clerk_player_att_1",
+        email="player1@example.com",
+        username="BladeRunner",
+        display_name="Blade Runner",
+        role="PLAYER",
+    )
+    other_player = User(
+        id="player_other_2",
+        clerk_user_id="clerk_other_2",
+        email="other@example.com",
+        username="Outsider",
+        display_name="Outsider",
+        role="PLAYER",
+    )
+    admin_user = User(
+        id="admin_att_1",
+        clerk_user_id="clerk_admin_att_1",
+        email="admin@ametheus.gg",
+        username="super_arbiter",
+        display_name="Super Arbiter",
+        role="SUPER_ADMIN",
+    )
+
+    active_user = {"user": player}
+    app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_current_user] = lambda: active_user["user"]
+    app.dependency_overrides[get_current_user_optional] = lambda: active_user["user"]
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            # 1. Upload screenshot attachment
+            upload_res = await ac.post(
+                "/api/v1/support/attachments",
+                files={"file": ("utr_proof.png", b"\x89PNG\r\n\x1a\nfakeimgdata", "image/png")},
+            )
+            assert upload_res.status_code == 201, upload_res.text
+            att1 = upload_res.json()
+            assert att1["filename"] == "utr_proof.png"
+            assert att1["url"] == f"/api/v1/support/attachments/{att1['id']}"
+
+            # 2. Create support ticket with attachment
+            create_res = await ac.post(
+                "/api/v1/support/tickets",
+                json={
+                    "name": "Blade Runner",
+                    "email": "player1@example.com",
+                    "category": "PAYMENT",
+                    "subject": "Deposit Proof",
+                    "description": "See attached screenshot.",
+                    "attachments": [att1],
+                },
+            )
+            assert create_res.status_code == 201, create_res.text
+            tid = create_res.json()["ticket_id"]
+
+            # 3. Upload log file & post user follow-up reply in thread
+            log_res = await ac.post(
+                "/api/v1/support/attachments",
+                files={"file": ("client.log", b"INFO started client\n", "text/plain")},
+            )
+            assert log_res.status_code == 201, log_res.text
+            att2 = log_res.json()
+
+            reply_res = await ac.post(
+                f"/api/v1/support/my-tickets/{tid}/reply",
+                json={"message": "Added client log too.", "attachments": [att2]},
+            )
+            assert reply_res.status_code == 200, reply_res.text
+            thread_data = reply_res.json()
+            assert thread_data["user_handle"] == "BladeRunner"
+            assert thread_data["status"] == "WAITING_FOR_ADMIN"
+            assert len(thread_data["messages"][0]["attachments"]) == 1
+            assert thread_data["messages"][-1]["attachments"][0]["filename"] == "client.log"
+
+            # 4. Owner can download attachment
+            dl_owner = await ac.get(att2["url"])
+            assert dl_owner.status_code == 200
+            assert dl_owner.content == b"INFO started client\n"
+
+            # 5. Another unrelated player is denied (403)
+            active_user["user"] = other_player
+            dl_other = await ac.get(att2["url"])
+            assert dl_other.status_code == 403
+            t_other = await ac.get(f"/api/v1/support/my-tickets/{tid}")
+            assert t_other.status_code == 403
+
+            # 6. Admin can fetch attachment on demand
+            active_user["user"] = admin_user
+            dl_admin = await ac.get(att1["url"])
+            assert dl_admin.status_code == 200
+            assert dl_admin.content == b"\x89PNG\r\n\x1a\nfakeimgdata"
+    finally:
+        app.dependency_overrides.clear()

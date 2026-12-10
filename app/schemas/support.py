@@ -2,6 +2,14 @@ from typing import List, Optional
 from pydantic import BaseModel, Field, EmailStr, ConfigDict
 
 
+class SupportAttachmentInput(BaseModel):
+    id: str
+    filename: str
+    content_type: str = "application/octet-stream"
+    size: int = 0
+    url: Optional[str] = None
+
+
 class SupportTicketCreateRequest(BaseModel):
     name: Optional[str] = None
     email: Optional[str] = None
@@ -11,6 +19,7 @@ class SupportTicketCreateRequest(BaseModel):
     subject: Optional[str] = None
     message: Optional[str] = None
     priority: Optional[str] = None
+    attachments: List[SupportAttachmentInput] = Field(default_factory=list)
 
 
 class SupportTicketUpdateRequest(BaseModel):
@@ -21,6 +30,12 @@ class SupportTicketUpdateRequest(BaseModel):
 class SupportTicketReplyRequest(BaseModel):
     message: str
     status: Optional[str] = None
+    attachments: List[SupportAttachmentInput] = Field(default_factory=list)
+
+
+class SupportTicketUserReplyRequest(BaseModel):
+    message: str = ""
+    attachments: List[SupportAttachmentInput] = Field(default_factory=list)
 
 
 class SupportEmailStatus(BaseModel):
