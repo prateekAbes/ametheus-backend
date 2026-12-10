@@ -71,7 +71,10 @@ def test_support_ticket_confirmation_email():
     assert "SUPPORT REQUEST" in html  # Contextual badge
     assert "Sarah Connor" in html
     assert "sarah@example.com" not in html  # Privacy
-    assert "My tournament prize pool deposit" in html
+    assert "Issue Summary" not in html
+    assert "Summary of your issue" not in text
+    assert "My tournament prize pool deposit" not in html
+    assert "My tournament prize pool deposit" not in text
     assert "View Support Ticket" in html  # Actionable CTA
     assert "Simply reply directly to this email" in html  # Support guidance
     assert "Simply reply directly to this email" in text

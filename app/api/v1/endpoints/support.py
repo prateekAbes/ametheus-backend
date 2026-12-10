@@ -122,18 +122,57 @@ def _clean_ticket_doc(doc: dict) -> dict:
         or raw_status == "ARCHIVED"
     )
     item["is_archived"] = is_arch
-    item["archived_at"] = str(item.get("archived_at")) if item.get("archived_at") else None
-    item["archived_by"] = item.get("archived_by")
-    item["archive_reason"] = item.get("archive_reason")
-    item["has_new_reply"] = bool(item.get("has_new_reply", False))
-    item["last_message_at"] = item.get("last_message_at")
-    item["last_message_by"] = item.get("last_message_by")
-
     now_iso = datetime.now(timezone.utc).isoformat()
+    def _to_opt_iso(val) -> Optional[str]:
+        if val is None or val == "":
+            return None
+        return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+    def _to_opt_str(val) -> Optional[str]:
+        if val is None:
+            return None
+        return str(val)
+
+    item["name"] = str(item.get("name") or "Player")
+    item["email"] = str(item.get("email") or "unknown@ametheus.games")
+    item["user_id"] = _to_opt_str(item.get("user_id"))
+    item["user_handle"] = _to_opt_str(item.get("user_handle"))
+    item["category"] = str(item.get("category") or "OTHER")
+    item["payment_type"] = _to_opt_str(item.get("payment_type"))
+    item["description"] = str(item.get("description") if item.get("description") is not None else "")
+    item["internal_notes"] = _to_opt_str(item.get("internal_notes"))
+    item["email_status"] = str(item.get("email_status") or "PENDING")
+    item["email_error"] = _to_opt_str(item.get("email_error"))
+    item["user_email_status"] = _to_opt_str(item.get("user_email_status"))
+    item["support_email_status"] = _to_opt_str(item.get("support_email_status"))
+    item["archived_at"] = _to_opt_iso(item.get("archived_at"))
+    item["archived_by"] = _to_opt_str(item.get("archived_by"))
+    item["archive_reason"] = _to_opt_str(item.get("archive_reason"))
+    item["resolved_at"] = _to_opt_iso(item.get("resolved_at"))
+    item["has_new_reply"] = bool(item.get("has_new_reply", False))
+    item["last_message_at"] = _to_opt_iso(item.get("last_message_at"))
+    item["last_message_by"] = _to_opt_str(item.get("last_message_by"))
+
     raw_created = item.get("created_at")
     raw_updated = item.get("updated_at")
     item["created_at"] = raw_created.isoformat() if hasattr(raw_created, "isoformat") else str(raw_created or now_iso)
     item["updated_at"] = raw_updated.isoformat() if hasattr(raw_updated, "isoformat") else str(raw_updated or item["created_at"])
+
+    raw_logs = item.get("logs") or []
+    cleaned_logs = []
+    tid_fallback = item.get("ticket_id") or item.get("id", "")
+    for l_idx, log_entry in enumerate(raw_logs):
+        if isinstance(log_entry, dict):
+            cleaned_logs.append({
+                "id": str(log_entry.get("id") or f"log_{l_idx}"),
+                "ticket_id": str(log_entry.get("ticket_id") or tid_fallback),
+                "action": str(log_entry.get("action") or "UPDATED"),
+                "timestamp": _to_opt_iso(log_entry.get("timestamp")) or item["updated_at"],
+                "actor": str(log_entry.get("actor") or "System"),
+                "actor_role": str(log_entry.get("actor_role") or "SYSTEM"),
+                "details": str(log_entry.get("details") or ""),
+            })
+    item["logs"] = cleaned_logs
 
     # Strict normalization to the standard support ticket statuses
     if raw_status in ("NEW", "UNREAD"):
@@ -822,7 +861,7 @@ async def get_users_with_support_tickets(
         {"$sort": {"created_at": -1, "_id": -1}},
         {
             "$group": {
-                "_id": {"$ifNull": ["$email", "$user_id"]},
+                "_id": {"$ifNull": ["$email", {"$ifNull": ["$user_id", {"$toString": "$_id"}]}]},
                 "email": {"$first": "$email"},
                 "user_name": {"$first": "$name"},
                 "user_id": {"$first": "$user_id"},
@@ -840,7 +879,10 @@ async def get_users_with_support_tickets(
     ]
 
     results = await db.support_tickets.aggregate(pipeline).to_list(100)
-    for r in results:
+    for idx, r in enumerate(results):
+        r["_id"] = str(r.get("_id") or r.get("email") or r.get("user_id") or f"group_{idx}")
+        if hasattr(r.get("latest_activity"), "isoformat"):
+            r["latest_activity"] = r["latest_activity"].isoformat()
         r["tickets"] = await _hydrate_ticket_docs(db, r.get("tickets", []))
         user_id = r.get("user_id")
         email = r.get("email")

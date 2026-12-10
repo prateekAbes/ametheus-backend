@@ -493,10 +493,19 @@ async def update_user_profile(
         if _is_reserved_username(new_username_lower) and not is_admin:
             raise HTTPException(status_code=400, detail=f"The username '{new_username}' is reserved and cannot be used.")
 
-        # Case-insensitive uniqueness check
+        # Case-insensitive uniqueness check excluding all ID representations of current_user
+        from bson import ObjectId
+        exclude_conditions: list[dict] = [{"_id": current_user.id}, {"id": current_user.id}]
+        if ObjectId.is_valid(str(current_user.id)):
+            exclude_conditions.append({"_id": ObjectId(str(current_user.id))})
+        if current_user.clerk_user_id:
+            exclude_conditions.extend([
+                {"clerk_user_id": current_user.clerk_user_id},
+                {"_id": current_user.clerk_user_id},
+            ])
         existing = await db.users.find_one({
             "username_lower": new_username_lower,
-            "_id": {"$ne": current_user.id},
+            "$nor": exclude_conditions,
         })
         if existing:
             raise HTTPException(status_code=409, detail=f"Username '{new_username}' is already taken. Please choose a different one.")

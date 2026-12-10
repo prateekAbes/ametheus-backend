@@ -366,3 +366,117 @@ async def test_unarchive_support_ticket_restores_to_active(client_with_admin):
     res_active = await ac.get("/api/v1/support/tickets?is_archived=false")
     active_ids = [t["ticket_id"] for t in res_active.json()["tickets"]]
     assert "AMT-RESTORE01" in active_ids
+
+
+@pytest.mark.asyncio
+async def test_legacy_datetime_archived_tickets_and_user_groups_render_cleanly(client_with_admin):
+    """Archived tickets with datetime fields or nullable metadata serialize without 500s in list and user-groups endpoints."""
+    ac, admin_user, mock_db = client_with_admin
+
+    now_dt = datetime.now(timezone.utc)
+    await mock_db.support_tickets.insert_one({
+        "_id": "AMT-LEG-ARC1",
+        "ticket_id": "AMT-LEG-ARC1",
+        "name": None,
+        "email": None,
+        "user_id": None,
+        "category": None,
+        "description": "Legacy archived thread",
+        "status": "ARCHIVED",
+        "is_archived": True,
+        "archived_at": now_dt,
+        "resolved_at": now_dt,
+        "last_message_at": now_dt,
+        "created_at": now_dt,
+        "updated_at": now_dt,
+        "messages": [
+            {
+                "id": "m1",
+                "ticket_id": "AMT-LEG-ARC1",
+                "sender_name": "Contender",
+                "sender_role": "USER",
+                "message": "Need help with archived bracket",
+                "created_at": now_dt,
+            }
+        ],
+        "logs": [
+            {
+                "id": "l1",
+                "action": "ARCHIVED",
+                "timestamp": now_dt,
+                "actor": admin_user.username,
+                "actor_role": "SUPER_ADMIN",
+                "details": "Archived old thread",
+            }
+        ],
+    })
+
+    res_list = await ac.get("/api/v1/support/tickets?is_archived=true")
+    assert res_list.status_code == 200, res_list.text
+    list_data = res_list.json()
+    assert list_data["total"] == 1
+    ticket = list_data["tickets"][0]
+    assert ticket["ticket_id"] == "AMT-LEG-ARC1"
+    assert ticket["is_archived"] is True
+    assert len(ticket["messages"]) == 1
+    assert isinstance(ticket["archived_at"], str)
+
+    res_groups = await ac.get("/api/v1/support/users-with-tickets?is_archived=true")
+    assert res_groups.status_code == 200, res_groups.text
+    groups = res_groups.json()
+    assert len(groups) == 1
+    assert groups[0]["_id"] is not None
+    assert groups[0]["tickets"][0]["ticket_id"] == "AMT-LEG-ARC1"
+
+
+@pytest.mark.asyncio
+async def test_update_profile_username_excludes_objectid_and_clerk_id_from_conflict(mock_db):
+    """Updating username on first attempt must not 409 against the current user's own ObjectId or clerk_user_id doc."""
+    from bson import ObjectId
+
+    oid = ObjectId()
+    clerk_id = "clerk_mobile_first_try"
+    await mock_db.users.insert_one({
+        "_id": oid,
+        "clerk_user_id": clerk_id,
+        "email": "mobileuser@example.com",
+        "username": "MobileAce",
+        "username_lower": "mobileace",
+        "display_name": "Mobile Ace",
+        "role": "PLAYER",
+        "has_chosen_username": False,
+        "needs_username": True,
+    })
+
+    current_user = User(
+        id=str(oid),
+        clerk_user_id=clerk_id,
+        email="mobileuser@example.com",
+        username="MobileAce",
+        display_name="Mobile Ace",
+        role="PLAYER",
+        has_chosen_username=False,
+        needs_username=True,
+    )
+    app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_current_user] = lambda: current_user
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            res = await ac.patch(
+                "/api/v1/auth/me",
+                json={"username": "MobileAce", "display_name": "Mobile Ace"},
+            )
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["username"] == "MobileAce"
+            assert body["has_chosen_username"] is True
+            assert body["needs_username"] is False
+
+            saved = await mock_db.users.find_one({"_id": oid})
+            assert saved["username"] == "MobileAce"
+            assert saved["has_chosen_username"] is True
+            assert saved["needs_username"] is False
+    finally:
+        app.dependency_overrides.clear()

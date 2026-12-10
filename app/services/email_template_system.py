@@ -279,13 +279,12 @@ def render_message_card(
 def build_support_ticket_confirmation_email(ticket: dict) -> Tuple[str, str, str]:
     """
     Renders receipt confirmation when a user submits a support ticket.
-    Sender: support@ametheus.games
-    Reply-To: support@ametheus.games
+    Sender: noreply@ametheus.games
+    Reply-To: support.inbound@ametheus.games
     """
     ticket_id = ticket.get("ticket_id") or ticket.get("id") or "AMT-000000"
     user_name = ticket.get("name", "Contender")
     category = ticket.get("category", "General Inquiry").replace("_", " ").title()
-    description = (ticket.get("description") or "").strip()
     status_raw = ticket.get("status", "WAITING_FOR_ADMIN")
 
     # Clean display status
@@ -301,7 +300,6 @@ def build_support_ticket_confirmation_email(ticket: dict) -> Tuple[str, str, str
         ("Category", category, COLOR_TEXT_WHITE),
     ]
     data_table_html = render_data_table(data_rows)
-    description_card = render_message_card(description, header_label="Issue Summary", accent_color=ACCENT_SKY) if description else ""
 
     content_html = f"""
     <p style="margin: 0 0 16px 0; font-size: 14px; line-height: 1.6; color: {COLOR_TEXT_PRIMARY};">
@@ -309,8 +307,6 @@ def build_support_ticket_confirmation_email(ticket: dict) -> Tuple[str, str, str
     </p>
 
     {data_table_html}
-
-    {description_card}
     """
 
     guidance = "Need to add details or attach more information? Simply reply directly to this email to update your ticket."
@@ -338,9 +334,6 @@ Status:    {friendly_status}
 Category:  {category}
 
 Our support team is reviewing your inquiry and will follow up shortly.
-
-Summary of your issue:
-{description}
 
 Need to add more information? Simply reply directly to this email to update your ticket.
 
