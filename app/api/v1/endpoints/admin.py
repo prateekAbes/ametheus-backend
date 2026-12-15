@@ -1,8 +1,8 @@
 import re
-from typing import List, Optional, Dict, Any, Tuple
+from typing import List, Optional, Dict, Any, Tuple, Union
 from datetime import datetime, timezone, timedelta
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, status, Request, Response, Query
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Response, Query, Header
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.api.deps import get_db, get_current_user, require_super_admin, require_organizer
 from app.models.user import User
@@ -960,10 +960,15 @@ class PayoutRejectPayload(BaseModel):
     rejection_reason: str
 
 class CreateWinningPayoutPayload(BaseModel):
-    user_id: str
-    game_id: str
-    rank_or_placement: str
-    amount_inr: float
+    user_id: Optional[str] = None
+    recipient_user_id: Optional[str] = None
+    tournament_id: Optional[str] = None
+    game_id: Optional[str] = None
+    placement: Optional[str] = None
+    rank_or_placement: Optional[str] = None
+    team_name: Optional[str] = None
+    amount_inr: Optional[Union[float, int, str]] = None
+    amount: Optional[Union[float, int, str]] = None
     destination: str = "WALLET"  # WALLET, UPI
     upi_id: Optional[str] = None
 
@@ -1932,71 +1937,76 @@ async def list_admin_payouts(
         d.pop("_id", None)
         d["amount_inr"] = d.get("amount_paise", 0) / 100
         d["is_archived"] = bool(d.get("is_archived", False))
+        d["recipient_user_id"] = d.get("recipient_user_id") or d.get("user_id")
+        d["recipient_username"] = d.get("recipient_username") or d.get("user_name")
+        d["placement"] = d.get("placement") or d.get("rank_or_placement")
         if d.get("archived_at") and hasattr(d["archived_at"], "isoformat"):
             d["archived_at"] = d["archived_at"].isoformat()
+        if d.get("issued_at") and hasattr(d["issued_at"], "isoformat"):
+            d["issued_at"] = d["issued_at"].isoformat()
     return docs
 
+
 @router.post("/payouts/create-winning")
+@router.post("/tournaments/payouts")
 async def create_winning_payout(
     payload: CreateWinningPayoutPayload,
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     admin_user: User = Depends(require_super_admin),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    import uuid
-    game = await db.games.find_one({"$or": [{"_id": payload.game_id}, {"id": payload.game_id}, {"slug": payload.game_id}]})
-    game_name = game.get("name") if game else "Game"
+    from app.services.prize_payout_service import issue_tournament_prize_payout
 
-    user = await db.users.find_one({"$or": [{"_id": payload.user_id}, {"id": payload.user_id}]})
-    user_name = user.get("display_name") or user.get("username") if user else "Gamer"
-
-    amount_paise = int(round(payload.amount_inr * 100))
-
-    from app.models.payment import Payout
-    from app.services.wallet_service import credit_wallet_funds
-    from datetime import datetime, timezone
-
-    if payload.destination.upper() == "WALLET":
-        # Instant credit to wallet
-        await credit_wallet_funds(
-            db=db,
-            user_id=payload.user_id,
-            amount_paise=amount_paise,
-            txn_type="GAME_WINNING",
-            reference_id=f"win_{uuid.uuid4().hex[:8]}",
-            description=f"Prize for {payload.rank_or_placement} in {game_name}",
-            admin_id=admin_user.id,
-        )
-        payout = Payout(
-            payout_type="GAME_WINNING",
-            user_id=payload.user_id,
-            user_name=user_name,
-            amount_paise=amount_paise,
-            destination="WALLET",
-            game_id=payload.game_id,
-            game_name=game_name,
-            rank_or_placement=payload.rank_or_placement,
-            status="PAID",
-            admin_id=admin_user.id,
-            paid_at=datetime.now(timezone.utc),
-        )
-        await db.payouts.insert_one(payout.to_mongo())
-        return {"status": "success", "message": f"Prize of ₹{payload.amount_inr:.2f} credited to user wallet."}
-
-    # Destination is UPI
-    payout = Payout(
-        payout_type="GAME_WINNING",
-        user_id=payload.user_id,
-        user_name=user_name,
-        amount_paise=amount_paise,
-        destination="UPI",
-        upi_id=payload.upi_id,
-        game_id=payload.game_id,
-        game_name=game_name,
-        rank_or_placement=payload.rank_or_placement,
-        status="PENDING",
+    target_user_id = (
+        payload.recipient_user_id
+        if payload.recipient_user_id is not None
+        else (payload.user_id or "")
     )
-    await db.payouts.insert_one(payout.to_mongo())
-    return {"status": "success", "message": "UPI winning payout created and waiting for disbursement."}
+    resolved_placement = (
+        payload.placement
+        if payload.placement is not None
+        else (payload.rank_or_placement or "")
+    )
+    raw_amount = payload.amount_inr if payload.amount_inr is not None else payload.amount
+
+    result = await issue_tournament_prize_payout(
+        db=db,
+        recipient_user_id=target_user_id,
+        amount_inr=raw_amount,
+        placement=resolved_placement,
+        admin_id=admin_user.id,
+        tournament_id=payload.tournament_id,
+        game_id=payload.game_id,
+        team_name=payload.team_name,
+        destination=payload.destination,
+        upi_id=payload.upi_id,
+        idempotency_key=idempotency_key,
+    )
+
+    if not result.get("idempotent_replay"):
+        await record_audit_log(
+            db=db,
+            operator=admin_user.username,
+            role="SUPER_ADMIN",
+            action="ISSUE_PRIZE_PAYOUT",
+            target=(
+                f"User {result['recipient_user_id']} | ₹{result['amount_inr']:.2f} "
+                f"| {result['tournament_title']} ({result['placement']}) | Txn {result['transaction_id']}"
+            ),
+        )
+
+    return result
+
+
+@router.get("/tournaments/winners/latest")
+async def latest_tournament_winners(
+    limit: int = Query(20, ge=1, le=200),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    from app.services.prize_payout_service import get_latest_tournament_winners
+
+    return await get_latest_tournament_winners(db=db, limit=limit)
 
 @router.post("/payouts/{payout_id}/complete")
 async def complete_payout(

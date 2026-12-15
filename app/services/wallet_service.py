@@ -139,18 +139,21 @@ async def credit_wallet_funds(
     reference_id: Optional[str],
     description: str,
     admin_id: Optional[str] = None,
+    ledger_id: Optional[str] = None,
+    extra_ledger_fields: Optional[Dict[str, Any]] = None,
 ) -> int:
     """
-    Credits funds to user's available wallet balance atomically and inserts ledger entry.
+    Credits funds strictly by canonical `user_id` atomically and inserts an immutable ledger entry.
     """
     amount_paise = int(amount_paise)
     if amount_paise <= 0:
-        raise HTTPException(status_code=400, detail="Credit amount must be greater than zero")
+        raise HTTPException(status_code=422, detail="Credit amount must be greater than zero")
 
     user = await db.users.find_one({"$or": [{"_id": user_id}, {"id": user_id}]})
     if not user:
         raise HTTPException(status_code=404, detail="User account not found")
 
+    canonical_uid = str(user.get("id") or user.get("_id"))
     current_avail, _ = await _normalize_user_wallet_fields(db, user)
 
     updated = await db.users.find_one_and_update(
@@ -164,16 +167,22 @@ async def credit_wallet_funds(
 
     await db.users.update_one({"_id": user["_id"]}, {"$set": {"inr_balance": f"{new_avail / 100:.2f}"}})
 
-    ledger = WalletLedger(
-        user_id=user_id,
-        txn_type=txn_type,
-        amount_paise=amount_paise,
-        balance_before_paise=current_avail,
-        balance_after_paise=new_avail,
-        reference_id=reference_id,
-        description=description,
-        admin_id=admin_id,
-    )
+    ledger_kwargs: Dict[str, Any] = {
+        "user_id": canonical_uid,
+        "txn_type": txn_type,
+        "amount_paise": amount_paise,
+        "balance_before_paise": current_avail,
+        "balance_after_paise": new_avail,
+        "reference_id": reference_id,
+        "description": description,
+        "admin_id": admin_id,
+    }
+    if ledger_id:
+        ledger_kwargs["id"] = ledger_id
+    if extra_ledger_fields:
+        ledger_kwargs.update(extra_ledger_fields)
+
+    ledger = WalletLedger(**ledger_kwargs)
     await db.wallet_ledger.insert_one(ledger.to_mongo())
     return new_avail
 

@@ -96,7 +96,21 @@ class GamePayment(BaseModel):
 class WalletLedger(BaseModel):
     id: str = Field(default_factory=generate_uuid)
     user_id: str
-    txn_type: str  # WALLET_TOPUP, GAME_ENTRY_PAYMENT, GAME_WINNING, WALLET_WITHDRAWAL, ADMIN_ADJUSTMENT
+    txn_type: str  # WALLET_TOPUP, GAME_ENTRY_PAYMENT, GAME_WINNING, PRIZE_PAYOUT, WALLET_WITHDRAWAL, ADMIN_ADJUSTMENT
+    type: Optional[str] = None  # e.g., "prize_payout"
+    payout_id: Optional[str] = None
+    transaction_id: Optional[str] = None
+    tournament_id: Optional[str] = None
+    tournament_title: Optional[str] = None
+    game: Optional[str] = None
+    placement: Optional[str] = None
+    recipient_user_id: Optional[str] = None
+    recipient_username: Optional[str] = None
+    team_name: Optional[str] = None
+    amount: Optional[float] = None
+    status: Optional[str] = None
+    issued_by_admin_id: Optional[str] = None
+    issued_at: Optional[str] = None
     amount_paise: int  # Positive for credit, negative for debit
     balance_before_paise: int
     balance_after_paise: int
@@ -128,18 +142,29 @@ class WalletLedger(BaseModel):
 
 class Payout(BaseModel):
     id: str = Field(default_factory=generate_uuid)
-    payout_type: str  # GAME_WINNING, WALLET_WITHDRAWAL
+    payout_type: str  # GAME_WINNING, PRIZE_PAYOUT, WALLET_WITHDRAWAL
     user_id: str
     user_name: Optional[str] = None
+    recipient_user_id: Optional[str] = None
+    recipient_username: Optional[str] = None
+    team_name: Optional[str] = None
     amount_paise: int
     destination: str = "UPI"  # UPI, WALLET
     upi_id: Optional[str] = None
+    tournament_id: Optional[str] = None
+    tournament_title: Optional[str] = None
     game_id: Optional[str] = None
     game_name: Optional[str] = None
+    placement: Optional[str] = None
     rank_or_placement: Optional[str] = None
-    status: str = "PENDING"  # PENDING, PAID, REJECTED
+    transaction_id: Optional[str] = None
+    payout_key: Optional[str] = None
+    idempotency_key: Optional[str] = None
+    status: str = "PENDING"  # PROCESSING, PENDING, PAID, REJECTED
     outgoing_utr: Optional[str] = None
     admin_id: Optional[str] = None
+    issued_by_admin_id: Optional[str] = None
+    issued_at: Optional[datetime] = None
     paid_at: Optional[datetime] = None
     rejection_reason: Optional[str] = None
     is_dummy: bool = False

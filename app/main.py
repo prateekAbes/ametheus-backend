@@ -192,6 +192,47 @@ async def api_webhooks_resend_inbound_alias(request: Request):
     return await resend_inbound_webhook(request, db)
 
 
+# Top-level admin prize payout & latest winners aliases (matches /api/admin/tournaments/...)
+from typing import Optional as _Opt
+from fastapi import Depends as _Depends, Header as _Header, Query as _Query
+from app.api.v1.endpoints.admin import (
+    CreateWinningPayoutPayload as _CreateWinningPayoutPayload,
+    User as _AdminAliasUser,
+    create_winning_payout as _create_winning_payout_handler,
+    get_db as _alias_get_db,
+    latest_tournament_winners as _latest_tournament_winners_handler,
+    require_super_admin as _alias_require_super_admin,
+)
+
+
+@app.post("/api/admin/tournaments/payouts")
+async def api_admin_tournaments_payouts_alias(
+    payload: _CreateWinningPayoutPayload,
+    idempotency_key: _Opt[str] = _Header(default=None, alias="Idempotency-Key"),
+    admin_user: _AdminAliasUser = _Depends(_alias_require_super_admin),
+    db= _Depends(_alias_get_db),
+):
+    return await _create_winning_payout_handler(
+        payload=payload,
+        idempotency_key=idempotency_key,
+        admin_user=admin_user,
+        db=db,
+    )
+
+
+@app.get("/api/admin/tournaments/winners/latest")
+async def api_admin_tournaments_winners_latest_alias(
+    limit: int = _Query(20, ge=1, le=200),
+    admin_user: _AdminAliasUser = _Depends(_alias_require_super_admin),
+    db= _Depends(_alias_get_db),
+):
+    return await _latest_tournament_winners_handler(
+        limit=limit,
+        admin_user=admin_user,
+        db=db,
+    )
+
+
 @app.get("/")
 async def root():
     return {
