@@ -11,16 +11,12 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.api.deps import get_db, get_current_user, get_current_user_optional, require_organizer
 from app.core.ws import ws_manager
 from app.services.attachment_storage import (
-    compute_file_sha256_and_size,
     get_attachment_dirs,
     ingest_attachment_bytes_to_quarantine,
+    open_verified_regular_file,
     safe_attachment_path,
     sanitize_display_filename,
     validate_uuid4_attachment_id,
-)
-from app.services.attachment_validator import (
-    SAFE_INLINE_PREVIEW_MIMES,
-    check_path_is_regular_file,
 )
 from app.services.attachment_scan_orchestrator import trigger_scan_worker
 from app.models.user import User
@@ -594,19 +590,21 @@ async def get_support_attachment(
 
     dirs = get_attachment_dirs()
     clean_path = safe_attachment_path(dirs.clean, uid)
-    fs_err = check_path_is_regular_file(str(clean_path))
-    if fs_err:
-        raise HTTPException(status_code=404, detail="Verified clean attachment file not found in storage.")
 
     try:
-        disk_sha, disk_size = compute_file_sha256_and_size(clean_path)
+        fd, disk_sha, disk_size = open_verified_regular_file(clean_path)
     except PermissionError:
         raise HTTPException(status_code=403, detail="Clean attachment storage permission check failed.")
     except (FileNotFoundError, OSError):
         raise HTTPException(status_code=404, detail="Verified clean attachment file not found in storage.")
+
     expected_sha = str(att_doc.get("sha256") or "").strip().lower()
     expected_size = int(att_doc.get("size_bytes") or att_doc.get("size") or 0)
-    if not expected_sha or disk_sha != expected_sha or (expected_size > 0 and disk_size != expected_size):
+    if not expected_sha or disk_sha != expected_sha or expected_size <= 0 or disk_size != expected_size:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise HTTPException(status_code=409, detail="Clean attachment integrity verification failed.")
 
     verified_mime = str(att_doc.get("detected_mime") or "").strip().lower()
@@ -614,22 +612,26 @@ async def get_support_attachment(
         verified_mime = "application/octet-stream"
 
     filename = _sanitize_attachment_filename(att_doc.get("original_filename") or att_doc.get("filename"))
-    disposition = "inline" if verified_mime in SAFE_INLINE_PREVIEW_MIMES else "attachment"
 
     async def _file_stream():
-        with open(clean_path, "rb") as fp:
+        try:
             while True:
-                chunk = fp.read(65536)
+                chunk = os.read(fd, 65536)
                 if not chunk:
                     break
                 yield chunk
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     return StreamingResponse(
         _file_stream(),
         media_type=verified_mime,
         headers={
             "Cache-Control": "private, no-store",
-            "Content-Disposition": f'{disposition}; filename="{filename}"',
+            "Content-Disposition": f'attachment; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox",
         },

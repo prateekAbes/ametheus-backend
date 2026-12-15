@@ -399,12 +399,20 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
             if dl_url and (dl_url.startswith("http://") or dl_url.startswith("https://")) and (settings.RESEND_API_KEY or att.get("_fetch_in_test")):
                 try:
                     import httpx
-                    async with httpx.AsyncClient(timeout=20.0) as client:
-                        dl_resp = await client.get(dl_url)
-                        if dl_resp.status_code == 200 and dl_resp.content is not None:
-                            raw_bytes = dl_resp.content
-                        else:
-                            fetch_failed = True
+                    max_cap = int(settings.ATTACHMENT_MAX_SIZE_BYTES) + 1
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=5.0)) as client:
+                        async with client.stream("GET", dl_url) as dl_resp:
+                            if dl_resp.status_code == 200:
+                                buf = bytearray()
+                                async for chunk in dl_resp.aiter_bytes(65536):
+                                    if not chunk:
+                                        continue
+                                    buf.extend(chunk)
+                                    if len(buf) > max_cap:
+                                        break
+                                raw_bytes = bytes(buf)
+                            else:
+                                fetch_failed = True
                 except Exception as dl_err:
                     logger.warning(f"[RESEND INBOUND] Failed to download attachment '{raw_filename}': {dl_err}")
                     fetch_failed = True

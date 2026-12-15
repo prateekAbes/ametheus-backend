@@ -1,6 +1,6 @@
 import os
 from typing import List, Union, Optional
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -87,8 +87,9 @@ class Settings(BaseSettings):
     ATTACHMENT_MAX_ARCHIVE_RATIO: float = 50.0
     ATTACHMENT_SCANNER_ENABLED: bool = True
     ATTACHMENT_SCANNER_SOCKET_PATH: str = "/run/ametheus-scanner/scanner.sock"
-    ATTACHMENT_SCANNER_CONNECT_TIMEOUT_SECONDS: float = 5.0
-    ATTACHMENT_SCANNER_TIMEOUT_SECONDS: float = 90.0
+    ATTACHMENT_SCANNER_CONNECT_TIMEOUT_SECONDS: float = 2.0
+    ATTACHMENT_SCANNER_TIMEOUT_SECONDS: float = 45.0
+    ATTACHMENT_CONTAINER_TIMEOUT_SECONDS: float = 30.0
     ATTACHMENT_SCAN_LEASE_SECONDS: int = 240
     ATTACHMENT_SCAN_MAX_RETRIES: int = 5
     ATTACHMENT_SCAN_RETRY_BASE_SECONDS: int = 15
@@ -97,10 +98,37 @@ class Settings(BaseSettings):
     ATTACHMENT_CLAMAV_DB_DIR: Optional[str] = None
     ATTACHMENT_CLAMAV_UID: int = 1002
     ATTACHMENT_CLAMAV_GID: int = 1002
+    ATTACHMENT_UBUNTU_GID: Optional[int] = None
+    CLAMAV_MAX_SCANTIME_MS: int = 25000
     ATTACHMENT_SCANNER_CPUS: str = "1.0"
     ATTACHMENT_SCANNER_MEMORY: str = "1536m"
     ATTACHMENT_SCANNER_PIDS_LIMIT: int = 64
     ATTACHMENT_SCANNER_TMPFS_SIZE: str = "64m"
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_v2_attachment_env_aliases(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        updated = dict(data)
+        alias_map = {
+            "ATTACHMENT_STORAGE_ROOT": "ATTACHMENTS_ROOT_DIR",
+            "ATTACHMENT_SCANNER_SOCKET_PATH": "SCANNER_SOCKET_PATH",
+            "ATTACHMENT_CLAMAV_IMAGE": "CLAMAV_IMAGE_DIGEST",
+            "ATTACHMENT_CLAMAV_DB_DIR": "CLAMAV_DB_DIR",
+            "ATTACHMENT_MAX_SIZE_BYTES": "MAX_ATTACHMENT_BYTES",
+            "ATTACHMENT_SCAN_MAX_RETRIES": "MAX_SCAN_ATTEMPTS",
+            "ATTACHMENT_CONTAINER_TIMEOUT_SECONDS": "CONTAINER_TIMEOUT_SECONDS",
+            "ATTACHMENT_CLAMAV_GID": "CLAMAV_GID",
+            "ATTACHMENT_CLAMAV_UID": "CLAMAV_UID",
+            "ATTACHMENT_UBUNTU_GID": "UBUNTU_GID",
+        }
+        for canonical_field, v2_env in alias_map.items():
+            if canonical_field not in updated or updated[canonical_field] is None:
+                v2_val = os.getenv(v2_env)
+                if v2_val is not None and v2_val.strip() != "":
+                    updated[canonical_field] = v2_val.strip()
+        return updated
 
     @field_validator(
         "EMAIL_ENABLED",

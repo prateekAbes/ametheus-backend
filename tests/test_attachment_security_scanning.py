@@ -1,12 +1,15 @@
 import asyncio
 import base64
+import errno
 import hashlib
 import json
 import multiprocessing
 import os
 import stat
+import subprocess
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -46,13 +49,15 @@ from app.workers.attachment_scanner_worker import (
     parse_worker_request,
     process_scan_request,
     read_verified_receipt,
+    recover_worker_state,
+    serve_unix_socket,
     validate_pinned_image_ref,
 )
 
 PINNED_TEST_IMAGE = "clamav/clamav@sha256:" + ("a" * 64)
 
 
-# Picklable module-level worker helpers for cross-process concurrency test (Windows spawn-safe)
+# Picklable module-level worker helper for cross-process concurrency test (Windows spawn-safe)
 async def _cross_process_clean_runner(_config, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
     await asyncio.sleep(0.15)
     return ContainerRunResult(exit_code=0, stdout="", stderr="")
@@ -194,17 +199,14 @@ def test_no_host_side_zip_decompression_and_worker_is_standalone(tmp_path):
     assert not hasattr(attachment_validator, "zipfile")
     assert not hasattr(worker_mod, "zipfile")
 
-    # Even if an unverified zip header arrives, host only inspects O(1) magic bytes;
-    # archive explosion/encryption inspection happens strictly inside the clamscan container.
     raw_zip_header = tmp_path / "bundle.zip"
     raw_zip_header.write_bytes(b"PK\x03\x04\x14\x00\x00\x00\x08\x00malformed_body_not_decompressed_on_host")
     res_zip = validate_attachment_file(str(raw_zip_header), "bundle.zip")
     assert res_zip.passed is True
     assert res_zip.detected_mime == "application/zip"
 
-    # Worker subprocess check without FastAPI/Motor loaded in fresh interpreter
     backend_root = Path(__file__).resolve().parents[1]
-    proc = __import__("subprocess").run(
+    proc = subprocess.run(
         [
             sys.executable,
             "-c",
@@ -239,7 +241,6 @@ async def test_streaming_quarantine_blocks_oversized_upload_without_touching_tmp
     assert att_doc["scan_status"] == "blocked"
     assert att_doc["scan_reason_code"] == "BLOCKED_MAX_SIZE_EXCEEDED"
     assert att_doc["storage_path"] is None
-    # FastAPI (ubuntu) must not create/populate root-owned tmp/, blocked/, or clean/
     assert list(dirs.quarantine.iterdir()) == []
     assert not dirs.tmp.exists()
     assert not dirs.blocked.exists()
@@ -247,10 +248,10 @@ async def test_streaming_quarantine_blocks_oversized_upload_without_touching_tmp
 
 
 # =====================================================================
-# 2. DOCKER ENTRYPOINT, IMAGE PINNING & SOCKET PROTOCOL SECURITY TESTS
+# 2. PROTOCOL v2.0 CLAMAV 1.5.5 FLAGS, PINNING & SOCKET SECURITY TESTS
 # =====================================================================
 
-def test_pinned_image_validation_and_exact_docker_cli_args(tmp_path):
+def test_pinned_image_validation_and_exact_v2_docker_cli_args(tmp_path):
     assert validate_pinned_image_ref("clamav/clamav:1.5_base-debian13-slim") is not None
     assert validate_pinned_image_ref("clamav/clamav@sha256:REPLACE_WITH_VERIFIED_IMAGE_DIGEST") is not None
     assert validate_pinned_image_ref("clamav/clamav@sha256:xyz") is not None
@@ -258,14 +259,11 @@ def test_pinned_image_validation_and_exact_docker_cli_args(tmp_path):
 
     cfg = _worker_cfg(tmp_path)
     req_id = str(uuid.uuid4())
-    payload_path = cfg.tmp_dir / f"scan-{req_id}" / "payload"
+    payload_path = cfg.staging_dir / req_id / "payload"
     args = build_clamscan_docker_args(cfg, payload_host_path=payload_path, request_id=req_id)
 
     assert args[:6] == ["docker", "run", "--rm", "--pull=never", "--name", f"ametheus-scan-{req_id}"]
-    assert "--entrypoint" in args
-    ep_idx = args.index("--entrypoint")
-    assert args[ep_idx + 1] == "clamscan"
-
+    assert args[args.index("--entrypoint") + 1] == "clamscan"
     assert "--network=none" in args
     assert "--read-only" in args
     assert "--cap-drop=ALL" in args
@@ -282,13 +280,24 @@ def test_pinned_image_validation_and_exact_docker_cli_args(tmp_path):
 
     img_idx = args.index(PINNED_TEST_IMAGE)
     clam_flags = args[img_idx + 1 :]
-    assert "--scan-archive=yes" in clam_flags
-    assert "--alert-exceeds-max=yes" in clam_flags
-    assert "--alert-encrypted=yes" in clam_flags
-    assert f"--max-filesize={cfg.max_size_bytes}" in clam_flags
-    assert f"--max-scansize={cfg.archive_max_scansize}" in clam_flags
-    assert f"--max-files={cfg.archive_max_files}" in clam_flags
-    assert f"--max-recursion={cfg.archive_max_recursion}" in clam_flags
+    for required_flag in (
+        "--database=/var/lib/clamav",
+        "--tempdir=/tmp",
+        "--scan-archive=yes",
+        "--alert-exceeds-max=yes",
+        "--alert-encrypted=yes",
+        "--alert-broken=yes",
+        "--follow-file-symlinks=0",
+        "--follow-dir-symlinks=0",
+        f"--max-filesize={cfg.max_size_bytes}",
+        f"--max-scansize={cfg.archive_max_scansize}",
+        f"--max-files={cfg.archive_max_files}",
+        f"--max-recursion={cfg.archive_max_recursion}",
+        f"--max-scantime={cfg.max_scantime_ms}",
+        "--no-summary",
+        "--stdout",
+    ):
+        assert required_flag in clam_flags
     assert clam_flags[-1] == "/scan/payload"
 
 
@@ -312,13 +321,11 @@ def test_worker_socket_protocol_rejects_arbitrary_fields_and_bad_inputs():
             parse_worker_request(json.dumps(payload).encode("utf-8"), max_size_bytes=4096)
         assert exc_info.value.reason_code == "PROTOCOL_UNEXPECTED_FIELDS"
 
-    # Path traversal in attachment_id
     trav = dict(valid, attachment_id="../../etc/passwd")
     with pytest.raises(worker_mod.ProtocolValidationError) as exc_trav:
         parse_worker_request(json.dumps(trav).encode("utf-8"), max_size_bytes=4096)
     assert exc_trav.value.reason_code == "PROTOCOL_INVALID_UUID"
 
-    # Numeric size exceeding limit or negative
     for bad_size in (0, -5, True, 5000):
         sz = dict(valid, expected_size_bytes=bad_size)
         with pytest.raises(worker_mod.ProtocolValidationError) as exc_sz:
@@ -333,7 +340,6 @@ async def test_worker_unpinned_image_and_subprocess_timeout_cleanup(tmp_path, mo
     req_id = str(uuid.uuid4())
     sha = hashlib.sha256(content).hexdigest()
 
-    # 1. Unpinned image fails closed without removing quarantine file
     bad_cfg = _worker_cfg(tmp_path, clamav_image="clamav/clamav:1.5_base-debian13-slim")
     q_file = bad_cfg.quarantine_dir / att_id
     q_file.write_bytes(content)
@@ -346,7 +352,6 @@ async def test_worker_unpinned_image_and_subprocess_timeout_cleanup(tmp_path, mo
     assert res_unpinned["reason_code"] == "UNPINNED_SCANNER_IMAGE"
     assert q_file.exists()
 
-    # 2. Timeout kills subprocess + calls `docker rm -f ametheus-scan-{req_id}`, cleans tmp staging, preserves quarantine
     cfg = _worker_cfg(tmp_path, clamav_image=PINNED_TEST_IMAGE)
     cfg = WorkerConfig(**{**cfg.__dict__, "scanner_timeout_seconds": 0.05})
     calls = []
@@ -387,25 +392,99 @@ async def test_worker_unpinned_image_and_subprocess_timeout_cleanup(tmp_path, mo
     assert any("rm" in c and f"ametheus-scan-{req_id}" in c for c in calls)
     assert any("--entrypoint" in c and "clamscan" in c for c in calls)
     assert q_file.exists()
-    assert not (cfg.tmp_dir / f"scan-{req_id}").exists()
+    assert not (cfg.staging_dir / req_id).exists()
+    assert not (cfg.clean_dir / att_id).exists()
+
+
+@pytest.mark.asyncio
+async def test_worker_exit_codes_0_1_2_and_archive_alerts(tmp_path):
+    cfg = _worker_cfg(tmp_path)
+    payload_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRexitcodes"
+    sha = hashlib.sha256(payload_bytes).hexdigest()
+
+    # Exit 0 -> clean/ + durable receipt (scanner_image_digest) + quarantine removed
+    att0 = str(uuid.uuid4())
+    (cfg.quarantine_dir / att0).write_bytes(payload_bytes)
+    saw_payload_before_clean = []
+
+    async def _run_clean(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        # Protocol v2.0 Task 1.1: clean/ must NOT contain the file while ClamAV is scanning staging/
+        saw_payload_before_clean.append(not (cfg.clean_dir / att0).exists() and payload_host_path.exists())
+        return ContainerRunResult(exit_code=0, stdout="", stderr="")
+
+    r0 = await process_scan_request(cfg, ScanRequest(1, str(uuid.uuid4()), att0, sha, len(payload_bytes)), scan_runner=_run_clean)
+    assert saw_payload_before_clean == [True]
+    assert r0["verdict"] == "clean" and r0["scanner_image_digest"] == PINNED_TEST_IMAGE
+    assert (cfg.clean_dir / att0).exists() and not (cfg.quarantine_dir / att0).exists()
+
+    # Exit 1 variants: encrypted archive, broken archive, limit exceeded -> blocked/
+    for idx, (stdout_line, expected_reason) in enumerate([
+        ("/scan/payload: Heuristics.Encrypted.Zip FOUND\n", "ENCRYPTED_ARCHIVE_BLOCKED"),
+        ("/scan/payload: Heuristics.Broken.Executable FOUND\n", "ARCHIVE_BROKEN_BLOCKED"),
+        ("/scan/payload: Heuristics.Limits.Exceeded FOUND\n", "ARCHIVE_LIMIT_EXCEEDED"),
+        ("/scan/payload: Win.Test.EICAR_HDB-1 FOUND\n", "MALWARE_DETECTED"),
+    ]):
+        att_b = str(uuid.uuid4())
+        b_bytes = payload_bytes + bytes([idx])
+        (cfg.quarantine_dir / att_b).write_bytes(b_bytes)
+
+        async def _run_alert(_c, *, payload_host_path: Path, request_id: str, line=stdout_line) -> ContainerRunResult:
+            return ContainerRunResult(exit_code=1, stdout=line, stderr="")
+
+        rb = await process_scan_request(
+            cfg,
+            ScanRequest(1, str(uuid.uuid4()), att_b, hashlib.sha256(b_bytes).hexdigest(), len(b_bytes)),
+            scan_runner=_run_alert,
+        )
+        assert rb["verdict"] == "blocked" and rb["retryable"] is False
+        assert rb["reason_code"] == expected_reason
+        assert (cfg.blocked_dir / att_b).exists() and not (cfg.clean_dir / att_b).exists()
+        assert not (cfg.quarantine_dir / att_b).exists()
+
+    # Exit 2 -> fail-closed error, quarantine preserved intact
+    att2 = str(uuid.uuid4())
+    (cfg.quarantine_dir / att2).write_bytes(payload_bytes)
+
+    async def _run_err(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        return ContainerRunResult(exit_code=2, stdout="", stderr="database load error")
+
+    r2 = await process_scan_request(cfg, ScanRequest(1, str(uuid.uuid4()), att2, sha, len(payload_bytes)), scan_runner=_run_err)
+    assert r2["verdict"] == "error" and r2["retryable"] is True
+    assert (cfg.quarantine_dir / att2).exists()
+    assert not (cfg.clean_dir / att2).exists()
 
 
 # =====================================================================
-# 3. CRASH RECOVERY, HASH MISMATCH SEMANTICS & PERMISSION FAILURES
+# 3. CRASH RECOVERY, TOCTOU INODE/SYMLINK PROTECTION & HASH SEMANTICS
 # =====================================================================
 
 @pytest.mark.asyncio
-async def test_worker_crash_recovery_boundaries_and_receipt_verification(tmp_path):
+async def test_worker_crash_recovery_startup_audit_and_replay(tmp_path):
     cfg = _worker_cfg(tmp_path)
     content = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRcrashrecovery"
     sha = hashlib.sha256(content).hexdigest()
     size = len(content)
 
-    # Boundary A: Crash AFTER clean/{id} promotion, BEFORE durable receipt write.
-    # Recovery MUST NOT blindly trust unreceipted clean/{id}; must re-run isolated scan first.
+    # 1. Startup/on-demand recovery quarantines orphaned staging, .tmp files, AND unreceipted clean/ files
+    orphan_stage = cfg.staging_dir / str(uuid.uuid4())
+    orphan_stage.mkdir(parents=True, exist_ok=True)
+    (orphan_stage / "payload").write_bytes(b"stale")
+    (cfg.clean_dir / f".tmp.{uuid.uuid4()}").write_bytes(b"halfpromoted")
+    rogue_id = str(uuid.uuid4())
+    (cfg.clean_dir / rogue_id).write_bytes(b"injected_without_receipt")
+
+    stats = recover_worker_state(cfg)
+    assert stats["cleaned_staging"] >= 1
+    assert stats["cleaned_clean_tmps"] >= 1
+    assert stats["quarantined_unverified"] == 1
+    assert not (cfg.clean_dir / rogue_id).exists()
+    assert (cfg.blocked_dir / f"unverified_{rogue_id}").exists()
+
+    # 2. Crash AFTER clean/{id} write, BEFORE receipt write (with intact quarantine/{id}):
+    # Unverified clean/{id} is moved to blocked/unverified_{id}, then fresh scan succeeds from quarantine/{id}!
     att_a = str(uuid.uuid4())
     (cfg.clean_dir / att_a).write_bytes(content)
-    (cfg.quarantine_dir / att_a).write_bytes(content)  # leftover quarantine
+    (cfg.quarantine_dir / att_a).write_bytes(content)
     scan_calls = []
 
     async def _clean_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
@@ -418,12 +497,14 @@ async def test_worker_crash_recovery_boundaries_and_receipt_verification(tmp_pat
         scan_runner=_clean_runner,
     )
     assert res_a["verdict"] == "clean"
-    assert len(scan_calls) == 1  # Explicitly re-scanned instead of trusting missing receipt
+    assert len(scan_calls) == 1
+    assert (cfg.blocked_dir / f"unverified_{att_a}").exists()
+    assert (cfg.clean_dir / att_a).exists()
     assert not (cfg.quarantine_dir / att_a).exists()
     receipt_a = read_verified_receipt(cfg, attachment_id=att_a)
     assert receipt_a is not None and receipt_a["verdict"] == "clean" and receipt_a["sha256"] == sha
 
-    # Boundary B: Second request / crash AFTER receipt written, BEFORE quarantine unlink -> zero re-scans, cleans quarantine
+    # 3. Crash AFTER receipt write, BEFORE quarantine unlink -> zero Docker re-scans, cleans quarantine
     (cfg.quarantine_dir / att_a).write_bytes(content)
     scan_calls.clear()
     res_b = await process_scan_request(
@@ -432,28 +513,10 @@ async def test_worker_crash_recovery_boundaries_and_receipt_verification(tmp_pat
         scan_runner=_clean_runner,
     )
     assert res_b["verdict"] == "clean"
-    assert scan_calls == []  # Idempotent receipt verification needed no container spawn
+    assert scan_calls == []
     assert not (cfg.quarantine_dir / att_a).exists()
 
-    # Boundary C: Unreceipted clean/{id} that FAILS re-scan (e.g. updated signatures) -> moves clean/{id} -> blocked/{id}
-    att_c = str(uuid.uuid4())
-    (cfg.clean_dir / att_c).write_bytes(content)
-
-    async def _malware_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
-        return ContainerRunResult(exit_code=1, stdout="/scan/payload: Heuristics.Limits.Exceeded FOUND\n", stderr="")
-
-    res_c = await process_scan_request(
-        cfg,
-        ScanRequest(1, str(uuid.uuid4()), att_c, sha, size),
-        scan_runner=_malware_runner,
-    )
-    assert res_c["verdict"] == "blocked"
-    assert res_c["reason_code"] == "ARCHIVE_LIMIT_EXCEEDED"
-    assert not (cfg.clean_dir / att_c).exists()
-    assert (cfg.blocked_dir / att_c).exists()
-    assert read_verified_receipt(cfg, attachment_id=att_c)["verdict"] == "blocked"
-
-    # Boundary D: Crash AFTER blocked/{id} write, BEFORE receipt -> creates recovery receipt idempotently
+    # 4. Crash AFTER blocked/{id} write, BEFORE receipt -> creates recovery receipt idempotently
     att_d = str(uuid.uuid4())
     (cfg.blocked_dir / att_d).write_bytes(content)
     (cfg.quarantine_dir / att_d).write_bytes(content)
@@ -468,9 +531,87 @@ async def test_worker_crash_recovery_boundaries_and_receipt_verification(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_toctou_inode_swap_and_o_nofollow_symlink_rejection(tmp_path):
+    cfg = _worker_cfg(tmp_path)
+    orig = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtoctouinodetest"
+    orig_sha = hashlib.sha256(orig).hexdigest()
+    att_swap = str(uuid.uuid4())
+    q_path = cfg.quarantine_dir / att_swap
+    q_path.write_bytes(orig)
+
+    # Swap quarantine file mid-scan with different content + different inode (unlink + recreate on disk)
+    async def _swap_mid_scan(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        q_path.unlink()
+        (cfg.quarantine_dir / att_swap).write_bytes(b"SWAPPED_NEW_CONTENT_DIFFERENT_INODE")
+        return ContainerRunResult(exit_code=0, stdout="", stderr="")
+
+    # On filesystems that might reuse inode immediately after unlink, force simulated inode mismatch cleanly if same
+    orig_stat_fn = worker_mod._stat_no_follow
+    seen_q_open = {"ino": None}
+
+    def _detect_or_swap_ino(dir_path: Path, name: str, *, dir_fd=None):
+        st = orig_stat_fn(dir_path, name, dir_fd=dir_fd)
+        if dir_path == cfg.quarantine_dir and name == att_swap:
+            if seen_q_open["ino"] is None:
+                seen_q_open["ino"] = (st.st_dev, st.st_ino)
+            elif (st.st_dev, st.st_ino) == seen_q_open["ino"]:
+                # Synthesize distinct st_ino in case test filesystem recycled identical inode slot
+                fake_st = os.stat_result((
+                    st.st_mode,
+                    st.st_ino + 999999,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                ))
+                return fake_st
+        return st
+
+    with patch.object(worker_mod, "_open_regular_file_ro", wraps=worker_mod._open_regular_file_ro):
+        with patch.object(worker_mod, "_stat_no_follow", side_effect=_detect_or_swap_ino):
+            # Capture opened q_st inode via fstat wrapper
+            orig_open_ro = worker_mod._open_regular_file_ro
+
+            def _capture_q(dp, nm, *, dir_fd=None):
+                fd, st = orig_open_ro(dp, nm, dir_fd=dir_fd)
+                if dp == cfg.quarantine_dir and nm == att_swap:
+                    seen_q_open["ino"] = (int(st.st_dev), int(st.st_ino))
+                return fd, st
+
+            with patch.object(worker_mod, "_open_regular_file_ro", side_effect=_capture_q):
+                res_swap = await process_scan_request(
+                    cfg,
+                    ScanRequest(1, str(uuid.uuid4()), att_swap, orig_sha, len(orig)),
+                    scan_runner=_swap_mid_scan,
+                )
+
+    assert res_swap["verdict"] == "error"
+    assert res_swap["reason_code"] == "QUARANTINE_INODE_MISMATCH"
+    # Swapped file MUST NOT be unlinked
+    assert q_path.exists()
+    assert q_path.read_bytes() == b"SWAPPED_NEW_CONTENT_DIFFERENT_INODE"
+
+    # Symlink rejection (ELOOP on O_NOFOLLOW)
+    att_sym = str(uuid.uuid4())
+    with patch.object(
+        worker_mod,
+        "_open_regular_file_ro",
+        side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
+    ):
+        res_sym = await process_scan_request(
+            cfg,
+            ScanRequest(1, str(uuid.uuid4()), att_sym, orig_sha, len(orig)),
+        )
+    assert res_sym["verdict"] == "error"
+    assert res_sym["reason_code"] == "QUARANTINE_SYMLINK_REJECTED"
+
+
+@pytest.mark.asyncio
 async def test_crash_between_quarantine_unlink_and_mongo_update_recovers_via_orchestrator(mock_db, tmp_path):
-    """If worker already moved quarantine/{id} -> clean/{id} & wrote receipt, then FastAPI crashed before
-    updating MongoDB, the next orchestrator cycle must NOT falsely abort with QUARANTINE_FILE_MISSING."""
     cfg = _worker_cfg(tmp_path)
     png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRpostcrashmongo"
 
@@ -482,7 +623,6 @@ async def test_crash_between_quarantine_unlink_and_mongo_update_recovers_via_orc
     async def _clean_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
         return ContainerRunResult(exit_code=0, stdout="", stderr="")
 
-    # Run worker directly (simulates FastAPI crash after worker finished & unlinked quarantine/{id})
     worker_res = await process_scan_request(
         cfg,
         ScanRequest(1, str(uuid.uuid4()), aid, att_doc["sha256"], att_doc["size_bytes"]),
@@ -492,7 +632,6 @@ async def test_crash_between_quarantine_unlink_and_mongo_update_recovers_via_orc
     assert (cfg.clean_dir / aid).exists()
     assert not (cfg.quarantine_dir / aid).exists()
 
-    # Now orchestrator claims & calls real worker socket handler -> recovers cleanly to MongoDB `clean`!
     server, conn_factory = await _start_socket_server(
         lambda r, w: handle_socket_client(r, w, config=cfg, scan_runner=_clean_runner)
     )
@@ -508,7 +647,7 @@ async def test_crash_between_quarantine_unlink_and_mongo_update_recovers_via_orc
 
     assert updated is not None
     assert updated["scan_status"] == "clean"
-    assert updated["scanner_image"] == PINNED_TEST_IMAGE
+    assert updated["scanner_image_digest"] == PINNED_TEST_IMAGE
 
 
 @pytest.mark.asyncio
@@ -529,54 +668,47 @@ async def test_hash_mismatch_semantics_and_permission_failures(mock_db, tmp_path
     assert (cfg.blocked_dir / att_qcorrupt).exists()
     assert not (cfg.quarantine_dir / att_qcorrupt).exists()
 
-    # 2. Clean artifact disk corruption -> worker quarantines corrupted clean/{id} -> blocked/
-    att_ccorrupt = str(uuid.uuid4())
-    (cfg.clean_dir / att_ccorrupt).write_bytes(b"CORRUPTED_CLEAN_BYTES")
-    res_cc = await process_scan_request(
-        cfg,
-        ScanRequest(1, str(uuid.uuid4()), att_ccorrupt, orig_sha, len(orig)),
-    )
-    assert res_cc["verdict"] == "blocked"
-    assert res_cc["reason_code"] == "CLEAN_ARTIFACT_INTEGRITY_MISMATCH"
-    assert (cfg.blocked_dir / att_ccorrupt).exists()
-    assert not (cfg.clean_dir / att_ccorrupt).exists()
-
-    # 3. Malformed/mismatched scanner socket response -> fail-closed AND quarantine/{id} PRESERVED intact!
-    att_bad_resp = await ingest_attachment_bytes_to_quarantine(
-        mock_db, raw_bytes_or_chunks=orig, original_filename="preserved.png"
-    )
-
-    async def _wrong_sha_handler(reader, writer):
-        req = json.loads((await reader.readline()).decode("utf-8"))
-        resp = {
-            "protocol_version": 1,
-            "request_id": req["request_id"],
-            "attachment_id": req["attachment_id"],
-            "verdict": "clean",
-            "verified_sha256": "0" * 64,
-            "verified_size_bytes": req["expected_size_bytes"],
-            "scanner_image": PINNED_TEST_IMAGE,
-        }
-        writer.write((json.dumps(resp) + "\n").encode("utf-8"))
-        await writer.drain()
-        writer.close()
-
-    srv, cfac = await _start_socket_server(_wrong_sha_handler)
-    try:
-        res_bad = await scan_attachment_once(
-            mock_db, att_bad_resp["id"], scanner_client=UnixSocketScannerClient(connection_factory=cfac)
+    # 2. Malformed/mismatched scanner socket responses -> fail-closed AND quarantine/{id} PRESERVED!
+    for bad_label, resp_override in [
+        ("SCANNER_SHA256_MISMATCH", {"verified_sha256": "0" * 64}),
+        ("SCANNER_MISSING_IMAGE_DIGEST", {"scanner_image_digest": ""}),
+    ]:
+        att_bad_resp = await ingest_attachment_bytes_to_quarantine(
+            mock_db, raw_bytes_or_chunks=orig, original_filename=f"{bad_label}.png"
         )
-    finally:
-        srv.close()
-        await srv.wait_closed()
 
-    assert res_bad["scan_status"] == "failed"
-    assert res_bad["scan_reason_code"] == "SCANNER_SHA256_MISMATCH"
-    assert safe_attachment_path(get_attachment_dirs().quarantine, att_bad_resp["id"]).exists()
-    assert not safe_attachment_path(get_attachment_dirs().blocked, att_bad_resp["id"]).exists()
-    assert not safe_attachment_path(get_attachment_dirs().clean, att_bad_resp["id"]).exists()
+        async def _bad_handler(reader, writer, overrides=resp_override):
+            req = json.loads((await reader.readline()).decode("utf-8"))
+            resp = {
+                "protocol_version": 1,
+                "request_id": req["request_id"],
+                "attachment_id": req["attachment_id"],
+                "verdict": "clean",
+                "verified_sha256": req["expected_sha256"],
+                "verified_size_bytes": req["expected_size_bytes"],
+                "scanner_image_digest": PINNED_TEST_IMAGE,
+                **overrides,
+            }
+            writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+            await writer.drain()
+            writer.close()
 
-    # 4. Worker PermissionError -> fail-closed error, quarantine preserved
+        srv, cfac = await _start_socket_server(_bad_handler)
+        try:
+            res_bad = await scan_attachment_once(
+                mock_db, att_bad_resp["id"], scanner_client=UnixSocketScannerClient(connection_factory=cfac)
+            )
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+        assert res_bad["scan_status"] == "failed"
+        assert res_bad["scan_reason_code"] == bad_label
+        assert safe_attachment_path(get_attachment_dirs().quarantine, att_bad_resp["id"]).exists()
+        assert not safe_attachment_path(get_attachment_dirs().blocked, att_bad_resp["id"]).exists()
+        assert not safe_attachment_path(get_attachment_dirs().clean, att_bad_resp["id"]).exists()
+
+    # 3. Worker PermissionError -> fail-closed error, quarantine preserved
     att_perm = str(uuid.uuid4())
     (cfg.quarantine_dir / att_perm).write_bytes(orig)
 
@@ -595,7 +727,7 @@ async def test_hash_mismatch_semantics_and_permission_failures(mock_db, tmp_path
 
 
 # =====================================================================
-# 4. CROSS-PROCESS CONCURRENCY & RESEND WEBHOOK / UPLOAD IDEMPOTENCY
+# 4. CROSS-PROCESS CONCURRENCY & RESEND WEBHOOK / ATTACHMENT DOWNLOADS
 # =====================================================================
 
 def test_cross_process_concurrent_worker_execution_is_serialized_and_idempotent(tmp_path):
@@ -631,7 +763,7 @@ def test_cross_process_concurrent_worker_execution_is_serialized_and_idempotent(
 
 
 @pytest.mark.asyncio
-async def test_upload_idempotency_and_resend_webhook_end_to_end_via_real_worker(mock_db, tmp_path, monkeypatch):
+async def test_upload_idempotency_and_resend_webhook_and_attachment_only_download(mock_db, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
     monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
     monkeypatch.setattr(settings, "EMAIL_ENABLED", False)
@@ -713,7 +845,7 @@ async def test_upload_idempotency_and_resend_webhook_end_to_end_via_real_worker(
             aid = det_resp.json()["messages"][0]["attachments"][0]["id"]
             assert (await ac.get(f"/api/v1/support/attachments/{aid}")).status_code == 409
 
-            # 3. End-to-end scan through real worker socket handler -> download gate opens cleanly
+            # 3. End-to-end scan through real worker socket handler -> download gate opens
             server, conn_factory = await _start_socket_server(
                 lambda r, w: handle_socket_client(r, w, config=cfg, scan_runner=_clean_runner)
             )
@@ -733,12 +865,13 @@ async def test_upload_idempotency_and_resend_webhook_end_to_end_via_real_worker(
             assert dl_ok.headers["x-content-type-options"] == "nosniff"
             assert dl_ok.headers["content-security-policy"] == "sandbox"
             assert dl_ok.headers["cache-control"] == "private, no-store"
-            assert "inline" in dl_ok.headers["content-disposition"]
+            # Protocol v2.0 Task 1.4 & 2.4: STRICTLY attachment-only (inline is forbidden)
+            assert dl_ok.headers["content-disposition"] == 'attachment; filename="proof.png"'
 
             # 4. State gates, permission check & traversal protections
             assert (await ac.get("/api/v1/support/attachments/../../etc/passwd")).status_code == 404
             with patch(
-                "app.api.v1.endpoints.support.compute_file_sha256_and_size",
+                "app.api.v1.endpoints.support.open_verified_regular_file",
                 side_effect=PermissionError("Permission denied on clean/"),
             ):
                 assert (await ac.get(f"/api/v1/support/attachments/{aid}")).status_code == 403
@@ -756,8 +889,6 @@ async def test_upload_idempotency_and_resend_webhook_end_to_end_via_real_worker(
 async def test_orchestrator_downtime_malformed_json_lease_recovery_and_clean_read_permission_error(
     mock_db, tmp_path, monkeypatch
 ):
-    from datetime import datetime, timedelta, timezone
-
     monkeypatch.setattr(settings, "ATTACHMENT_SCAN_MAX_RETRIES", 2)
     monkeypatch.setattr(settings, "ATTACHMENT_SCAN_RETRY_BASE_SECONDS", 0)
     png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRleaseandperm"
@@ -847,3 +978,56 @@ async def test_orchestrator_downtime_malformed_json_lease_recovery_and_clean_rea
         s_perm.close()
         await s_perm.wait_closed()
 
+
+# =====================================================================
+# 5. LINUX-ONLY REAL AF_UNIX SOCKET & POSIX KERNEL ENFORCEMENT SUITE
+# =====================================================================
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Real AF_UNIX socket and fcntl/O_NOFOLLOW/O_DIRECTORY run on Linux")
+@pytest.mark.asyncio
+async def test_linux_real_af_unix_socket_end_to_end_and_symlink_enforcement(mock_db, tmp_path):
+    """Runs automatically when executed on Ubuntu Linux VPS after git pull."""
+    cfg = _worker_cfg(tmp_path)
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRlinuxafunix"
+
+    att_doc = await ingest_attachment_bytes_to_quarantine(
+        mock_db, raw_bytes_or_chunks=png_bytes, original_filename="linux_proof.png"
+    )
+
+    async def _clean_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        return ContainerRunResult(exit_code=0, stdout="", stderr="")
+
+    server_task = asyncio.create_task(serve_unix_socket(cfg, scan_runner=_clean_runner))
+    for _ in range(50):
+        if cfg.socket_path.exists():
+            break
+        await asyncio.sleep(0.05)
+
+    try:
+        assert cfg.socket_path.exists()
+        assert stat.S_ISSOCK(os.lstat(str(cfg.socket_path)).st_mode)
+
+        # Uses real asyncio.open_unix_connection over AF_UNIX (no TCP connection_factory)
+        client = UnixSocketScannerClient(socket_path=str(cfg.socket_path))
+        scanned = await scan_attachment_once(mock_db, att_doc["id"], scanner_client=client)
+        assert scanned is not None
+        assert scanned["scan_status"] == "clean"
+        assert scanned["scanner_image_digest"] == PINNED_TEST_IMAGE
+        assert (cfg.clean_dir / att_doc["id"]).exists()
+        assert not (cfg.quarantine_dir / att_doc["id"]).exists()
+
+        # Verify real kernel O_NOFOLLOW symlink rejection on Linux
+        att_link = str(uuid.uuid4())
+        target = tmp_path / "outside.txt"
+        target.write_bytes(b"secret")
+        os.symlink(str(target), str(cfg.quarantine_dir / att_link))
+        res_sym = await process_scan_request(
+            cfg,
+            ScanRequest(1, str(uuid.uuid4()), att_link, hashlib.sha256(b"secret").hexdigest(), 6),
+        )
+        assert res_sym["verdict"] == "error"
+        assert res_sym["reason_code"] == "QUARANTINE_SYMLINK_REJECTED"
+    finally:
+        server_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await server_task

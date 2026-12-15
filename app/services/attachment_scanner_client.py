@@ -25,7 +25,7 @@ class ScannerScanResult:
     malware_signature: Optional[str] = None
     verified_sha256: Optional[str] = None
     verified_size_bytes: Optional[int] = None
-    scanner_image: Optional[str] = None
+    scanner_image_digest: Optional[str] = None
     detail: Optional[str] = None
 
 
@@ -200,9 +200,9 @@ class UnixSocketScannerClient:
                 detail="Scanner response verdict must be clean, blocked, or error.",
             )
 
-        scanner_image = resp.get("scanner_image")
-        if scanner_image is not None:
-            scanner_image = str(scanner_image).strip() or None
+        scanner_image_digest = resp.get("scanner_image_digest") or resp.get("scanner_image")
+        if scanner_image_digest is not None:
+            scanner_image_digest = str(scanner_image_digest).strip() or None
 
         if verdict == "clean":
             verified_sha = str(resp.get("verified_sha256") or "").strip().lower()
@@ -221,13 +221,20 @@ class UnixSocketScannerClient:
                     reason_code="SCANNER_SIZE_MISMATCH",
                     detail="Scanner verified_size_bytes does not match stored size.",
                 )
+            if not scanner_image_digest:
+                return ScannerScanResult(
+                    verdict="error",
+                    retryable=False,
+                    reason_code="SCANNER_MISSING_IMAGE_DIGEST",
+                    detail="Scanner clean response missing mandatory scanner_image_digest.",
+                )
             return ScannerScanResult(
                 verdict="clean",
                 retryable=False,
                 reason_code=resp.get("reason_code") or "SCAN_CLEAN",
                 verified_sha256=verified_sha,
                 verified_size_bytes=int(expected_size_bytes),
-                scanner_image=scanner_image,
+                scanner_image_digest=scanner_image_digest,
             )
 
         if verdict == "blocked":
@@ -238,7 +245,7 @@ class UnixSocketScannerClient:
                 malware_signature=resp.get("malware_signature") or resp.get("signature"),
                 verified_sha256=str(resp.get("verified_sha256") or "").strip().lower() or None,
                 verified_size_bytes=resp.get("verified_size_bytes") if type(resp.get("verified_size_bytes")) is int else None,
-                scanner_image=scanner_image,
+                scanner_image_digest=scanner_image_digest,
                 detail=resp.get("detail") or "Attachment flagged by malware scanner.",
             )
 

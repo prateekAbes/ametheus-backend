@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import stat
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -76,18 +77,52 @@ def sanitize_display_filename(raw_filename: Optional[str]) -> str:
     return cleaned[:160]
 
 
-def compute_file_sha256_and_size(file_path: Path) -> tuple[str, int]:
-    """Computes exact SHA-256 and byte length directly from disk."""
-    hasher = hashlib.sha256()
-    total = 0
-    with open(file_path, "rb") as fp:
+def open_verified_regular_file(file_path: Path) -> tuple[int, str, int]:
+    """
+    Opens `file_path` ONCE using O_RDONLY | O_NOFOLLOW | O_CLOEXEC, verifies via fstat() that the
+    open file descriptor refers to a regular file, computes SHA-256 and exact byte length from
+    that descriptor, rewinds offset to 0, and returns `(fd, sha256_hex, size_bytes)`.
+    Caller is responsible for closing `fd`.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(str(file_path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FileNotFoundError("Target file descriptor is not a regular file.")
+        hasher = hashlib.sha256()
+        total = 0
         while True:
-            chunk = fp.read(65536)
+            chunk = os.read(fd, 65536)
             if not chunk:
                 break
             hasher.update(chunk)
             total += len(chunk)
-    return hasher.hexdigest(), total
+        os.lseek(fd, 0, os.SEEK_SET)
+        return fd, hasher.hexdigest(), total
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def compute_file_sha256_and_size(file_path: Path) -> tuple[str, int]:
+    """Computes exact SHA-256 and byte length directly from an O_NOFOLLOW + fstat verified FD."""
+    fd, sha256_hex, total = open_verified_regular_file(file_path)
+    try:
+        return sha256_hex, total
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def fsync_directory(dir_path: Path) -> None:

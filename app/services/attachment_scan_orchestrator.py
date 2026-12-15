@@ -280,20 +280,18 @@ async def process_claimed_attachment(
     )
 
     if scan_res.verdict == "clean":
-        # Independently verify clean/{attachment_id} read-only (NEVER modify clean/ as ubuntu)
-        fs_err = check_path_is_regular_file(str(clean_path))
-        if fs_err:
-            logger.warning(f"[SCAN ORCHESTRATOR] Scanner returned clean for {uid}, but clean/{uid} failed check: {fs_err}")
-            return await _fail_or_retry_scan(db, claimed_doc, reason_code="CLEAN_ARTIFACT_MISSING", retryable=False)
-
+        # Independently verify clean/{attachment_id} read-only via single O_NOFOLLOW + fstat open
         try:
             disk_sha, disk_size = compute_file_sha256_and_size(clean_path)
         except PermissionError:
             logger.error(f"[SCAN ORCHESTRATOR] Permission denied reading clean/{uid}; failing closed.")
             return await _fail_or_retry_scan(db, claimed_doc, reason_code="CLEAN_ARTIFACT_PERMISSION_DENIED", retryable=True)
+        except FileNotFoundError:
+            logger.warning(f"[SCAN ORCHESTRATOR] Scanner returned clean for {uid}, but clean/{uid} was not found.")
+            return await _fail_or_retry_scan(db, claimed_doc, reason_code="CLEAN_ARTIFACT_MISSING", retryable=False)
         except OSError as exc:
             logger.error(f"[SCAN ORCHESTRATOR] Error reading clean/{uid}: {exc}")
-            return await _fail_or_retry_scan(db, claimed_doc, reason_code="CLEAN_ARTIFACT_UNREADABLE", retryable=True)
+            return await _fail_or_retry_scan(db, claimed_doc, reason_code="CLEAN_ARTIFACT_UNREADABLE", retryable=False)
 
         if disk_sha != expected_sha or disk_size != expected_size:
             # Verified disk corruption of clean artifact -> fail closed in MongoDB as blocked (never unlink clean/)
@@ -338,7 +336,8 @@ async def process_claimed_attachment(
                 "$set": {
                     "scan_status": "clean",
                     "scan_reason_code": "SCAN_CLEAN",
-                    "scanner_image": scan_res.scanner_image,
+                    "scanner_image": scan_res.scanner_image_digest,
+                    "scanner_image_digest": scan_res.scanner_image_digest,
                     "detected_mime": detected_mime,
                     "content_type": detected_mime,
                     "sha256": disk_sha,
@@ -368,7 +367,8 @@ async def process_claimed_attachment(
                     "scan_status": "blocked",
                     "scan_reason_code": scan_res.reason_code or "MALWARE_DETECTED",
                     "malware_signature": scan_res.malware_signature,
-                    "scanner_image": scan_res.scanner_image,
+                    "scanner_image": scan_res.scanner_image_digest,
+                    "scanner_image_digest": scan_res.scanner_image_digest,
                     "detected_mime": detected_mime,
                     "sha256": scan_res.verified_sha256 or expected_sha,
                     "size_bytes": scan_res.verified_size_bytes or expected_size,

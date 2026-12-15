@@ -1,0 +1,24 @@
+[Unit]
+Description=Ametheus Standalone Trusted Attachment Scanner Worker (Protocol v2.0)
+After=docker.service network.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/home/ubuntu/backend
+EnvironmentFile=/home/ubuntu/backend/.env
+RuntimeDirectory=ametheus-scanner
+RuntimeDirectoryMode=0750
+ExecStart=/home/ubuntu/backend/.venv/bin/python -m app.workers.attachment_scanner_worker
+Restart=always
+RestartSec=3
+UMask=0077
+NoNewPrivileges=no
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ametheus-scanner-worker
+
+[Install]
+WantedBy=multi-user.target

@@ -182,12 +182,43 @@ def validate_attachment_file(
     st = os.lstat(file_path)
     size_bytes = int(st.st_size)
 
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = os.open(file_path, open_flags)
+    except OSError:
+        return AttachmentValidationResult(
+            passed=False,
+            detected_mime="application/octet-stream",
+            size_bytes=0,
+            sha256="",
+            reason_code="BLOCKED_SYMLINK",
+            detail="Failed O_NOFOLLOW open on attachment file.",
+        )
+
+    fd_stat = os.fstat(fd)
+    if not stat.S_ISREG(fd_stat.st_mode):
+        os.close(fd)
+        return AttachmentValidationResult(
+            passed=False,
+            detected_mime="application/octet-stream",
+            size_bytes=0,
+            sha256="",
+            reason_code="BLOCKED_SPECIAL_FILE",
+            detail="Open file descriptor is not a regular file.",
+        )
+
+    size_bytes = int(fd_stat.st_size)
     hasher = hashlib.sha256()
     head_chunks: list[bytes] = []
     head_len = 0
     full_for_text: Optional[bytearray] = bytearray() if size_bytes <= max_size and size_bytes <= 2 * 1024 * 1024 else None
 
-    with open(file_path, "rb") as fp:
+    with os.fdopen(fd, "rb") as fp:
         while True:
             chunk = fp.read(65536)
             if not chunk:

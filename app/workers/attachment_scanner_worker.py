@@ -1,20 +1,24 @@
-"""Standalone trusted host worker for isolated Ametheus attachment scanning.
+"""Standalone trusted host worker (Tier 2) for isolated Ametheus attachment scanning (Protocol v2.0).
 
 Architecture:
-    FastAPI (unprivileged systemd user `ubuntu`)
-        -> restricted Unix domain socket (UUIDv4 + expected SHA-256/size only)
-    Trusted Host Worker (standalone systemd process `root`)
-        -> validates quarantine integrity, stages single read-only payload in `tmp/`
-        -> invokes one-shot `docker run --entrypoint clamscan` on pinned `@sha256:` image
-        -> independently verifies exit status & writes durable atomic receipt
-        -> promotes `quarantine/{id}` into `clean/{id}` (`0640` root:ubuntu) or `blocked/{id}` (`0600` root:root)
+    Tier 1: FastAPI (`ubuntu`)
+        -> restricted Unix domain socket (`/run/ametheus-scanner/scanner.sock`, UUIDv4 + hash/size only)
+    Tier 2: Trusted Host Worker (`root`, THIS MODULE)
+        -> opens `quarantine/` via `O_DIRECTORY` + `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`
+        -> verifies regular file & `(st_dev, st_ino)` via `os.fstat(fd)`
+        -> streams FD directly to `tmp/staging/<request_id>/payload` (`0700` dir, `0640` file, `0:CLAMAV_GID`)
+        -> executes one-shot `docker run --entrypoint clamscan` BEFORE any bytes touch `clean/`
+        -> on exit 0: promotes `clean/.tmp.<request_id>` (`0640`, `0:UBUNTU_GID`) -> `renameat` -> `clean/{id}` ->
+           durable receipt `tmp/receipts/{id}.json` -> inode-verified `unlinkat` in `quarantine/`
+        -> startup & on-demand crash recovery cleans orphaned staging/temp files and moves any
+           unreceipted/mismatched `clean/` artifacts to `blocked/unverified_<id>`
 
-Security Boundaries:
-- Zero imports from FastAPI, Motor, MongoDB, Clerk, or application secrets.
-- Zero host-side archive decompression (`zipfile`, `tarfile`, etc.). All archive inspection
-  runs strictly inside the resource-limited, network-disabled `clamscan` container.
-- Accepts ONLY the 5 documented v1 JSON fields over the socket; rejects arbitrary paths,
-  commands, Docker options, or image names.
+Security & Cross-Platform Boundaries:
+- Zero imports from FastAPI, Motor, MongoDB, Clerk, or Ametheus database/auth modules.
+- Zero host-side archive decompression (`zipfile`, `tarfile`, etc.).
+- Linux-only POSIX APIs (`fcntl`, `grp`, `os.chown`, `O_NOFOLLOW`, `O_DIRECTORY`, `dir_fd`) are
+  guarded cleanly so local test suites run cleanly on Windows/macOS while enforcing full kernel
+  semantics on Ubuntu Linux.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -75,25 +80,55 @@ _PINNED_IMAGE_RE = re.compile(
 )
 
 _PROCESS_LOCKS: dict[str, asyncio.Lock] = {}
+_ACTIVE_STAGING_REQUESTS: set[str] = set()
+
+
+def _supports_dir_fd() -> bool:
+    return (
+        os.name != "nt"
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.replace in os.supports_dir_fd
+    )
+
+
+def _open_flags_ro_nofollow() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+
+def _open_flags_dir() -> int:
+    return (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
 
 
 @dataclass(frozen=True)
 class WorkerConfig:
-    """Environment-driven configuration for the standalone scanner worker."""
+    """Environment-driven configuration for the standalone Tier 2 scanner worker."""
 
     storage_root: Path
     socket_path: Path
     socket_group: Optional[str] = "ubuntu"
     clean_group: Optional[str] = "ubuntu"
+    ubuntu_gid: Optional[int] = None
     clamav_image: str = "clamav/clamav@sha256:REPLACE_WITH_VERIFIED_IMAGE_DIGEST"
     clamav_db_dir: Path = Path("/var/lib/ametheus-attachments/clamav-db")
     clamav_uid: int = 1002
     clamav_gid: int = 1002
-    scanner_timeout_seconds: float = 90.0
+    scanner_timeout_seconds: float = 30.0
     max_size_bytes: int = 10 * 1024 * 1024
     archive_max_scansize: int = 25 * 1024 * 1024
     archive_max_files: int = 100
     archive_max_recursion: int = 2
+    max_scantime_ms: int = 25000
     cpus: str = "1.0"
     memory: str = "1536m"
     pids_limit: int = 64
@@ -104,48 +139,57 @@ class WorkerConfig:
     @classmethod
     def from_env(cls) -> "WorkerConfig":
         storage_root = Path(
-            os.getenv("ATTACHMENT_STORAGE_ROOT", "/var/lib/ametheus-attachments")
+            os.getenv("ATTACHMENTS_ROOT_DIR")
+            or os.getenv("ATTACHMENT_STORAGE_ROOT")
+            or "/var/lib/ametheus-attachments"
         )
         socket_path = Path(
-            os.getenv(
-                "ATTACHMENT_SCANNER_SOCKET_PATH",
-                "/run/ametheus-scanner/scanner.sock",
-            )
+            os.getenv("SCANNER_SOCKET_PATH")
+            or os.getenv("ATTACHMENT_SCANNER_SOCKET_PATH")
+            or "/run/ametheus-scanner/scanner.sock"
         )
         socket_group = os.getenv("ATTACHMENT_SOCKET_GROUP", "ubuntu").strip() or None
         clean_group = os.getenv("ATTACHMENT_CLEAN_GROUP", socket_group or "ubuntu").strip() or None
+        ubuntu_gid_raw = os.getenv("UBUNTU_GID", "").strip()
+        ubuntu_gid = int(ubuntu_gid_raw) if ubuntu_gid_raw else None
         clamav_db_dir = Path(
-            os.getenv(
-                "ATTACHMENT_CLAMAV_DB_DIR",
-                str(storage_root / "clamav-db"),
-            )
+            os.getenv("CLAMAV_DB_DIR")
+            or os.getenv("ATTACHMENT_CLAMAV_DB_DIR")
+            or str(storage_root / "clamav-db")
+        )
+        clamav_image = (
+            os.getenv("CLAMAV_IMAGE_DIGEST")
+            or os.getenv("ATTACHMENT_CLAMAV_IMAGE")
+            or "clamav/clamav@sha256:REPLACE_WITH_VERIFIED_IMAGE_DIGEST"
+        ).strip()
+        timeout_raw = (
+            os.getenv("CONTAINER_TIMEOUT_SECONDS")
+            or os.getenv("ATTACHMENT_SCANNER_TIMEOUT_SECONDS")
+            or "30.0"
+        )
+        max_bytes_raw = (
+            os.getenv("MAX_ATTACHMENT_BYTES")
+            or os.getenv("ATTACHMENT_MAX_SIZE_BYTES")
+            or str(10 * 1024 * 1024)
         )
         return cls(
             storage_root=storage_root,
             socket_path=socket_path,
             socket_group=socket_group,
             clean_group=clean_group,
-            clamav_image=os.getenv(
-                "ATTACHMENT_CLAMAV_IMAGE",
-                "clamav/clamav@sha256:REPLACE_WITH_VERIFIED_IMAGE_DIGEST",
-            ).strip(),
+            ubuntu_gid=ubuntu_gid,
+            clamav_image=clamav_image,
             clamav_db_dir=clamav_db_dir,
-            clamav_uid=int(os.getenv("ATTACHMENT_CLAMAV_UID", "1002")),
-            clamav_gid=int(os.getenv("ATTACHMENT_CLAMAV_GID", "1002")),
-            scanner_timeout_seconds=float(
-                os.getenv("ATTACHMENT_SCANNER_TIMEOUT_SECONDS", "90.0")
-            ),
-            max_size_bytes=int(
-                os.getenv("ATTACHMENT_MAX_SIZE_BYTES", str(10 * 1024 * 1024))
-            ),
+            clamav_uid=int(os.getenv("CLAMAV_UID") or os.getenv("ATTACHMENT_CLAMAV_UID") or "1002"),
+            clamav_gid=int(os.getenv("CLAMAV_GID") or os.getenv("ATTACHMENT_CLAMAV_GID") or "1002"),
+            scanner_timeout_seconds=float(timeout_raw),
+            max_size_bytes=int(max_bytes_raw),
             archive_max_scansize=int(
-                os.getenv(
-                    "ATTACHMENT_MAX_ARCHIVE_UNCOMPRESSED_BYTES",
-                    str(25 * 1024 * 1024),
-                )
+                os.getenv("ATTACHMENT_MAX_ARCHIVE_UNCOMPRESSED_BYTES", str(25 * 1024 * 1024))
             ),
             archive_max_files=int(os.getenv("ATTACHMENT_MAX_ARCHIVE_ENTRIES", "100")),
             archive_max_recursion=int(os.getenv("ATTACHMENT_MAX_ARCHIVE_DEPTH", "2")),
+            max_scantime_ms=int(os.getenv("CLAMAV_MAX_SCANTIME_MS", "25000")),
             cpus=os.getenv("ATTACHMENT_SCANNER_CPUS", "1.0").strip(),
             memory=os.getenv("ATTACHMENT_SCANNER_MEMORY", "1536m").strip(),
             pids_limit=int(os.getenv("ATTACHMENT_SCANNER_PIDS_LIMIT", "64")),
@@ -168,6 +212,10 @@ class WorkerConfig:
     @property
     def tmp_dir(self) -> Path:
         return self.storage_root / "tmp"
+
+    @property
+    def staging_dir(self) -> Path:
+        return self.tmp_dir / "staging"
 
     @property
     def receipts_dir(self) -> Path:
@@ -194,6 +242,10 @@ class ProtocolValidationError(Exception):
         super().__init__(detail)
         self.reason_code = reason_code
         self.detail = detail
+
+
+class InodeMismatchError(OSError):
+    """Raised when a quarantined inode swaps unexpectedly between open and unlink."""
 
 
 def validate_pinned_image_ref(image_ref: str) -> Optional[str]:
@@ -232,6 +284,15 @@ def validate_uuid4_strict(value: Any, field_name: str) -> str:
             "PROTOCOL_INVALID_UUID", f"{field_name} must be version-4 UUID."
         )
     return normalized
+
+
+def _is_canonical_uuid4(value: str) -> bool:
+    if not _UUID4_RE.match(value):
+        return False
+    try:
+        return uuid.UUID(value).version == 4
+    except ValueError:
+        return False
 
 
 def parse_worker_request(raw_line: bytes, *, max_size_bytes: int) -> ScanRequest:
@@ -308,21 +369,29 @@ def parse_worker_request(raw_line: bytes, *, max_size_bytes: int) -> ScanRequest
     )
 
 
-def _fsync_dir(dir_path: Path) -> None:
+def _fsync_dir_fd(dir_fd: Optional[int], dir_path: Path) -> None:
     if os.name == "nt":
         return
-    try:
-        fd = os.open(str(dir_path), os.O_RDONLY)
+    if dir_fd is not None:
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(str(dir_path), _open_flags_dir())
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
-    except OSError:
-        pass
 
 
 def _is_posix_root() -> bool:
     return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def _resolve_clean_gid(config: WorkerConfig) -> Optional[int]:
+    if config.ubuntu_gid is not None:
+        return config.ubuntu_gid
+    return _resolve_gid(config.clean_group)
 
 
 def _resolve_gid(group_name: Optional[str]) -> Optional[int]:
@@ -344,14 +413,87 @@ def _ensure_dir(path: Path, mode: int, *, gid: Optional[int] = None) -> None:
 
 def ensure_worker_directories(config: WorkerConfig) -> None:
     """Create worker-owned directories with least-privilege permissions on startup."""
-    clean_gid = _resolve_gid(config.clean_group)
+    clean_gid = _resolve_clean_gid(config)
     _ensure_dir(config.storage_root, 0o755)
     _ensure_dir(config.quarantine_dir, 0o700)
     _ensure_dir(config.clean_dir, 0o750, gid=clean_gid)
     _ensure_dir(config.blocked_dir, 0o700)
     _ensure_dir(config.tmp_dir, 0o700)
+    _ensure_dir(config.staging_dir, 0o700)
     _ensure_dir(config.receipts_dir, 0o700)
     _ensure_dir(config.locks_dir, 0o700)
+
+
+@contextlib.contextmanager
+def _open_dir_fd_ctx(dir_path: Path):
+    if not _supports_dir_fd():
+        yield None
+        return
+    fd = os.open(str(dir_path), _open_flags_dir())
+    try:
+        yield fd
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _stat_no_follow(dir_path: Path, name: str, *, dir_fd: Optional[int] = None) -> os.stat_result:
+    if dir_fd is not None and _supports_dir_fd():
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    return os.lstat(str(dir_path / name))
+
+
+def _open_regular_file_ro(
+    dir_path: Path,
+    name: str,
+    *,
+    dir_fd: Optional[int] = None,
+) -> tuple[int, os.stat_result]:
+    """Open `name` inside `dir_path` using `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` and verify `S_ISREG`."""
+    flags = _open_flags_ro_nofollow()
+    if dir_fd is not None and _supports_dir_fd():
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    else:
+        target = dir_path / name
+        st_pre = os.lstat(str(target))
+        if stat.S_ISLNK(st_pre.st_mode):
+            raise OSError(errno.ELOOP, "Symbolic link rejected", str(target))
+        fd = os.open(str(target), flags)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise FileNotFoundError("Non-regular file rejected.")
+        return fd, st
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def _stream_fd_sha256_and_size(fd: int) -> tuple[str, int]:
+    """Compute SHA-256 and exact byte length directly from an already-opened regular FD."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    digest = hashlib.sha256()
+    total = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        digest.update(chunk)
+        total += len(chunk)
+    return digest.hexdigest(), total
+
+
+def compute_sha256_and_size(path: Path) -> tuple[str, int]:
+    """Verify via `O_NOFOLLOW` + `fstat` and hash regular file safely."""
+    with _open_dir_fd_ctx(path.parent) as dfd:
+        fd, _ = _open_regular_file_ro(path.parent, path.name, dir_fd=dfd)
+        try:
+            return _stream_fd_sha256_and_size(fd)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def check_regular_file(path: Path) -> Optional[str]:
@@ -370,118 +512,151 @@ def check_regular_file(path: Path) -> Optional[str]:
     return None
 
 
-def compute_sha256_and_size(path: Path) -> tuple[str, int]:
-    """Stream regular file safely without following symlinks on supported platforms."""
-    err = check_regular_file(path)
-    if err:
-        raise FileNotFoundError(err)
-
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    digest = hashlib.sha256()
-    total_bytes = 0
-    fd = os.open(str(path), flags)
-    try:
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            digest.update(chunk)
-            total_bytes += len(chunk)
-    finally:
-        os.close(fd)
-    return digest.hexdigest(), total_bytes
-
-
-def atomic_copy_file(
-    src: Path,
+def copy_open_fd_to_dir_atomic(
+    in_fd: int,
     dest_dir: Path,
-    dest_name: str,
+    temp_name: str,
+    final_name: str,
     *,
     mode: int,
     uid: Optional[int] = None,
     gid: Optional[int] = None,
     chown_fn: Optional[Callable[[Path, int, int], None]] = None,
-) -> Path:
-    """Copy `src` into a fsynced temp file inside `dest_dir` then atomically replace `dest_name`."""
-    err = check_regular_file(src)
-    if err:
-        raise FileNotFoundError(f"Source file invalid for atomic copy: {err}")
-
+) -> tuple[Path, str, int]:
+    """
+    Stream bytes directly from verified `in_fd` into `dest_dir/{temp_name}` with fsync + permissions,
+    then atomically `renameat` / `replace` onto `dest_dir/{final_name}`, computing SHA-256 & byte length.
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_dir / f".tmp-{dest_name}-{uuid.uuid4().hex}"
-    dest_path = dest_dir / dest_name
+    tmp_path = dest_dir / temp_name
+    final_path = dest_dir / final_name
 
-    in_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     out_flags = (
         os.O_WRONLY
         | os.O_CREAT
         | os.O_EXCL
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
     )
 
-    in_fd = os.open(str(src), in_flags)
-    try:
-        out_fd = os.open(str(tmp_path), out_flags, mode)
+    with _open_dir_fd_ctx(dest_dir) as dest_dfd:
+        if dest_dfd is not None and _supports_dir_fd():
+            out_fd = os.open(temp_name, out_flags, mode, dir_fd=dest_dfd)
+        else:
+            out_fd = os.open(str(tmp_path), out_flags, mode)
+
+        digest = hashlib.sha256()
+        total = 0
         try:
+            os.lseek(in_fd, 0, os.SEEK_SET)
             while True:
                 chunk = os.read(in_fd, 65536)
                 if not chunk:
                     break
+                digest.update(chunk)
+                total += len(chunk)
                 view = memoryview(chunk)
                 while view:
                     written = os.write(out_fd, view)
                     view = view[written:]
             os.fsync(out_fd)
-        finally:
+
+            if uid is not None or gid is not None:
+                resolved_uid = uid if uid is not None else 0
+                resolved_gid = gid if gid is not None else 0
+                if chown_fn is not None:
+                    chown_fn(tmp_path, resolved_uid, resolved_gid)
+                elif _is_posix_root() and hasattr(os, "fchown"):
+                    os.fchown(out_fd, resolved_uid, resolved_gid)
+
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(out_fd, mode)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(out_fd)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+        else:
             os.close(out_fd)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    finally:
-        os.close(in_fd)
 
-    if uid is not None or gid is not None:
-        resolved_uid = uid if uid is not None else 0
-        resolved_gid = gid if gid is not None else 0
-        if chown_fn is not None:
-            chown_fn(tmp_path, resolved_uid, resolved_gid)
-        elif _is_posix_root() and hasattr(os, "chown"):
-            os.chown(str(tmp_path), resolved_uid, resolved_gid)
-
-    if os.name != "nt":
-        os.chmod(str(tmp_path), mode)
-
-    os.replace(str(tmp_path), str(dest_path))
-    _fsync_dir(dest_dir)
-    return dest_path
+        if dest_dfd is not None and _supports_dir_fd():
+            os.replace(temp_name, final_name, src_dir_fd=dest_dfd, dst_dir_fd=dest_dfd)
+        else:
+            os.replace(str(tmp_path), str(final_path))
+        _fsync_dir_fd(dest_dfd, dest_dir)
+        return final_path, digest.hexdigest(), total
 
 
-def move_quarantine_file_to_dir(
-    src_path: Path,
-    dest_dir: Path,
-    attachment_id: str,
+def unlinkat_inode_verified(
+    dir_path: Path,
+    name: str,
     *,
-    mode: int,
-    uid: Optional[int] = None,
-    gid: Optional[int] = None,
+    expected_dev_ino: tuple[int, int],
+    dir_fd: Optional[int] = None,
+) -> None:
+    """
+    Verify `(st_dev, st_ino)` matches `expected_dev_ino` (and `S_ISREG`) immediately before unlinking.
+    Aborts without unlinking if an unexpected file swap or symlink occurred.
+    """
+    try:
+        st = _stat_no_follow(dir_path, name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+
+    if not stat.S_ISREG(st.st_mode):
+        raise InodeMismatchError(
+            f"Refusing unlink of non-regular file in {dir_path / name}"
+        )
+    actual_dev_ino = (int(st.st_dev), int(st.st_ino))
+    if actual_dev_ino != expected_dev_ino:
+        raise InodeMismatchError(
+            f"Inode changed before unlink for {dir_path / name}: "
+            f"expected={expected_dev_ino}, actual={actual_dev_ino}"
+        )
+
+    if dir_fd is not None and _supports_dir_fd():
+        os.unlink(name, dir_fd=dir_fd)
+        _fsync_dir_fd(dir_fd, dir_path)
+    else:
+        (dir_path / name).unlink(missing_ok=True)
+        _fsync_dir_fd(None, dir_path)
+
+
+def _move_file_to_blocked(
+    src_dir: Path,
+    src_name: str,
+    blocked_dir: Path,
+    dest_name: str,
+    *,
     chown_fn: Optional[Callable[[Path, int, int], None]] = None,
 ) -> Path:
-    """Safely move an artifact to `dest_dir/{attachment_id}` with durability and permissions."""
-    dest_path = dest_dir / attachment_id
-    atomic_copy_file(
-        src_path,
-        dest_dir,
-        attachment_id,
-        mode=mode,
-        uid=uid,
-        gid=gid,
-        chown_fn=chown_fn,
-    )
-    src_path.unlink(missing_ok=True)
-    _fsync_dir(src_path.parent)
-    return dest_path
+    """Copy `src_dir/src_name` via `O_NOFOLLOW` FD into `blocked/{dest_name}` (0600) and unlink source cleanly."""
+    with _open_dir_fd_ctx(src_dir) as src_dfd:
+        in_fd, st = _open_regular_file_ro(src_dir, src_name, dir_fd=src_dfd)
+        src_dev_ino = (int(st.st_dev), int(st.st_ino))
+        try:
+            blocked_path, _, _ = copy_open_fd_to_dir_atomic(
+                in_fd,
+                blocked_dir,
+                f".tmp.{dest_name}.{uuid.uuid4().hex}",
+                dest_name,
+                mode=0o600,
+                uid=0,
+                gid=0,
+                chown_fn=chown_fn,
+            )
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(in_fd)
+        unlinkat_inode_verified(
+            src_dir,
+            src_name,
+            expected_dev_ino=src_dev_ino,
+            dir_fd=src_dfd,
+        )
+        return blocked_path
 
 
 def build_receipt_payload(
@@ -502,7 +677,7 @@ def build_receipt_payload(
         "sha256": sha256,
         "size_bytes": size_bytes,
         "verdict": verdict,
-        "scanner_image": scanner_image,
+        "scanner_image_digest": scanner_image,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "reason_code": reason_code,
         "malware_signature": malware_signature,
@@ -513,8 +688,10 @@ def write_receipt_atomic(config: WorkerConfig, receipt: dict[str, Any]) -> Path:
     """Atomically write and fsync durable receipt JSON inside `tmp/receipts/`."""
     attachment_id = receipt["attachment_id"]
     config.receipts_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = config.receipts_dir / f".tmp-{attachment_id}-{uuid.uuid4().hex}.json"
-    receipt_path = config.receipts_dir / f"{attachment_id}.json"
+    tmp_name = f".tmp.{attachment_id}.{uuid.uuid4().hex}.json"
+    final_name = f"{attachment_id}.json"
+    tmp_path = config.receipts_dir / tmp_name
+    receipt_path = config.receipts_dir / final_name
     encoded = (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8")
 
     flags = (
@@ -523,28 +700,37 @@ def write_receipt_atomic(config: WorkerConfig, receipt: dict[str, Any]) -> Path:
         | os.O_EXCL
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
     )
-    fd = os.open(str(tmp_path), flags, 0o600)
-    try:
-        view = memoryview(encoded)
-        while view:
-            written = os.write(fd, view)
-            view = view[written:]
-        os.fsync(fd)
-    except Exception:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink(missing_ok=True)
-        raise
-    finally:
-        os.close(fd)
+    with _open_dir_fd_ctx(config.receipts_dir) as rdfd:
+        if rdfd is not None and _supports_dir_fd():
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=rdfd)
+        else:
+            fd = os.open(str(tmp_path), flags, 0o600)
+        try:
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fsync(fd)
+            if _is_posix_root() and hasattr(os, "fchown"):
+                os.fchown(fd, 0, 0)
+            if os.name != "nt" and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise
+        else:
+            os.close(fd)
 
-    if _is_posix_root() and hasattr(os, "chown"):
-        os.chown(str(tmp_path), 0, 0)
-    if os.name != "nt":
-        os.chmod(str(tmp_path), 0o600)
-
-    os.replace(str(tmp_path), str(receipt_path))
-    _fsync_dir(config.receipts_dir)
+        if rdfd is not None and _supports_dir_fd():
+            os.replace(tmp_name, final_name, src_dir_fd=rdfd, dst_dir_fd=rdfd)
+        else:
+            os.replace(str(tmp_path), str(receipt_path))
+        _fsync_dir_fd(rdfd, config.receipts_dir)
     return receipt_path
 
 
@@ -552,11 +738,21 @@ def read_verified_receipt(
     config: WorkerConfig, *, attachment_id: str
 ) -> Optional[dict[str, Any]]:
     """Read and validate durable receipt JSON; returns None if missing, symlinked, or corrupt."""
-    receipt_path = config.receipts_dir / f"{attachment_id}.json"
-    if check_regular_file(receipt_path) is not None:
-        return None
+    receipt_name = f"{attachment_id}.json"
     try:
-        raw = receipt_path.read_text(encoding="utf-8")
+        with _open_dir_fd_ctx(config.receipts_dir) as rdfd:
+            fd, _ = _open_regular_file_ro(config.receipts_dir, receipt_name, dir_fd=rdfd)
+            try:
+                chunks = []
+                while True:
+                    c = os.read(fd, 65536)
+                    if not c:
+                        break
+                    chunks.append(c)
+                raw = b"".join(chunks).decode("utf-8")
+            finally:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
         data = json.loads(raw)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
@@ -573,7 +769,8 @@ def read_verified_receipt(
         return None
     if type(data.get("size_bytes")) is not int or data["size_bytes"] <= 0:
         return None
-    if not isinstance(data.get("scanner_image"), str) or not data["scanner_image"]:
+    digest_field = data.get("scanner_image_digest") or data.get("scanner_image")
+    if not isinstance(digest_field, str) or not digest_field.strip():
         return None
     return data
 
@@ -620,10 +817,14 @@ def build_clamscan_docker_args(
         "--scan-archive=yes",
         "--alert-exceeds-max=yes",
         "--alert-encrypted=yes",
+        "--alert-broken=yes",
+        "--follow-file-symlinks=0",
+        "--follow-dir-symlinks=0",
         f"--max-filesize={config.max_size_bytes}",
         f"--max-scansize={config.archive_max_scansize}",
         f"--max-files={config.archive_max_files}",
         f"--max-recursion={config.archive_max_recursion}",
+        f"--max-scantime={config.max_scantime_ms}",
         "--no-summary",
         "--stdout",
         "/scan/payload",
@@ -650,6 +851,8 @@ def classify_alert_reason(signature: Optional[str]) -> str:
     sig_upper = (signature or "").upper()
     if "ENCRYPTED" in sig_upper:
         return "ENCRYPTED_ARCHIVE_BLOCKED"
+    if "BROKEN" in sig_upper:
+        return "ARCHIVE_BROKEN_BLOCKED"
     if "LIMITS" in sig_upper or "EXCEEDED" in sig_upper or "MAX" in sig_upper:
         return "ARCHIVE_LIMIT_EXCEEDED"
     return "MALWARE_DETECTED"
@@ -696,7 +899,6 @@ async def run_isolated_clamscan(
             proc.kill()
         with contextlib.suppress(Exception):
             await proc.wait()
-        # Ensure container does not linger if docker CLI process exited before engine stopped it
         with contextlib.suppress(Exception):
             rm_proc = await asyncio.create_subprocess_exec(
                 config.docker_bin,
@@ -731,7 +933,7 @@ async def acquire_attachment_lock(config: WorkerConfig, attachment_id: str):
         fd = await asyncio.to_thread(
             os.open,
             str(lock_path),
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0),
             0o600,
         )
         try:
@@ -768,7 +970,7 @@ def _format_response(
     verdict: str,
     retryable: bool,
     reason_code: str,
-    scanner_image: Optional[str] = None,
+    scanner_image_digest: Optional[str] = None,
     malware_signature: Optional[str] = None,
     verified_sha256: Optional[str] = None,
     verified_size_bytes: Optional[int] = None,
@@ -784,73 +986,131 @@ def _format_response(
         "malware_signature": malware_signature,
         "verified_sha256": verified_sha256,
         "verified_size_bytes": verified_size_bytes,
-        "scanner_image": scanner_image,
+        "scanner_image_digest": scanner_image_digest,
         "detail": detail,
     }
 
 
-def _stage_payload_into_tmp(
-    config: WorkerConfig,
-    *,
-    src_path: Path,
-    request_id: str,
-    chown_fn: Optional[Callable[[Path, int, int], None]] = None,
-) -> tuple[Path, Path]:
-    """Stage single read-only payload copy inside `tmp/scan-{request_id}/payload`."""
-    stage_dir = config.tmp_dir / f"scan-{request_id}"
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    if _is_posix_root():
-        os.chmod(str(stage_dir), 0o750)
-    payload_path = atomic_copy_file(
-        src_path,
-        stage_dir,
-        "payload",
-        mode=0o440,
-        uid=config.clamav_uid,
-        gid=config.clamav_gid,
-        chown_fn=chown_fn,
-    )
-    return stage_dir, payload_path
+def _cleanup_dir_tree(target_dir: Path) -> None:
+    if not target_dir.exists():
+        return
+    for item in target_dir.rglob("*"):
+        with contextlib.suppress(OSError):
+            os.chmod(str(item), 0o700 if item.is_dir() else 0o600)
+    with contextlib.suppress(OSError):
+        os.chmod(str(target_dir), 0o700)
+    with contextlib.suppress(OSError):
+        shutil.rmtree(str(target_dir), ignore_errors=True)
 
 
-async def _scan_staged_file(
-    config: WorkerConfig,
-    req: ScanRequest,
-    *,
-    source_path: Path,
-    scan_runner: Callable[..., Awaitable[ContainerRunResult]],
-    chown_fn: Optional[Callable[[Path, int, int], None]],
-) -> ContainerRunResult:
-    stage_dir: Optional[Path] = None
-    try:
-        stage_dir, payload_path = _stage_payload_into_tmp(
-            config,
-            src_path=source_path,
-            request_id=req.request_id,
-            chown_fn=chown_fn,
-        )
-        staged_sha, staged_size = compute_sha256_and_size(payload_path)
-        if staged_sha != req.expected_sha256 or staged_size != req.expected_size_bytes:
-            return ContainerRunResult(
-                exit_code=2,
-                stdout="",
-                stderr="Staged payload digest mismatch before container launch",
-                timed_out=False,
-            )
-        return await scan_runner(
-            config,
-            payload_host_path=payload_path,
-            request_id=req.request_id,
-        )
-    finally:
-        if stage_dir is not None:
-            for item in stage_dir.glob("*"):
+def _cleanup_orphaned_staging_and_temps(config: WorkerConfig) -> dict[str, int]:
+    """Remove orphaned `tmp/staging/*` dirs and leftover `clean/.tmp.*` files not actively held."""
+    cleaned_staging = 0
+    cleaned_temps = 0
+
+    if config.staging_dir.exists():
+        for entry in list(config.staging_dir.iterdir()):
+            if entry.name in _ACTIVE_STAGING_REQUESTS:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                _cleanup_dir_tree(entry)
+                cleaned_staging += 1
+            else:
                 with contextlib.suppress(OSError):
-                    os.chmod(str(item), 0o600)
-            with contextlib.suppress(OSError):
-                os.chmod(str(stage_dir), 0o700)
-            with contextlib.suppress(OSError):
-                shutil.rmtree(str(stage_dir), ignore_errors=True)
+                    entry.unlink(missing_ok=True)
+                    cleaned_staging += 1
+
+    if config.clean_dir.exists():
+        for entry in list(config.clean_dir.iterdir()):
+            if entry.name.startswith(".tmp."):
+                with contextlib.suppress(OSError):
+                    if entry.is_dir() and not entry.is_symlink():
+                        _cleanup_dir_tree(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    cleaned_temps += 1
+
+    return {"cleaned_staging": cleaned_staging, "cleaned_clean_tmps": cleaned_temps}
+
+
+def recover_worker_state(
+    config: WorkerConfig,
+    *,
+    chown_fn: Optional[Callable[[Path, int, int], None]] = None,
+) -> dict[str, int]:
+    """
+    Startup & on-demand crash recovery:
+    1. Cleans orphaned `tmp/staging/*` directories (whose lock/request is not held) and `clean/.tmp.*`.
+    2. Audits every file in `clean/`: moves any artifact without a valid, parseable `clean` receipt
+       matching its exact on-disk `sha256` & `size_bytes` out to `blocked/unverified_<attachment_id>`.
+    """
+    ensure_worker_directories(config)
+    counts = _cleanup_orphaned_staging_and_temps(config)
+    quarantined_unverified = 0
+
+    if config.clean_dir.exists():
+        for entry in list(config.clean_dir.iterdir()):
+            if entry.name.startswith(".tmp."):
+                continue
+
+            dest_name = f"unverified_{re.sub(r'[^a-zA-Z0-9._-]', '_', entry.name)[:120]}"
+            try:
+                st_entry = os.lstat(str(entry))
+            except OSError:
+                continue
+
+            if stat.S_ISLNK(st_entry.st_mode) or not stat.S_ISREG(st_entry.st_mode):
+                with contextlib.suppress(OSError):
+                    if stat.S_ISDIR(st_entry.st_mode) and not stat.S_ISLNK(st_entry.st_mode):
+                        _cleanup_dir_fd_target = entry
+                        _cleanup_dir_tree(_cleanup_dir_fd_target)
+                    else:
+                        entry.unlink(missing_ok=True)
+                quarantined_unverified += 1
+                continue
+
+            if not _is_canonical_uuid4(entry.name):
+                with contextlib.suppress(OSError):
+                    _move_file_to_blocked(
+                        config.clean_dir, entry.name, config.blocked_dir, dest_name, chown_fn=chown_fn
+                    )
+                quarantined_unverified += 1
+                continue
+
+            receipt = read_verified_receipt(config, attachment_id=entry.name)
+            try:
+                disk_sha, disk_size = compute_sha256_and_size(entry)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    _move_file_to_blocked(
+                        config.clean_dir, entry.name, config.blocked_dir, dest_name, chown_fn=chown_fn
+                    )
+                quarantined_unverified += 1
+                continue
+
+            receipt_valid = (
+                receipt is not None
+                and receipt.get("verdict") == "clean"
+                and receipt.get("sha256") == disk_sha
+                and receipt.get("size_bytes") == disk_size
+            )
+            if not receipt_valid:
+                logger.warning(
+                    "Audit moving unverified clean/%s to blocked/%s (missing/mismatched receipt)",
+                    entry.name,
+                    dest_name,
+                )
+                _move_file_to_blocked(
+                    config.clean_dir,
+                    entry.name,
+                    config.blocked_dir,
+                    dest_name,
+                    chown_fn=chown_fn,
+                )
+                quarantined_unverified += 1
+
+    counts["quarantined_unverified"] = quarantined_unverified
+    return counts
 
 
 async def process_scan_request(
@@ -860,7 +1120,7 @@ async def process_scan_request(
     scan_runner: Callable[..., Awaitable[ContainerRunResult]] = run_isolated_clamscan,
     chown_fn: Optional[Callable[[Path, int, int], None]] = None,
 ) -> dict[str, Any]:
-    """Process one validated attachment scan request safely, idempotently, and crash-safely."""
+    """Process one attachment scan request via the Protocol v2.0 14-step TOCTOU-safe pipeline."""
     image_err = validate_pinned_image_ref(config.clamav_image)
     if image_err:
         return _format_response(
@@ -871,16 +1131,79 @@ async def process_scan_request(
             detail=image_err,
         )
 
-    clean_gid = _resolve_gid(config.clean_group)
+    clean_gid = _resolve_clean_gid(config)
     quarantine_path = config.quarantine_dir / req.attachment_id
     clean_path = config.clean_dir / req.attachment_id
     blocked_path = config.blocked_dir / req.attachment_id
+    stage_request_dir = config.staging_dir / req.request_id
 
     try:
         async with acquire_attachment_lock(config, req.attachment_id):
-            receipt = read_verified_receipt(config, attachment_id=req.attachment_id)
+            _cleanup_orphaned_staging_and_temps(config)
 
-            # 1. Idempotent / crash-recovery check for already-blocked artifact
+            # Step 2: Check durable receipt + clean/{id} for idempotent replay; never serve unverified files
+            receipt = read_verified_receipt(config, attachment_id=req.attachment_id)
+            if check_regular_file(clean_path) is None:
+                try:
+                    clean_sha, clean_size = compute_sha256_and_size(clean_path)
+                except OSError:
+                    clean_sha, clean_size = "", 0
+
+                receipt_digest = (
+                    (receipt.get("scanner_image_digest") or receipt.get("scanner_image"))
+                    if receipt
+                    else None
+                )
+                if (
+                    receipt is not None
+                    and receipt.get("verdict") == "clean"
+                    and clean_sha == req.expected_sha256
+                    and clean_size == req.expected_size_bytes
+                    and receipt.get("sha256") == clean_sha
+                    and receipt.get("size_bytes") == clean_size
+                    and bool(receipt_digest)
+                ):
+                    if check_regular_file(quarantine_path) is None:
+                        with contextlib.suppress(OSError):
+                            with _open_dir_fd_ctx(config.quarantine_dir) as qdfd:
+                                q_st = _stat_no_follow(config.quarantine_dir, req.attachment_id, dir_fd=qdfd)
+                                unlinkat_inode_verified(
+                                    config.quarantine_dir,
+                                    req.attachment_id,
+                                    expected_dev_ino=(int(q_st.st_dev), int(q_st.st_ino)),
+                                    dir_fd=qdfd,
+                                )
+                    return _format_response(
+                        req,
+                        verdict="clean",
+                        retryable=False,
+                        reason_code="CLEAN",
+                        scanner_image_digest=str(receipt_digest),
+                        verified_sha256=clean_sha,
+                        verified_size_bytes=clean_size,
+                        detail="Verified existing clean artifact and durable receipt.",
+                    )
+
+                # Unreceipted or mismatched clean/ artifact MUST be quarantined immediately before proceeding
+                logger.warning(
+                    "Quarantining unverified/corrupt clean/%s to blocked/unverified_%s",
+                    req.attachment_id,
+                    req.attachment_id,
+                )
+                _move_file_to_blocked(
+                    config.clean_dir,
+                    req.attachment_id,
+                    config.blocked_dir,
+                    f"unverified_{req.attachment_id}",
+                    chown_fn=chown_fn,
+                )
+
+            # Clean non-regular entries in clean/{id} (e.g. symlink injected into clean)
+            elif os.path.lexists(str(clean_path)):
+                with contextlib.suppress(OSError):
+                    clean_path.unlink(missing_ok=True)
+
+            # Step 3: Idempotent / recovery check for already-blocked artifact
             if check_regular_file(blocked_path) is None:
                 blk_sha, blk_size = compute_sha256_and_size(blocked_path)
                 if receipt and receipt.get("verdict") == "blocked":
@@ -905,376 +1228,322 @@ async def process_scan_request(
                     )
                     write_receipt_atomic(config, recovery_receipt)
 
-                if quarantine_path.exists():
-                    quarantine_path.unlink(missing_ok=True)
-                    _fsync_dir(config.quarantine_dir)
+                if check_regular_file(quarantine_path) is None:
+                    with contextlib.suppress(OSError):
+                        with _open_dir_fd_ctx(config.quarantine_dir) as qdfd:
+                            q_st = _stat_no_follow(config.quarantine_dir, req.attachment_id, dir_fd=qdfd)
+                            unlinkat_inode_verified(
+                                config.quarantine_dir,
+                                req.attachment_id,
+                                expected_dev_ino=(int(q_st.st_dev), int(q_st.st_ino)),
+                                dir_fd=qdfd,
+                            )
                 return _format_response(
                     req,
                     verdict="blocked",
                     retryable=False,
                     reason_code=reason,
-                    scanner_image=config.clamav_image,
+                    scanner_image_digest=config.clamav_image,
                     malware_signature=sig,
                     verified_sha256=blk_sha,
                     verified_size_bytes=blk_size,
                     detail="Attachment is blocked.",
                 )
 
-            # 2. Idempotent / crash-recovery check for promoted clean artifact
-            if check_regular_file(clean_path) is None:
-                clean_sha, clean_size = compute_sha256_and_size(clean_path)
-                if clean_sha != req.expected_sha256 or clean_size != req.expected_size_bytes:
-                    # Verified disk corruption in clean/ -> quarantine immediately into blocked/
-                    move_quarantine_file_to_dir(
-                        clean_path,
-                        config.blocked_dir,
-                        req.attachment_id,
-                        mode=0o600,
-                        uid=0,
-                        gid=0,
-                        chown_fn=chown_fn,
-                    )
-                    corrupt_receipt = build_receipt_payload(
-                        attachment_id=req.attachment_id,
+            # Step 4: Open quarantine/{id} via O_DIRECTORY + O_RDONLY|O_NOFOLLOW|O_CLOEXEC, verify fstat & record (dev, ino)
+            _ACTIVE_STAGING_REQUESTS.add(req.request_id)
+            try:
+                with _open_dir_fd_ctx(config.quarantine_dir) as qdfd:
+                    try:
+                        q_fd, q_st = _open_regular_file_ro(
+                            config.quarantine_dir,
+                            req.attachment_id,
+                            dir_fd=qdfd,
+                        )
+                    except OSError as exc:
+                        if exc.errno in (errno.ELOOP,):
+                            return _format_response(
+                                req,
+                                verdict="error",
+                                retryable=False,
+                                reason_code="QUARANTINE_SYMLINK_REJECTED",
+                                detail="Quarantine entry is a symlink and was rejected (O_NOFOLLOW).",
+                            )
+                        return _format_response(
+                            req,
+                            verdict="error",
+                            retryable=False,
+                            reason_code="QUARANTINE_FILE_MISSING",
+                            detail=f"Quarantine file unavailable ({exc}).",
+                        )
+
+                    q_dev_ino = (int(q_st.st_dev), int(q_st.st_ino))
+                    q_fstat_size = int(q_st.st_size)
+
+                    # Step 5: Stream verified FD into tmp/staging/<request_id>/payload (0700 dir, 0640 file, 0:CLAMAV_GID)
+                    config.staging_dir.mkdir(parents=True, exist_ok=True)
+                    stage_request_dir.mkdir(parents=True, exist_ok=True)
+                    if _is_posix_root():
+                        os.chmod(str(stage_request_dir), 0o700)
+
+                    try:
+                        payload_path, staged_sha, staged_size = copy_open_fd_to_dir_atomic(
+                            q_fd,
+                            stage_request_dir,
+                            ".tmp.payload",
+                            "payload",
+                            mode=0o640,
+                            uid=0,
+                            gid=config.clamav_gid,
+                            chown_fn=chown_fn,
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(q_fd)
+
+                    if (
+                        q_fstat_size != req.expected_size_bytes
+                        or staged_size != req.expected_size_bytes
+                        or staged_sha != req.expected_sha256
+                    ):
+                        # Quarantined file fails integrity check -> block corrupted evidence & unlink verified inode
+                        with _open_dir_fd_ctx(stage_request_dir) as sdfd:
+                            s_fd, _ = _open_regular_file_ro(stage_request_dir, "payload", dir_fd=sdfd)
+                            try:
+                                copy_open_fd_to_dir_atomic(
+                                    s_fd,
+                                    config.blocked_dir,
+                                    f".tmp.{req.request_id}",
+                                    req.attachment_id,
+                                    mode=0o600,
+                                    uid=0,
+                                    gid=0,
+                                    chown_fn=chown_fn,
+                                )
+                            finally:
+                                with contextlib.suppress(OSError):
+                                    os.close(s_fd)
+
+                        corrupt_receipt = build_receipt_payload(
+                            attachment_id=req.attachment_id,
+                            request_id=req.request_id,
+                            sha256=staged_sha,
+                            size_bytes=staged_size,
+                            verdict="blocked",
+                            scanner_image=config.clamav_image,
+                            reason_code="QUARANTINE_INTEGRITY_MISMATCH",
+                            malware_signature=None,
+                        )
+                        write_receipt_atomic(config, corrupt_receipt)
+                        unlinkat_inode_verified(
+                            config.quarantine_dir,
+                            req.attachment_id,
+                            expected_dev_ino=q_dev_ino,
+                            dir_fd=qdfd,
+                        )
+                        return _format_response(
+                            req,
+                            verdict="blocked",
+                            retryable=False,
+                            reason_code="QUARANTINE_INTEGRITY_MISMATCH",
+                            scanner_image_digest=config.clamav_image,
+                            verified_sha256=staged_sha,
+                            verified_size_bytes=staged_size,
+                            detail="Quarantine file hash/size mismatched expected metadata and was blocked.",
+                        )
+
+                    # Step 6: Execute isolated one-shot clamscan container BEFORE touching clean/
+                    scan_res = await scan_runner(
+                        config,
+                        payload_host_path=payload_path,
                         request_id=req.request_id,
-                        sha256=clean_sha,
-                        size_bytes=clean_size,
-                        verdict="blocked",
-                        scanner_image=config.clamav_image,
-                        reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
-                        malware_signature=None,
-                    )
-                    write_receipt_atomic(config, corrupt_receipt)
-                    if quarantine_path.exists():
-                        quarantine_path.unlink(missing_ok=True)
-                        _fsync_dir(config.quarantine_dir)
-                    return _format_response(
-                        req,
-                        verdict="blocked",
-                        retryable=False,
-                        reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
-                        scanner_image=config.clamav_image,
-                        verified_sha256=clean_sha,
-                        verified_size_bytes=clean_size,
-                        detail="Clean artifact failed SHA-256 verification and was blocked.",
                     )
 
-                if (
-                    receipt is not None
-                    and receipt.get("verdict") == "clean"
-                    and receipt.get("sha256") == req.expected_sha256
-                    and receipt.get("size_bytes") == req.expected_size_bytes
-                    and receipt.get("scanner_image") == config.clamav_image
-                ):
-                    if quarantine_path.exists():
-                        quarantine_path.unlink(missing_ok=True)
-                        _fsync_dir(config.quarantine_dir)
+                    if scan_res.timed_out:
+                        return _format_response(
+                            req,
+                            verdict="error",
+                            retryable=True,
+                            reason_code="SCANNER_TIMEOUT",
+                            detail="ClamAV container timed out; quarantine preserved for retry.",
+                        )
+
+                    if scan_res.exit_code == 1:
+                        sig = parse_clamscan_signature(scan_res.stdout)
+                        reason = classify_alert_reason(sig)
+                        with _open_dir_fd_ctx(stage_request_dir) as sdfd:
+                            s_fd, _ = _open_regular_file_ro(stage_request_dir, "payload", dir_fd=sdfd)
+                            try:
+                                copy_open_fd_to_dir_atomic(
+                                    s_fd,
+                                    config.blocked_dir,
+                                    f".tmp.{req.request_id}",
+                                    req.attachment_id,
+                                    mode=0o600,
+                                    uid=0,
+                                    gid=0,
+                                    chown_fn=chown_fn,
+                                )
+                            finally:
+                                with contextlib.suppress(OSError):
+                                    os.close(s_fd)
+
+                        blk_receipt = build_receipt_payload(
+                            attachment_id=req.attachment_id,
+                            request_id=req.request_id,
+                            sha256=staged_sha,
+                            size_bytes=staged_size,
+                            verdict="blocked",
+                            scanner_image=config.clamav_image,
+                            reason_code=reason,
+                            malware_signature=sig,
+                        )
+                        write_receipt_atomic(config, blk_receipt)
+                        unlinkat_inode_verified(
+                            config.quarantine_dir,
+                            req.attachment_id,
+                            expected_dev_ino=q_dev_ino,
+                            dir_fd=qdfd,
+                        )
+                        return _format_response(
+                            req,
+                            verdict="blocked",
+                            retryable=False,
+                            reason_code=reason,
+                            scanner_image_digest=config.clamav_image,
+                            malware_signature=sig,
+                            verified_sha256=staged_sha,
+                            verified_size_bytes=staged_size,
+                            detail="Attachment blocked by ClamAV scanner.",
+                        )
+
+                    if scan_res.exit_code != 0:
+                        return _format_response(
+                            req,
+                            verdict="error",
+                            retryable=True,
+                            reason_code="SCANNER_EXECUTION_FAILED",
+                            detail=scan_res.stderr[:256] or f"clamscan exited with code {scan_res.exit_code}",
+                        )
+
+                    # Step 10 (Exit 0): Re-verify staged payload FD before promotion into clean/
+                    with _open_dir_fd_ctx(stage_request_dir) as sdfd:
+                        s_fd, s_st = _open_regular_file_ro(stage_request_dir, "payload", dir_fd=sdfd)
+                        try:
+                            recheck_sha, recheck_size = _stream_fd_sha256_and_size(s_fd)
+                            if (
+                                int(s_st.st_size) != req.expected_size_bytes
+                                or recheck_size != req.expected_size_bytes
+                                or recheck_sha != req.expected_sha256
+                            ):
+                                return _format_response(
+                                    req,
+                                    verdict="error",
+                                    retryable=True,
+                                    reason_code="STAGED_ARTIFACT_INTEGRITY_MISMATCH",
+                                    detail="Staged artifact mutated after scan; refusing promotion.",
+                                )
+
+                            # Step 11: Write clean/.tmp.<request_id> (0640, 0:UBUNTU_GID, fsync) -> renameat clean/{id}
+                            _, promoted_sha, promoted_size = copy_open_fd_to_dir_atomic(
+                                s_fd,
+                                config.clean_dir,
+                                f".tmp.{req.request_id}",
+                                req.attachment_id,
+                                mode=0o640,
+                                uid=0,
+                                gid=clean_gid,
+                                chown_fn=chown_fn,
+                            )
+                        finally:
+                            with contextlib.suppress(OSError):
+                                os.close(s_fd)
+
+                    # Step 12: Independent O_NOFOLLOW verification of promoted clean/{id}
+                    verified_clean_sha, verified_clean_size = compute_sha256_and_size(clean_path)
+                    if (
+                        verified_clean_sha != req.expected_sha256
+                        or verified_clean_size != req.expected_size_bytes
+                    ):
+                        _move_file_to_blocked(
+                            config.clean_dir,
+                            req.attachment_id,
+                            config.blocked_dir,
+                            req.attachment_id,
+                            chown_fn=chown_fn,
+                        )
+                        corrupt_receipt = build_receipt_payload(
+                            attachment_id=req.attachment_id,
+                            request_id=req.request_id,
+                            sha256=verified_clean_sha,
+                            size_bytes=verified_clean_size,
+                            verdict="blocked",
+                            scanner_image=config.clamav_image,
+                            reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
+                            malware_signature=None,
+                        )
+                        write_receipt_atomic(config, corrupt_receipt)
+                        unlinkat_inode_verified(
+                            config.quarantine_dir,
+                            req.attachment_id,
+                            expected_dev_ino=q_dev_ino,
+                            dir_fd=qdfd,
+                        )
+                        return _format_response(
+                            req,
+                            verdict="blocked",
+                            retryable=False,
+                            reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
+                            scanner_image_digest=config.clamav_image,
+                            verified_sha256=verified_clean_sha,
+                            verified_size_bytes=verified_clean_size,
+                            detail="Promoted clean artifact failed hash verification.",
+                        )
+
+                    # Step 13: Write atomic fsynced durable receipt BEFORE unlinking quarantine
+                    clean_receipt = build_receipt_payload(
+                        attachment_id=req.attachment_id,
+                        request_id=req.request_id,
+                        sha256=verified_clean_sha,
+                        size_bytes=verified_clean_size,
+                        verdict="clean",
+                        scanner_image=config.clamav_image,
+                        reason_code="CLEAN",
+                        malware_signature=None,
+                    )
+                    write_receipt_atomic(config, clean_receipt)
+
+                    # Step 14: Verify `(st_dev, st_ino)` prior to unlinkat() in quarantine/
+                    unlinkat_inode_verified(
+                        config.quarantine_dir,
+                        req.attachment_id,
+                        expected_dev_ino=q_dev_ino,
+                        dir_fd=qdfd,
+                    )
+
                     return _format_response(
                         req,
                         verdict="clean",
                         retryable=False,
                         reason_code="CLEAN",
-                        scanner_image=config.clamav_image,
-                        verified_sha256=clean_sha,
-                        verified_size_bytes=clean_size,
-                        detail="Verified existing clean artifact and durable receipt.",
+                        scanner_image_digest=config.clamav_image,
+                        verified_sha256=verified_clean_sha,
+                        verified_size_bytes=verified_clean_size,
+                        detail="Scan passed cleanly and artifact promoted.",
                     )
+            finally:
+                _ACTIVE_STAGING_REQUESTS.discard(req.request_id)
+                _cleanup_dir_tree(stage_request_dir)
 
-                # Crash boundary: clean/{id} exists and matches hash, but durable receipt is missing
-                # or from an outdated/invalid image -> NEVER trust blindly; re-scan via isolated container!
-                re_scan_res = await _scan_staged_file(
-                    config,
-                    req,
-                    source_path=clean_path,
-                    scan_runner=scan_runner,
-                    chown_fn=chown_fn,
-                )
-                if re_scan_res.timed_out:
-                    return _format_response(
-                        req,
-                        verdict="error",
-                        retryable=True,
-                        reason_code="SCANNER_TIMEOUT",
-                        detail="Recovery scan timed out.",
-                    )
-                if re_scan_res.exit_code == 1:
-                    sig = parse_clamscan_signature(re_scan_res.stdout)
-                    reason = classify_alert_reason(sig)
-                    move_quarantine_file_to_dir(
-                        clean_path,
-                        config.blocked_dir,
-                        req.attachment_id,
-                        mode=0o600,
-                        uid=0,
-                        gid=0,
-                        chown_fn=chown_fn,
-                    )
-                    blk_receipt = build_receipt_payload(
-                        attachment_id=req.attachment_id,
-                        request_id=req.request_id,
-                        sha256=clean_sha,
-                        size_bytes=clean_size,
-                        verdict="blocked",
-                        scanner_image=config.clamav_image,
-                        reason_code=reason,
-                        malware_signature=sig,
-                    )
-                    write_receipt_atomic(config, blk_receipt)
-                    if quarantine_path.exists():
-                        quarantine_path.unlink(missing_ok=True)
-                        _fsync_dir(config.quarantine_dir)
-                    return _format_response(
-                        req,
-                        verdict="blocked",
-                        retryable=False,
-                        reason_code=reason,
-                        scanner_image=config.clamav_image,
-                        malware_signature=sig,
-                        verified_sha256=clean_sha,
-                        verified_size_bytes=clean_size,
-                        detail="Re-scan detected prohibited content during receipt recovery.",
-                    )
-                if re_scan_res.exit_code != 0:
-                    return _format_response(
-                        req,
-                        verdict="error",
-                        retryable=True,
-                        reason_code="SCANNER_EXECUTION_FAILED",
-                        detail=re_scan_res.stderr[:256] or "clamscan failed during receipt recovery.",
-                    )
-
-                # Re-verify clean artifact hash after scan before sealing durable receipt
-                clean_sha_after, clean_size_after = compute_sha256_and_size(clean_path)
-                if (
-                    clean_sha_after != req.expected_sha256
-                    or clean_size_after != req.expected_size_bytes
-                ):
-                    move_quarantine_file_to_dir(
-                        clean_path,
-                        config.blocked_dir,
-                        req.attachment_id,
-                        mode=0o600,
-                        uid=0,
-                        gid=0,
-                        chown_fn=chown_fn,
-                    )
-                    return _format_response(
-                        req,
-                        verdict="blocked",
-                        retryable=False,
-                        reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
-                        scanner_image=config.clamav_image,
-                        verified_sha256=clean_sha_after,
-                        verified_size_bytes=clean_size_after,
-                        detail="Clean artifact changed during recovery verification.",
-                    )
-
-                recovered_receipt = build_receipt_payload(
-                    attachment_id=req.attachment_id,
-                    request_id=req.request_id,
-                    sha256=clean_sha_after,
-                    size_bytes=clean_size_after,
-                    verdict="clean",
-                    scanner_image=config.clamav_image,
-                    reason_code="CLEAN",
-                    malware_signature=None,
-                )
-                write_receipt_atomic(config, recovered_receipt)
-                if quarantine_path.exists():
-                    quarantine_path.unlink(missing_ok=True)
-                    _fsync_dir(config.quarantine_dir)
-                return _format_response(
-                    req,
-                    verdict="clean",
-                    retryable=False,
-                    reason_code="CLEAN",
-                    scanner_image=config.clamav_image,
-                    verified_sha256=clean_sha_after,
-                    verified_size_bytes=clean_size_after,
-                    detail="Re-verified clean artifact and persisted durable receipt.",
-                )
-
-            # 3. Fresh scan path: require valid non-symlink quarantine artifact
-            q_err = check_regular_file(quarantine_path)
-            if q_err is not None:
-                return _format_response(
-                    req,
-                    verdict="error",
-                    retryable=False,
-                    reason_code="QUARANTINE_FILE_MISSING",
-                    detail=f"Quarantine file unavailable ({q_err}).",
-                )
-
-            q_sha, q_size = compute_sha256_and_size(quarantine_path)
-            if q_sha != req.expected_sha256 or q_size != req.expected_size_bytes:
-                move_quarantine_file_to_dir(
-                    quarantine_path,
-                    config.blocked_dir,
-                    req.attachment_id,
-                    mode=0o600,
-                    uid=0,
-                    gid=0,
-                    chown_fn=chown_fn,
-                )
-                corrupt_receipt = build_receipt_payload(
-                    attachment_id=req.attachment_id,
-                    request_id=req.request_id,
-                    sha256=q_sha,
-                    size_bytes=q_size,
-                    verdict="blocked",
-                    scanner_image=config.clamav_image,
-                    reason_code="QUARANTINE_INTEGRITY_MISMATCH",
-                    malware_signature=None,
-                )
-                write_receipt_atomic(config, corrupt_receipt)
-                return _format_response(
-                    req,
-                    verdict="blocked",
-                    retryable=False,
-                    reason_code="QUARANTINE_INTEGRITY_MISMATCH",
-                    scanner_image=config.clamav_image,
-                    verified_sha256=q_sha,
-                    verified_size_bytes=q_size,
-                    detail="Quarantine file hash/size mismatched expected metadata and was blocked.",
-                )
-
-            scan_res = await _scan_staged_file(
-                config,
-                req,
-                source_path=quarantine_path,
-                scan_runner=scan_runner,
-                chown_fn=chown_fn,
-            )
-
-            if scan_res.timed_out:
-                return _format_response(
-                    req,
-                    verdict="error",
-                    retryable=True,
-                    reason_code="SCANNER_TIMEOUT",
-                    detail="ClamAV container timed out; quarantine preserved for retry.",
-                )
-
-            if scan_res.exit_code == 1:
-                sig = parse_clamscan_signature(scan_res.stdout)
-                reason = classify_alert_reason(sig)
-                move_quarantine_file_to_dir(
-                    quarantine_path,
-                    config.blocked_dir,
-                    req.attachment_id,
-                    mode=0o600,
-                    uid=0,
-                    gid=0,
-                    chown_fn=chown_fn,
-                )
-                blk_receipt = build_receipt_payload(
-                    attachment_id=req.attachment_id,
-                    request_id=req.request_id,
-                    sha256=q_sha,
-                    size_bytes=q_size,
-                    verdict="blocked",
-                    scanner_image=config.clamav_image,
-                    reason_code=reason,
-                    malware_signature=sig,
-                )
-                write_receipt_atomic(config, blk_receipt)
-                return _format_response(
-                    req,
-                    verdict="blocked",
-                    retryable=False,
-                    reason_code=reason,
-                    scanner_image=config.clamav_image,
-                    malware_signature=sig,
-                    verified_sha256=q_sha,
-                    verified_size_bytes=q_size,
-                    detail="Attachment blocked by ClamAV scanner.",
-                )
-
-            if scan_res.exit_code != 0:
-                return _format_response(
-                    req,
-                    verdict="error",
-                    retryable=True,
-                    reason_code="SCANNER_EXECUTION_FAILED",
-                    detail=scan_res.stderr[:256] or f"clamscan exited with code {scan_res.exit_code}",
-                )
-
-            # Exact crash-consistent promotion order for clean verdict:
-            # Step A: promote cleanly into clean/{id} with fsync (0640, root:ubuntu)
-            atomic_copy_file(
-                quarantine_path,
-                config.clean_dir,
-                req.attachment_id,
-                mode=0o640,
-                uid=0,
-                gid=clean_gid,
-                chown_fn=chown_fn,
-            )
-            # Re-verify promoted clean artifact hash on disk before sealing receipt
-            promoted_sha, promoted_size = compute_sha256_and_size(clean_path)
-            if promoted_sha != req.expected_sha256 or promoted_size != req.expected_size_bytes:
-                move_quarantine_file_to_dir(
-                    clean_path,
-                    config.blocked_dir,
-                    req.attachment_id,
-                    mode=0o600,
-                    uid=0,
-                    gid=0,
-                    chown_fn=chown_fn,
-                )
-                corrupt_receipt = build_receipt_payload(
-                    attachment_id=req.attachment_id,
-                    request_id=req.request_id,
-                    sha256=promoted_sha,
-                    size_bytes=promoted_size,
-                    verdict="blocked",
-                    scanner_image=config.clamav_image,
-                    reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
-                    malware_signature=None,
-                )
-                write_receipt_atomic(config, corrupt_receipt)
-                if quarantine_path.exists():
-                    quarantine_path.unlink(missing_ok=True)
-                    _fsync_dir(config.quarantine_dir)
-                return _format_response(
-                    req,
-                    verdict="blocked",
-                    retryable=False,
-                    reason_code="CLEAN_ARTIFACT_INTEGRITY_MISMATCH",
-                    scanner_image=config.clamav_image,
-                    verified_sha256=promoted_sha,
-                    verified_size_bytes=promoted_size,
-                    detail="Promoted clean artifact failed hash verification.",
-                )
-
-            # Step B: write durable receipt (fsync file + dir)
-            clean_receipt = build_receipt_payload(
-                attachment_id=req.attachment_id,
-                request_id=req.request_id,
-                sha256=promoted_sha,
-                size_bytes=promoted_size,
-                verdict="clean",
-                scanner_image=config.clamav_image,
-                reason_code="CLEAN",
-                malware_signature=None,
-            )
-            write_receipt_atomic(config, clean_receipt)
-
-            # Step C: unlink quarantine artifact & fsync quarantine dir
-            quarantine_path.unlink(missing_ok=True)
-            _fsync_dir(config.quarantine_dir)
-
-            return _format_response(
-                req,
-                verdict="clean",
-                retryable=False,
-                reason_code="CLEAN",
-                scanner_image=config.clamav_image,
-                verified_sha256=promoted_sha,
-                verified_size_bytes=promoted_size,
-                detail="Scan passed cleanly and artifact promoted.",
-            )
-
+    except InodeMismatchError as exc:
+        logger.error("TOCTOU inode mismatch on attachment %s: %s", req.attachment_id, exc)
+        return _format_response(
+            req,
+            verdict="error",
+            retryable=False,
+            reason_code="QUARANTINE_INODE_MISMATCH",
+            detail=str(exc),
+        )
     except PermissionError as exc:
         logger.error(
             "Worker permission error scanning attachment %s: %s",
@@ -1349,7 +1618,7 @@ async def handle_socket_client(
             "malware_signature": None,
             "verified_sha256": None,
             "verified_size_bytes": None,
-            "scanner_image": None,
+            "scanner_image_digest": None,
             "detail": exc.detail,
         }
     except asyncio.TimeoutError:
@@ -1363,7 +1632,7 @@ async def handle_socket_client(
             "malware_signature": None,
             "verified_sha256": None,
             "verified_size_bytes": None,
-            "scanner_image": None,
+            "scanner_image_digest": None,
             "detail": "Timed out reading request line from socket.",
         }
     except Exception as exc:  # pragma: no cover - defensive boundary
@@ -1378,7 +1647,7 @@ async def handle_socket_client(
             "malware_signature": None,
             "verified_sha256": None,
             "verified_size_bytes": None,
-            "scanner_image": None,
+            "scanner_image_digest": None,
             "detail": str(exc),
         }
 
@@ -1396,7 +1665,7 @@ async def serve_unix_socket(
     *,
     scan_runner: Callable[..., Awaitable[ContainerRunResult]] = run_isolated_clamscan,
 ) -> None:
-    """Start the standalone Unix-domain socket server (`chmod 0660 root:ubuntu`)."""
+    """Run startup recovery audit and start Unix-domain socket server (`chmod 0660 root:ubuntu`)."""
     image_err = validate_pinned_image_ref(config.clamav_image)
     if image_err:
         raise RuntimeError(f"Refusing to start scanner worker: {image_err}")
@@ -1406,13 +1675,22 @@ async def serve_unix_socket(
             "Unix-domain socket server requires a POSIX host with AF_UNIX support."
         )
 
-    ensure_worker_directories(config)
+    recovery_stats = recover_worker_state(config)
+    logger.info("Worker startup recovery completed: %s", recovery_stats)
+
     socket_parent = config.socket_path.parent
     socket_gid = _resolve_gid(config.socket_group)
     _ensure_dir(socket_parent, 0o750, gid=socket_gid)
 
-    if config.socket_path.exists():
-        config.socket_path.unlink()
+    # Safely replace stale socket on startup (rejecting non-socket files if present unexpectedly)
+    if os.path.lexists(str(config.socket_path)):
+        st_sock = os.lstat(str(config.socket_path))
+        if stat.S_ISSOCK(st_sock.st_mode):
+            config.socket_path.unlink()
+        else:
+            raise RuntimeError(
+                f"Refusing to remove non-socket file at socket path {config.socket_path}"
+            )
 
     server = await asyncio.start_unix_server(
         lambda r, w: handle_socket_client(r, w, config=config, scan_runner=scan_runner),
@@ -1436,7 +1714,7 @@ async def serve_unix_socket(
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Ametheus standalone trusted host worker for isolated ClamAV attachment scanning"
+        description="Ametheus standalone trusted host worker (Tier 2) for isolated ClamAV scanning"
     )
     parser.add_argument(
         "--check-config",
