@@ -74,6 +74,7 @@ To eliminate time-of-check to time-of-use (TOCTOU) races and symlink substitutio
   - Inspects magic bytes against the safe allowlist (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `application/pdf`, `application/zip`, `text/plain`, `text/csv`, `text/markdown`, `application/json`), rejecting active HTML/SVG (`text/html`, `image/svg+xml`) and executables (`MZ`, `\x7fELF`, Mach-O, shebang scripts), and verifying filename extension matches detected MIME.
   - **Zero Host Archive Decompression:** `zipfile` or recursive archive extraction is prohibited on the host.
 - **Container-Side ClamAV 1.5.5 Scanning:**
+  - Before enabling production scanning on Ubuntu, verify every flag below against `clamscan --help` on the installed ARM64 ClamAV 1.5.5 image (`docker run --rm --pull=never --entrypoint clamscan <CLAMAV_IMAGE_DIGEST> --help`).
   - Invoked strictly with fixed arguments and pinned `CLAMAV_IMAGE_DIGEST` (`@sha256:<64-hex>`):
 
 ```text
@@ -115,8 +116,8 @@ docker run \
 
 Container exit code semantics (`CONTAINER_TIMEOUT_SECONDS=30.0`):
 - **Exit `0`:** Clean -> proceed to verified promotion (`clean/`).
-- **Exit `1`:** Threat, encrypted archive, broken/malformed container-inspected file, or archive-limit exceeded -> fail-closed `blocked` verdict (`MALWARE_DETECTED`, `ENCRYPTED_ARCHIVE_BLOCKED`, `ARCHIVE_LIMIT_EXCEEDED`, `ARCHIVE_BROKEN_BLOCKED`). Moves staged artifact atomically to `blocked/<attachment_id>` (`0600`), writes `blocked` receipt, inode-verified unlinks `quarantine/<attachment_id>`.
-- **Exit `>= 2` or Timeout:** Force-kills/removes container (`docker rm -f`), removes staging directory, **preserves `quarantine/<attachment_id>`**, returns `verdict="error"`, `retryable=True`.
+- **Exit `1`:** Threat, encrypted archive, broken/malformed/uninspectable archive, or archive-limit exceeded -> fail-closed `blocked` verdict (`MALWARE_DETECTED`, `ENCRYPTED_ARCHIVE_BLOCKED`, `ARCHIVE_LIMIT_EXCEEDED`, `ARCHIVE_BROKEN_BLOCKED`). Moves staged artifact atomically to `blocked/<attachment_id>` (`0600`), writes `blocked` receipt, inode-verified unlinks `quarantine/<attachment_id>`.
+- **Exit `>= 2` or Timeout:** Unrecoverable scanner failure or uninspectable error -> force-kills/removes container (`docker rm -f`), removes staging directory, **preserves `quarantine/<attachment_id>`**, returns `verdict="error"`, `retryable=True` (never transitions to `clean`).
 
 ---
 

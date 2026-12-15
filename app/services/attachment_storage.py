@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import os
 import re
@@ -16,6 +17,7 @@ from app.services.attachment_validator import (
 )
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+_INGESTION_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,7 @@ def open_verified_regular_file(file_path: Path) -> tuple[int, str, int]:
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
     )
     fd = os.open(str(file_path), flags)
     try:
@@ -264,6 +267,56 @@ async def ingest_attachment_bytes_to_quarantine(
     - Pre-scan blocked/oversized files never touch `blocked/` from FastAPI (`ubuntu`): the
       `.staging-{uuid4}.part` file is unlinked and MongoDB records `scan_status="blocked"`.
     """
+    lock_id = dedup_key or (
+        f"resend:{resend_email_id}:{resend_attachment_id}"
+        if (resend_email_id and resend_attachment_id)
+        else None
+    )
+    if lock_id:
+        lock = _INGESTION_LOCKS.setdefault(lock_id, asyncio.Lock())
+        async with lock:
+            return await _ingest_attachment_bytes_unlocked(
+                db,
+                raw_bytes_or_chunks=raw_bytes_or_chunks,
+                original_filename=original_filename,
+                declared_content_type=declared_content_type,
+                uploaded_by=uploaded_by,
+                ticket_id=ticket_id,
+                message_id=message_id,
+                resend_email_id=resend_email_id,
+                resend_attachment_id=resend_attachment_id,
+                dedup_key=dedup_key,
+                validate_immediately=validate_immediately,
+            )
+    return await _ingest_attachment_bytes_unlocked(
+        db,
+        raw_bytes_or_chunks=raw_bytes_or_chunks,
+        original_filename=original_filename,
+        declared_content_type=declared_content_type,
+        uploaded_by=uploaded_by,
+        ticket_id=ticket_id,
+        message_id=message_id,
+        resend_email_id=resend_email_id,
+        resend_attachment_id=resend_attachment_id,
+        dedup_key=dedup_key,
+        validate_immediately=validate_immediately,
+    )
+
+
+async def _ingest_attachment_bytes_unlocked(
+    db: AsyncIOMotorDatabase,
+    *,
+    raw_bytes_or_chunks: Union[bytes, Iterable[bytes], AsyncIterable[bytes]],
+    original_filename: Optional[str],
+    declared_content_type: Optional[str] = None,
+    uploaded_by: Optional[str] = None,
+    ticket_id: Optional[str] = None,
+    message_id: Optional[str] = None,
+    resend_email_id: Optional[str] = None,
+    resend_attachment_id: Optional[str] = None,
+    dedup_key: Optional[str] = None,
+    validate_immediately: bool = True,
+) -> dict:
     existing = await _find_existing_idempotent_attachment(
         db,
         dedup_key=dedup_key,

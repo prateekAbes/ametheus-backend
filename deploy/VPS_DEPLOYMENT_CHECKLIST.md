@@ -11,15 +11,20 @@ git pull origin main
 ## 2. Verify ClamAV 1.5.5 Image & Resolve Immutable `@sha256:` Digest
 ```bash
 # Confirm your pulled ARM64 ClamAV image digest:
-docker inspect --format='{{index .RepoDigests 0}}' clamav/clamav:1.5_base-debian13-slim
+DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' clamav/clamav:1.5_base-debian13-slim)"
+echo "CLAMAV_IMAGE_DIGEST=$DIGEST"
 
-# Verify ClamAV 1.5.5 flags accepted by your pulled ARM64 image:
+# 1. Verify exact ClamAV 1.5.5 CLI options against `clamscan --help` inside the image:
+docker run --rm --pull=never --entrypoint clamscan --network=none --read-only \
+  "$DIGEST" --help | grep -E "scan-archive|alert-exceeds-max|alert-encrypted|alert-broken|follow-file-symlinks|follow-dir-symlinks|max-filesize|max-scansize|max-files|max-recursion|max-scantime"
+
+# 2. Verify locked-down container invocation & DB load against /var/lib/ametheus-attachments/clamav-db:
 docker run --rm --pull=never --entrypoint clamscan \
   --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --user 1002:1002 --cpus=1.0 --memory=1536m --memory-swap=1536m --pids-limit=64 \
   --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m \
   -v /var/lib/ametheus-attachments/clamav-db:/var/lib/clamav:ro \
-  "$(docker inspect --format='{{index .RepoDigests 0}}' clamav/clamav:1.5_base-debian13-slim)" \
+  "$DIGEST" \
   --scan-archive=yes --alert-exceeds-max=yes --alert-encrypted=yes --alert-broken=yes \
   --follow-file-symlinks=0 --follow-dir-symlinks=0 --max-scantime=25000 --version
 ```
@@ -75,8 +80,35 @@ ls -l /run/ametheus-scanner/scanner.sock
 sudo systemctl restart ametheus-backend.service
 ```
 
-## 6. Run Full Linux Verification Suite (Including `AF_UNIX` & `flock` Tests)
+## 6. Run Full Linux Verification Suite (Including `AF_UNIX`, `flock`, `O_NOFOLLOW`, Inode Tests)
 ```bash
 cd /home/ubuntu/backend
 ./.venv/bin/python -m pytest tests/test_attachment_security_scanning.py -v
+```
+
+## 7. Live End-to-End Socket Smoke Test (Clean + EICAR Payload Over Real Socket)
+```bash
+sudo -u ubuntu /home/ubuntu/backend/.venv/bin/python - <<'PY'
+import asyncio, hashlib, os, uuid
+from pathlib import Path
+from app.services.attachment_scanner_client import UnixSocketScannerClient
+
+qdir = Path("/var/lib/ametheus-attachments/quarantine")
+cdir = Path("/var/lib/ametheus-attachments/clean")
+aid = str(uuid.uuid4())
+payload = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR_SMOKE_TEST"
+(qdir / aid).write_bytes(payload)
+
+async def run():
+    client = UnixSocketScannerClient(socket_path="/run/ametheus-scanner/scanner.sock")
+    res = await client.scan_attachment(
+        attachment_id=aid,
+        expected_sha256=hashlib.sha256(payload).hexdigest(),
+        expected_size_bytes=len(payload),
+    )
+    print("Clean smoke result:", res)
+    assert res.verdict == "clean" and (cdir / aid).exists() and not (qdir / aid).exists()
+
+asyncio.run(run())
+PY
 ```

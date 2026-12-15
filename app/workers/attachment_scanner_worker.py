@@ -99,6 +99,7 @@ def _open_flags_ro_nofollow() -> int:
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
     )
 
 
@@ -246,6 +247,10 @@ class ProtocolValidationError(Exception):
 
 class InodeMismatchError(OSError):
     """Raised when a quarantined inode swaps unexpectedly between open and unlink."""
+
+
+class SpecialFileError(OSError):
+    """Raised when an attachment entry is a special file (FIFO, socket, device, directory)."""
 
 
 def validate_pinned_image_ref(image_ref: str) -> Optional[str]:
@@ -463,7 +468,7 @@ def _open_regular_file_ro(
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise FileNotFoundError("Non-regular file rejected.")
+            raise SpecialFileError("Non-regular / special file rejected.")
         return fd, st
     except Exception:
         with contextlib.suppress(OSError):
@@ -1004,9 +1009,10 @@ def _cleanup_dir_tree(target_dir: Path) -> None:
 
 
 def _cleanup_orphaned_staging_and_temps(config: WorkerConfig) -> dict[str, int]:
-    """Remove orphaned `tmp/staging/*` dirs and leftover `clean/.tmp.*` files not actively held."""
+    """Remove orphaned `tmp/staging/*`, `clean/.tmp.*`, and `blocked/.tmp.*` entries not actively held."""
     cleaned_staging = 0
-    cleaned_temps = 0
+    cleaned_clean_tmps = 0
+    cleaned_blocked_tmps = 0
 
     if config.staging_dir.exists():
         for entry in list(config.staging_dir.iterdir()):
@@ -1023,29 +1029,84 @@ def _cleanup_orphaned_staging_and_temps(config: WorkerConfig) -> dict[str, int]:
     if config.clean_dir.exists():
         for entry in list(config.clean_dir.iterdir()):
             if entry.name.startswith(".tmp."):
+                req_suffix = entry.name[len(".tmp.") :]
+                if req_suffix in _ACTIVE_STAGING_REQUESTS:
+                    continue
                 with contextlib.suppress(OSError):
                     if entry.is_dir() and not entry.is_symlink():
                         _cleanup_dir_tree(entry)
                     else:
                         entry.unlink(missing_ok=True)
-                    cleaned_temps += 1
+                    cleaned_clean_tmps += 1
 
-    return {"cleaned_staging": cleaned_staging, "cleaned_clean_tmps": cleaned_temps}
+    if config.blocked_dir.exists():
+        for entry in list(config.blocked_dir.iterdir()):
+            if entry.name.startswith(".tmp."):
+                req_suffix = entry.name[len(".tmp.") :]
+                if req_suffix in _ACTIVE_STAGING_REQUESTS:
+                    continue
+                with contextlib.suppress(OSError):
+                    if entry.is_dir() and not entry.is_symlink():
+                        _cleanup_dir_tree(entry)
+                    else:
+                        entry.unlink(missing_ok=True)
+                    cleaned_blocked_tmps += 1
+
+    return {
+        "cleaned_staging": cleaned_staging,
+        "cleaned_clean_tmps": cleaned_clean_tmps,
+        "cleaned_blocked_tmps": cleaned_blocked_tmps,
+    }
+
+
+def _cleanup_abandoned_locks(config: WorkerConfig) -> int:
+    """Safely remove abandoned `.lock` files when no process or active task holds them."""
+    if not config.locks_dir.exists():
+        return 0
+    removed = 0
+    for entry in list(config.locks_dir.iterdir()):
+        if not entry.name.endswith(".lock"):
+            continue
+        att_id = entry.name[: -len(".lock")]
+        lock_obj = _PROCESS_LOCKS.get(att_id)
+        if lock_obj is not None and lock_obj.locked():
+            continue
+        # Only unlink on POSIX if non-blocking flock succeeds (no external process holds lock)
+        can_remove = True
+        if fcntl is not None:
+            try:
+                fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    can_remove = False
+                finally:
+                    os.close(fd)
+            except OSError:
+                can_remove = False
+        if can_remove:
+            with contextlib.suppress(OSError):
+                entry.unlink(missing_ok=True)
+                removed += 1
+    return removed
 
 
 def recover_worker_state(
     config: WorkerConfig,
     *,
     chown_fn: Optional[Callable[[Path, int, int], None]] = None,
+    cleanup_abandoned_locks: bool = True,
 ) -> dict[str, int]:
     """
     Startup & on-demand crash recovery:
-    1. Cleans orphaned `tmp/staging/*` directories (whose lock/request is not held) and `clean/.tmp.*`.
+    1. Cleans orphaned `tmp/staging/*`, `clean/.tmp.*`, `blocked/.tmp.*`, and abandoned `.lock`s.
     2. Audits every file in `clean/`: moves any artifact without a valid, parseable `clean` receipt
        matching its exact on-disk `sha256` & `size_bytes` out to `blocked/unverified_<attachment_id>`.
     """
     ensure_worker_directories(config)
     counts = _cleanup_orphaned_staging_and_temps(config)
+    counts["cleaned_locks"] = _cleanup_abandoned_locks(config) if cleanup_abandoned_locks else 0
     quarantined_unverified = 0
 
     if config.clean_dir.exists():
@@ -1259,6 +1320,14 @@ async def process_scan_request(
                             config.quarantine_dir,
                             req.attachment_id,
                             dir_fd=qdfd,
+                        )
+                    except SpecialFileError as exc:
+                        return _format_response(
+                            req,
+                            verdict="error",
+                            retryable=False,
+                            reason_code="QUARANTINE_SPECIAL_FILE_REJECTED",
+                            detail=f"Quarantine special/non-regular file rejected ({exc}).",
                         )
                     except OSError as exc:
                         if exc.errno in (errno.ELOOP,):

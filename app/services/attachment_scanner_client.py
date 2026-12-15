@@ -9,6 +9,7 @@ from app.services.attachment_storage import validate_uuid4_attachment_id
 
 PROTOCOL_VERSION = 1
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+MAX_SCANNER_REQUEST_BYTES = 16 * 1024
 MAX_SCANNER_RESPONSE_BYTES = 64 * 1024
 
 ConnectionFactory = Callable[
@@ -101,6 +102,13 @@ class UnixSocketScannerClient:
             "expected_size_bytes": int(expected_size_bytes),
         }
         wire_msg = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(wire_msg) > MAX_SCANNER_REQUEST_BYTES:
+            return ScannerScanResult(
+                verdict="error",
+                retryable=False,
+                reason_code="SCANNER_REQUEST_TOO_LARGE",
+                detail=f"Scanner request exceeds {MAX_SCANNER_REQUEST_BYTES}-byte limit.",
+            )
 
         reader: Optional[asyncio.StreamReader] = None
         writer: Optional[asyncio.StreamWriter] = None

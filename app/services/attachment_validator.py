@@ -43,6 +43,19 @@ SAFE_INLINE_PREVIEW_MIMES: Set[str] = {
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
+_BLOCKED_ACTIVE_EXTENSIONS: Set[str] = {
+    ".html", ".htm", ".xhtml", ".svg",
+}
+
+# Explicitly forbidden active, script, macro-enabled, or executable extensions
+_BLOCKED_UNSAFE_EXTENSIONS: Set[str] = {
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".sh", ".bash", ".py", ".php", ".pl", ".rb", ".hta",
+    ".msi", ".scr", ".com", ".pif",
+    ".docm", ".xlsm", ".pptm", ".dotm", ".xltm", ".potm", ".ppam", ".sldm",
+    ".accde", ".jar",
+}
+
 
 @dataclass
 class AttachmentValidationResult:
@@ -187,6 +200,7 @@ def validate_attachment_file(
         | getattr(os, "O_BINARY", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
     )
     try:
         fd = os.open(file_path, open_flags)
@@ -243,6 +257,26 @@ def validate_attachment_file(
             sha256=sha256_hex,
             reason_code=fn_err,
             detail="Attachment filename contains unsafe path characters or traversal tokens.",
+        )
+
+    _, unsafe_ext = os.path.splitext(str(original_filename or "").strip().lower())
+    if unsafe_ext in _BLOCKED_ACTIVE_EXTENSIONS:
+        return AttachmentValidationResult(
+            passed=False,
+            detected_mime="text/html",
+            size_bytes=size_bytes,
+            sha256=sha256_hex,
+            reason_code="BLOCKED_ACTIVE_CONTENT",
+            detail=f"Disallowed active HTML/SVG extension '{unsafe_ext}'.",
+        )
+    if unsafe_ext in _BLOCKED_UNSAFE_EXTENSIONS:
+        return AttachmentValidationResult(
+            passed=False,
+            detected_mime="application/octet-stream",
+            size_bytes=size_bytes,
+            sha256=sha256_hex,
+            reason_code="BLOCKED_DISALLOWED_TYPE",
+            detail=f"Disallowed script, macro-enabled, or executable file extension '{unsafe_ext}'.",
         )
 
     if size_bytes <= 0:

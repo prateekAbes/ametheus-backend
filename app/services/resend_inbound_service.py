@@ -385,7 +385,7 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
             if not dl_url and resend_email_id and att.get("id") and settings.RESEND_API_KEY:
                 try:
                     import httpx
-                    async with httpx.AsyncClient(timeout=15.0) as client:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as client:
                         meta_resp = await client.get(
                             f"https://api.resend.com/emails/receiving/{resend_email_id}/attachments/{att['id']}",
                             headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},

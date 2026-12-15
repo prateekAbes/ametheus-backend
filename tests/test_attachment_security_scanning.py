@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import base64
 import errno
@@ -868,8 +869,29 @@ async def test_upload_idempotency_and_resend_webhook_and_attachment_only_downloa
             # Protocol v2.0 Task 1.4 & 2.4: STRICTLY attachment-only (inline is forbidden)
             assert dl_ok.headers["content-disposition"] == 'attachment; filename="proof.png"'
 
-            # 4. State gates, permission check & traversal protections
+            # 4. State gates, unauthorized/unauthenticated rejection, permission check & traversal protections
             assert (await ac.get("/api/v1/support/attachments/../../etc/passwd")).status_code == 404
+
+            # Unauthorized other player -> 403
+            other_player = User(
+                id="player_other_sec",
+                clerk_user_id="clerk_other_sec",
+                email="other99@example.com",
+                username="OtherPlayer",
+                role="PLAYER",
+            )
+            app.dependency_overrides[get_current_user] = lambda: other_player
+            assert (await ac.get(f"/api/v1/support/attachments/{aid}")).status_code == 403
+
+            # Unauthenticated request -> 401/403
+            app.dependency_overrides.pop(get_current_user, None)
+            unauth_resp = await ac.get(f"/api/v1/support/attachments/{aid}")
+            assert unauth_resp.status_code in (401, 403)
+            app.dependency_overrides[get_current_user] = lambda: admin_user
+
+            # Terminal state immutability: clean/blocked records cannot be re-claimed by worker
+            assert await claim_specific_attachment_for_scan(mock_db, aid) is None
+
             with patch(
                 "app.api.v1.endpoints.support.open_verified_regular_file",
                 side_effect=PermissionError("Permission denied on clean/"),
@@ -879,8 +901,10 @@ async def test_upload_idempotency_and_resend_webhook_and_attachment_only_downloa
             assert (await ac.get(f"/api/v1/support/attachments/{aid}")).status_code == 409
             await mock_db.support_attachments.update_one({"_id": aid}, {"$set": {"scan_status": "blocked"}})
             assert (await ac.get(f"/api/v1/support/attachments/{aid}")).status_code == 403
+            assert await claim_specific_attachment_for_scan(mock_db, aid) is None
             await mock_db.support_attachments.update_one({"_id": aid}, {"$set": {"scan_status": "failed"}})
             assert (await ac.get(f"/api/v1/support/attachments/{aid}")).status_code == 422
+            assert await claim_specific_attachment_for_scan(mock_db, aid) is None
     finally:
         app.dependency_overrides.clear()
 
@@ -979,11 +1003,177 @@ async def test_orchestrator_downtime_malformed_json_lease_recovery_and_clean_rea
         await s_perm.wait_closed()
 
 
+@pytest.mark.asyncio
+async def test_acceptance_ast_isolation_macro_fifo_size_corrupt_receipt_and_resend_streaming(
+    mock_db, tmp_path, monkeypatch
+):
+    # 1. Worker AST isolation check: ZERO imports from fastapi, starlette, motor, pymongo, bson, app.*
+    worker_src = Path(worker_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(worker_src)
+    forbidden_roots = {"fastapi", "starlette", "motor", "pymongo", "bson", "app"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in forbidden_roots
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_roots
+
+    # 2. Macro-enabled Office (.docm/.xlsm with ZIP magic bytes) and script extensions are blocked
+    macro_file = tmp_path / "invoice.docm"
+    macro_file.write_bytes(b"PK\x03\x04\x14\x00\x00\x00macro_payload")
+    res_macro = validate_attachment_file(str(macro_file), "invoice.docm")
+    assert res_macro.passed is False and res_macro.reason_code == "BLOCKED_DISALLOWED_TYPE"
+
+    # 3. FIFO / special file rejection in BOTH validator and worker
+    regular = tmp_path / "pipe.txt"
+    regular.write_bytes(b"data")
+    with patch("app.services.attachment_validator.os.lstat") as mock_lstat:
+        mock_lstat.return_value = type("St", (), {"st_mode": stat.S_IFIFO | 0o600, "st_size": 4})()
+        res_fifo = validate_attachment_file(str(regular), "pipe.txt")
+    assert res_fifo.passed is False and res_fifo.reason_code == "BLOCKED_SPECIAL_FILE"
+
+    cfg = _worker_cfg(tmp_path)
+    fifo_att = str(uuid.uuid4())
+    with patch.object(worker_mod, "_open_regular_file_ro", side_effect=worker_mod.SpecialFileError("FIFO rejected")):
+        res_w_fifo = await process_scan_request(
+            cfg, ScanRequest(1, str(uuid.uuid4()), fifo_att, "c" * 64, 16)
+        )
+    assert res_w_fifo["verdict"] == "error"
+    assert res_w_fifo["retryable"] is False
+    assert res_w_fifo["reason_code"] == "QUARANTINE_SPECIAL_FILE_REJECTED"
+
+    # 4. Worker quarantine size mismatch + blocked/.tmp cleanup + corrupt receipt recovery + abandoned locks
+    orig = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRsizemismatch"
+    att_sz = str(uuid.uuid4())
+    (cfg.quarantine_dir / att_sz).write_bytes(orig)
+    res_sz = await process_scan_request(
+        cfg,
+        ScanRequest(1, str(uuid.uuid4()), att_sz, hashlib.sha256(orig).hexdigest(), len(orig) + 10),
+    )
+    assert res_sz["verdict"] == "blocked" and res_sz["reason_code"] == "QUARANTINE_INTEGRITY_MISMATCH"
+
+    # Corrupt receipt & blocked/.tmp & abandoned .lock cleanup
+    corrupt_clean_id = str(uuid.uuid4())
+    (cfg.clean_dir / corrupt_clean_id).write_bytes(b"unverified_clean_bytes")
+    (cfg.receipts_dir / f"{corrupt_clean_id}.json").write_text("{corrupt-json", encoding="utf-8")
+    (cfg.blocked_dir / f".tmp.{uuid.uuid4()}").write_bytes(b"interrupted_blocked_tmp")
+    stale_lock = cfg.locks_dir / f"{uuid.uuid4()}.lock"
+    stale_lock.write_bytes(b"")
+    rec_stats = recover_worker_state(cfg, cleanup_abandoned_locks=True)
+    assert rec_stats["cleaned_blocked_tmps"] >= 1
+    assert rec_stats["cleaned_locks"] >= 1
+    assert rec_stats["quarantined_unverified"] == 1
+    assert not (cfg.clean_dir / corrupt_clean_id).exists()
+    assert (cfg.blocked_dir / f"unverified_{corrupt_clean_id}").exists()
+
+    # 5. Protocol/Identity/Size mismatch in socket responses preserve quarantine intact
+    for err_code, override in [
+        ("SCANNER_PROTOCOL_MISMATCH", {"protocol_version": 2}),
+        ("SCANNER_IDENTITY_MISMATCH", {"request_id": str(uuid.uuid4())}),
+        ("SCANNER_SIZE_MISMATCH", {"verified_size_bytes": 999999}),
+    ]:
+        att_e = await ingest_attachment_bytes_to_quarantine(
+            mock_db, raw_bytes_or_chunks=orig, original_filename=f"{err_code}.png"
+        )
+
+        async def _bad_sock(reader, writer, ov=override):
+            req = json.loads((await reader.readline()).decode("utf-8"))
+            resp = {
+                "protocol_version": 1,
+                "request_id": req["request_id"],
+                "attachment_id": req["attachment_id"],
+                "verdict": "clean",
+                "verified_sha256": req["expected_sha256"],
+                "verified_size_bytes": req["expected_size_bytes"],
+                "scanner_image_digest": PINNED_TEST_IMAGE,
+                **ov,
+            }
+            writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+            await writer.drain()
+            writer.close()
+
+        srv, cfac = await _start_socket_server(_bad_sock)
+        try:
+            r_err = await scan_attachment_once(
+                mock_db, att_e["id"], scanner_client=UnixSocketScannerClient(connection_factory=cfac)
+            )
+            assert r_err["scan_status"] == "failed" and r_err["scan_reason_code"] == err_code
+            assert safe_attachment_path(get_attachment_dirs().quarantine, att_e["id"]).exists()
+        finally:
+            srv.close()
+            await srv.wait_closed()
+
+    # 6. Resend Receiving API streaming fetch + byte-cap enforcement
+    monkeypatch.setattr(settings, "ATTACHMENT_MAX_SIZE_BYTES", 32)
+    monkeypatch.setattr(settings, "RESEND_API_KEY", "re_test_key_streaming")
+    monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "EMAIL_ENABLED", False)
+
+    class _StreamCtx:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def aiter_bytes(self, _chunk_size):
+            yield b"\x89PNG\r\n\x1a\n"
+            yield b"X" * 100
+
+    class _FakeHttpxClient:
+        def __init__(self, **_kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        async def get(self, url, **_kw):
+            if url.endswith("/attachments/att_stream_1"):
+                return type("R", (), {"status_code": 200, "json": lambda self: {"download_url": "https://cdn.resend.test/blob"}})()
+            return type("R", (), {"status_code": 404})()
+
+        def stream(self, _method, _url):
+            return _StreamCtx()
+
+    from app.services.resend_inbound_service import process_resend_inbound_email
+
+    with patch("httpx.AsyncClient", _FakeHttpxClient):
+        res_inbound = await process_resend_inbound_email(
+            mock_db,
+            {
+                "email_id": "re_stream_cap_1",
+                "from": "Player <stream@example.com>",
+                "to": ["support.inbound@ametheus.games"],
+                "subject": "Oversized Resend Attachment",
+                "text": "See attachment",
+                "message_id": "<stream-cap-001@example.com>",
+                "attachments": [
+                    {
+                        "id": "att_stream_1",
+                        "filename": "big.png",
+                        "content_type": "image/png",
+                        "size": 108,
+                    }
+                ],
+            },
+        )
+    assert res_inbound["status"] == "ticket_created"
+    stream_att = await mock_db.support_attachments.find_one({"resend_attachment_id": "att_stream_1"})
+    assert stream_att["scan_status"] == "blocked"
+    assert stream_att["scan_reason_code"] == "BLOCKED_MAX_SIZE_EXCEEDED"
+
+
 # =====================================================================
 # 5. LINUX-ONLY REAL AF_UNIX SOCKET & POSIX KERNEL ENFORCEMENT SUITE
 # =====================================================================
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Real AF_UNIX socket and fcntl/O_NOFOLLOW/O_DIRECTORY run on Linux")
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux AF_UNIX, fcntl.flock, and O_NOFOLLOW")
 @pytest.mark.asyncio
 async def test_linux_real_af_unix_socket_end_to_end_and_symlink_enforcement(mock_db, tmp_path):
     """Runs automatically when executed on Ubuntu Linux VPS after git pull."""
@@ -1005,7 +1195,9 @@ async def test_linux_real_af_unix_socket_end_to_end_and_symlink_enforcement(mock
 
     try:
         assert cfg.socket_path.exists()
-        assert stat.S_ISSOCK(os.lstat(str(cfg.socket_path)).st_mode)
+        st_sock = os.lstat(str(cfg.socket_path))
+        assert stat.S_ISSOCK(st_sock.st_mode)
+        assert (st_sock.st_mode & 0o777) == 0o660
 
         # Uses real asyncio.open_unix_connection over AF_UNIX (no TCP connection_factory)
         client = UnixSocketScannerClient(socket_path=str(cfg.socket_path))
@@ -1027,6 +1219,16 @@ async def test_linux_real_af_unix_socket_end_to_end_and_symlink_enforcement(mock
         )
         assert res_sym["verdict"] == "error"
         assert res_sym["reason_code"] == "QUARANTINE_SYMLINK_REJECTED"
+
+        # Verify real Linux named FIFO special-file rejection without hanging
+        att_fifo = str(uuid.uuid4())
+        os.mkfifo(str(cfg.quarantine_dir / att_fifo))
+        res_fifo = await process_scan_request(
+            cfg,
+            ScanRequest(1, str(uuid.uuid4()), att_fifo, "a" * 64, 16),
+        )
+        assert res_fifo["verdict"] == "error"
+        assert res_fifo["reason_code"] == "QUARANTINE_SPECIAL_FILE_REJECTED"
     finally:
         server_task.cancel()
         with pytest.raises(asyncio.CancelledError):
