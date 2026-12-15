@@ -233,6 +233,20 @@ async def api_admin_tournaments_winners_latest_alias(
     )
 
 
+from app.api.v1.endpoints import tournament_engine as _tournament_engine_ep
+
+app.include_router(
+    _tournament_engine_ep.public_router,
+    prefix="/api",
+    tags=["Unified Tournament Engine"],
+)
+app.include_router(
+    _tournament_engine_ep.admin_router,
+    prefix="/api",
+    tags=["Admin Unified Tournament Engine"],
+)
+
+
 @app.get("/")
 async def root():
     return {

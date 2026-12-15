@@ -21,6 +21,7 @@ from app.api.v1.endpoints import (
     webhooks,
     crests,
     placements,
+    tournament_engine,
 )
 
 api_router = APIRouter()
@@ -40,6 +41,7 @@ api_router.include_router(teams.router, prefix="/teams", tags=["Teams"])
 api_router.include_router(payments.router, prefix="/payments", tags=["Payments"])
 api_router.include_router(upi_accounts.router, prefix="/admin/upi-accounts", tags=["Admin UPI Accounts"])
 api_router.include_router(wallet.router, prefix="/wallet", tags=["Wallet & Withdrawals"])
+api_router.include_router(tournament_engine.admin_router, tags=["Admin Unified Tournament Engine"])
 api_router.include_router(admin.router, prefix="/admin", tags=["Admin Operations"])
 api_router.include_router(email_settings.admin_router, prefix="/admin/email", tags=["Admin Email & SMTP Settings"])
 api_router.include_router(email_settings.public_router, prefix="/platform", tags=["Platform Settings"])
@@ -47,6 +49,7 @@ api_router.include_router(leaderboard.router, prefix="/leaderboard", tags=["Lead
 api_router.include_router(notifications.router, prefix="/notifications", tags=["Notifications"])
 api_router.include_router(media.router, prefix="/media", tags=["Media & Image Uploads"])
 api_router.include_router(organizer.router, prefix="/organizer", tags=["Tournament Organizer"])
+api_router.include_router(tournament_engine.public_router, tags=["Unified Tournament Engine"])
 api_router.include_router(tournaments.router, prefix="/tournaments", tags=["Tournaments"])
 api_router.include_router(support.router, prefix="/support", tags=["Support & Tickets"])
 api_router.include_router(regulations.router, prefix="/regulations", tags=["Tournament Regulations & Discipline"])

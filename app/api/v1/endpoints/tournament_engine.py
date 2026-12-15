@@ -1,0 +1,848 @@
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from bson import ObjectId
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, status
+from motor.motor_asyncio import AsyncIOMotorDatabase
+from pydantic import BaseModel, Field
+
+from app.api.deps import get_current_user, get_db, require_super_admin
+from app.models.base import generate_uuid, get_utc_now
+from app.models.tournament_engine import (
+    MATCH_STATUS_LIVE,
+    MATCH_STATUS_SCHEDULED,
+)
+from app.models.user import User
+from app.services.tournament_engine import (
+    _clean_doc,
+    approve_match_result,
+    emit_tournament_event,
+    find_tournament_doc,
+    generate_tournament_structure,
+    get_participant_matches,
+    get_public_structure,
+    get_tournament_leaderboards,
+    normalize_format_string,
+    normalize_tournament_status,
+    override_match_result,
+    participant_check_in,
+    sanitize_match_for_public,
+    submit_match_result,
+    to_legacy_tournament_status,
+    transition_match_status,
+    update_live_telemetry,
+    update_match_assignments,
+    validate_broadcast_url,
+    validate_format_config,
+    write_audit_log,
+)
+
+public_router = APIRouter(prefix="/tournaments")
+admin_router = APIRouter(prefix="/admin")
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class CreateTournamentEnginePayload(BaseModel):
+    name: Optional[str] = None
+    title: Optional[str] = None
+    slug: Optional[str] = None
+    game: Optional[str] = None
+    game_id: Optional[str] = None
+    format: str = "elimination"  # elimination | battle_royale
+    registration_capacity: Optional[int] = None
+    max_teams: Optional[int] = None
+    team_size: Optional[int] = None
+    registration_deadline: Optional[datetime] = None
+    starts_at: Optional[str] = None
+    entry_fee: Optional[float] = None
+    entry_fee_inr: Optional[float] = None
+    prize_pool: Optional[float] = None
+    prize_pool_inr: Optional[float] = None
+    prize_distribution: List[Dict[str, Any]] = Field(default_factory=list)
+    rules: List[Any] = Field(default_factory=list)
+    schedule: List[Any] = Field(default_factory=list)
+    status: str = "draft"
+    format_config: Dict[str, Any] = Field(default_factory=dict)
+    broadcast: Optional[Dict[str, Any]] = None
+    description: str = ""
+    banner_url: str = ""
+
+
+class UpdateTournamentEnginePayload(BaseModel):
+    name: Optional[str] = None
+    title: Optional[str] = None
+    game: Optional[str] = None
+    game_id: Optional[str] = None
+    format: Optional[str] = None
+    registration_capacity: Optional[int] = None
+    max_teams: Optional[int] = None
+    team_size: Optional[int] = None
+    registration_deadline: Optional[datetime] = None
+    starts_at: Optional[str] = None
+    entry_fee: Optional[float] = None
+    entry_fee_inr: Optional[float] = None
+    prize_pool: Optional[float] = None
+    prize_pool_inr: Optional[float] = None
+    prize_distribution: Optional[List[Dict[str, Any]]] = None
+    rules: Optional[List[Any]] = None
+    schedule: Optional[List[Any]] = None
+    status: Optional[str] = None
+    format_config: Optional[Dict[str, Any]] = None
+    description: Optional[str] = None
+    banner_url: Optional[str] = None
+
+
+class GenerateStructurePayload(BaseModel):
+    preview: bool = False
+    random_seed: Optional[int] = None
+
+
+class AssignmentsUpdatePayload(BaseModel):
+    assignments: List[Dict[str, Any]]
+    reason: Optional[str] = None
+
+
+class RoomCredentialsInput(BaseModel):
+    room_id: Optional[str] = None
+    room_password: Optional[str] = None
+
+
+class MatchStatusTransitionPayload(BaseModel):
+    status: str
+    room_credentials: Optional[RoomCredentialsInput] = None
+    room_id: Optional[str] = None
+    room_password: Optional[str] = None
+    scheduled_at: Optional[datetime] = None
+    map_name: Optional[str] = None
+    instructions: Optional[str] = None
+    featured_match: Optional[bool] = None
+    reason: Optional[str] = None
+
+
+class LiveTelemetryPayload(BaseModel):
+    participant_updates: Optional[List[Dict[str, Any]]] = None
+    score_a: Optional[int] = None
+    score_b: Optional[int] = None
+    live_score: Optional[Dict[str, Any]] = None
+
+
+class ApproveResultPayload(BaseModel):
+    approval_idempotency_key: Optional[str] = None
+
+
+class OverrideResultPayload(BaseModel):
+    reason: str
+    winner_participant_id: Optional[str] = None
+    winner_user_id: Optional[str] = None
+    score_a: Optional[int] = None
+    score_b: Optional[int] = None
+    resolution_type: Optional[str] = None
+    results: Optional[List[Dict[str, Any]]] = None
+    force_recalculate: bool = False
+
+
+class BroadcastUpdatePayload(BaseModel):
+    stream_url: Optional[str] = None
+    is_live: Optional[bool] = None
+    overlay_enabled: Optional[bool] = None
+    featured_match_id: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Internal Helpers
+# ---------------------------------------------------------------------------
+
+
+def _slugify(raw: str) -> str:
+    clean = re.sub(r"[^a-zA-Z0-9]+", "-", (raw or "").strip().lower()).strip("-")
+    return clean or f"tournament-{generate_uuid()[:8]}"
+
+
+async def _resolve_user_lookup_ids(
+    db: AsyncIOMotorDatabase, current_user: User, tournament_id: str
+) -> List[str]:
+    uids = [str(current_user.id)]
+    if getattr(current_user, "clerk_user_id", None):
+        uids.append(str(current_user.clerk_user_id))
+    # Also resolve teams the authenticated player belongs to
+    teams = await db.teams.find({
+        "$or": [
+            {"captain_id": {"$in": uids}},
+            {"members.user_id": {"$in": uids}},
+        ]
+    }).to_list(length=50)
+    team_ids = [str(t.get("_id", t.get("id"))) for t in teams]
+    if team_ids:
+        parts = await db.match_participants.find({
+            "tournament_id": tournament_id,
+            "team_id": {"$in": team_ids},
+        }).to_list(length=100)
+        for p in parts:
+            if p.get("user_id") and str(p["user_id"]) not in uids:
+                uids.append(str(p["user_id"]))
+    return uids
+
+
+# ---------------------------------------------------------------------------
+# PUBLIC ENDPOINTS
+# ---------------------------------------------------------------------------
+
+
+@public_router.get("/live")
+async def list_live_tournaments(
+    include_drafts: bool = Query(False),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    query: Dict[str, Any] = {"is_dummy": {"$ne": True}}
+    if not include_drafts:
+        query["status"] = {"$nin": ["DRAFT", "draft", "DELETED", "HIDDEN"]}
+
+    tournaments = await db.tournaments.find(query).sort("created_at", -1).to_list(length=200)
+    games_docs = await db.games.find({}).to_list(length=200)
+    games_map: Dict[str, str] = {}
+    for g in games_docs:
+        gid = str(g.get("_id", g.get("id")))
+        if g.get("name"):
+            games_map[gid] = g["name"]
+            if g.get("slug"):
+                games_map[str(g["slug"])] = g["name"]
+
+    items: List[Dict[str, Any]] = []
+    for t in tournaments:
+        tid = str(t.get("_id", t.get("id")))
+        fmt = normalize_format_string(t.get("format") or t.get("match_structure"))
+        t_status = normalize_tournament_status(t.get("engine_status") or t.get("status"))
+        game_name = t.get("game") or t.get("game_name") or games_map.get(str(t.get("game_id") or "")) or "Esports"
+
+        # Determine currently_challenging live match or next active matchup from real MongoDB state
+        bcast = _clean_doc(t.get("broadcast")) or {
+            "stream_url": t.get("live_stream_url"),
+            "is_live": t_status == "live" and bool(t.get("live_stream_url")),
+            "overlay_enabled": True,
+            "featured_match_id": None,
+        }
+        featured_match_doc = None
+        if bcast.get("featured_match_id"):
+            featured_match_doc = await db.matches.find_one({
+                "tournament_id": tid,
+                "$or": [{"_id": bcast["featured_match_id"]}, {"match_id": bcast["featured_match_id"]}],
+            })
+        if not featured_match_doc:
+            featured_match_doc = await db.matches.find_one(
+                {"tournament_id": tid, "status": MATCH_STATUS_LIVE},
+                sort=[("match_number", 1)],
+            )
+        if not featured_match_doc:
+            featured_match_doc = await db.matches.find_one(
+                {"tournament_id": tid, "status": {"$in": ["Ready", "Check-in", MATCH_STATUS_SCHEDULED]}},
+                sort=[("match_number", 1)],
+            )
+
+        currently_challenging = None
+        if featured_match_doc:
+            f_mid = str(featured_match_doc.get("match_id") or featured_match_doc["_id"])
+            f_parts = await db.match_participants.find({"match_id": f_mid}).to_list(length=64)
+            f_parts.sort(key=lambda p: str(p.get("slot")))
+            if fmt == "elimination":
+                p_a = f_parts[0] if len(f_parts) > 0 else None
+                p_b = f_parts[1] if len(f_parts) > 1 else None
+                currently_challenging = {
+                    "match_id": f_mid,
+                    "label": featured_match_doc.get("label") or f"M{featured_match_doc.get('match_number', 1)}",
+                    "status": featured_match_doc.get("status"),
+                    "summary": (
+                        f"{p_a.get('team_name', 'TBD') if p_a else 'TBD'} vs "
+                        f"{p_b.get('team_name', 'TBD') if p_b else 'TBD'}"
+                    ),
+                    "score_a": featured_match_doc.get("score_a"),
+                    "score_b": featured_match_doc.get("score_b"),
+                    "slot_a": p_a.get("team_name") if p_a else None,
+                    "slot_b": p_b.get("team_name") if p_b else None,
+                }
+            else:
+                teams_alive = sum(1 for p in f_parts if not p.get("is_eliminated", False))
+                currently_challenging = {
+                    "match_id": f_mid,
+                    "label": featured_match_doc.get("label") or f"Lobby {featured_match_doc.get('match_number', 1)}",
+                    "status": featured_match_doc.get("status"),
+                    "summary": f"{featured_match_doc.get('label', 'Lobby')} · {teams_alive}/{len(f_parts)} Teams Alive",
+                    "teams_alive": teams_alive,
+                    "total_teams": len(f_parts),
+                }
+
+        items.append({
+            "tournament_id": tid,
+            "id": tid,
+            "slug": t.get("slug", tid),
+            "name": t.get("name") or t.get("title"),
+            "title": t.get("title") or t.get("name"),
+            "game": game_name,
+            "game_id": t.get("game_id"),
+            "format": fmt,
+            "status": t_status,
+            "registration_capacity": int(t.get("registration_capacity") or t.get("max_teams") or 16),
+            "team_size": int(t.get("team_size") or t.get("max_team_size") or 1),
+            "starts_at": t.get("starts_at"),
+            "broadcast": bcast,
+            "champion": _clean_doc(t.get("champion")),
+            "currently_challenging": currently_challenging,
+        })
+
+    return {"tournaments": items}
+
+
+@public_router.get("/{tournament_id}/structure")
+async def get_public_tournament_structure(
+    tournament_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await get_public_structure(db, tournament_id)
+
+
+@public_router.get("/{tournament_id}/leaderboards")
+async def get_public_tournament_leaderboards(
+    tournament_id: str,
+    scope: str = Query("overall"),
+    match_id: Optional[str] = Query(None),
+    round_id: Optional[str] = Query(None),
+    stage_id: Optional[str] = Query(None),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await get_tournament_leaderboards(
+        db,
+        tournament_id,
+        scope=scope,
+        match_id=match_id,
+        round_id=round_id,
+        stage_id=stage_id,
+    )
+
+
+@public_router.get("/{tournament_id}/matches/{match_id}")
+async def get_public_match_detail(
+    tournament_id: str,
+    match_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+
+    m_doc = await db.matches.find_one({
+        "tournament_id": tid,
+        "$or": [{"_id": match_id}, {"match_id": match_id}],
+    })
+    if not m_doc:
+        raise HTTPException(status_code=404, detail="Match not found")
+
+    m_id_canon = str(m_doc.get("match_id") or m_doc["_id"])
+    parts = await db.match_participants.find({"match_id": m_id_canon}).to_list(length=250)
+    parts.sort(key=lambda p: str(p.get("slot")))
+
+    safe_match = sanitize_match_for_public(m_doc)
+    safe_match["participants"] = [_clean_doc(p) for p in parts]
+    return safe_match
+
+
+# ---------------------------------------------------------------------------
+# AUTHENTICATED PARTICIPANT ENDPOINTS
+# ---------------------------------------------------------------------------
+
+
+@public_router.get("/{tournament_id}/my-matches")
+async def get_my_tournament_matches(
+    tournament_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    user_ids = await _resolve_user_lookup_ids(db, current_user, tid)
+    return await get_participant_matches(db, tid, user_ids)
+
+
+@public_router.post("/{tournament_id}/matches/{match_id}/check-in")
+async def check_in_to_match(
+    tournament_id: str,
+    match_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    user_ids = await _resolve_user_lookup_ids(db, current_user, tid)
+    return await participant_check_in(db, tid, match_id, user_ids)
+
+
+# ---------------------------------------------------------------------------
+# ADMIN COMPETITION MANAGEMENT ENDPOINTS
+# ---------------------------------------------------------------------------
+
+
+@admin_router.post("/tournaments", status_code=status.HTTP_201_CREATED)
+async def create_unified_tournament(
+    payload: CreateTournamentEnginePayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    raw_name = (payload.name or payload.title or "").strip()
+    if not raw_name:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Tournament name is required.",
+        )
+
+    fmt = normalize_format_string(payload.format)
+    cap = int(payload.registration_capacity or payload.max_teams or 16)
+    team_size = int(payload.team_size or (1 if fmt == "elimination" else 4))
+    validated_cfg = validate_format_config(
+        fmt, payload.format_config, registration_capacity=cap, team_size=team_size
+    )
+
+    eng_status = normalize_tournament_status(payload.status)
+    leg_status = to_legacy_tournament_status(eng_status)
+
+    # Resolve game from db.games if present
+    raw_game = (payload.game_id or payload.game or "").strip()
+    game_doc = None
+    if raw_game:
+        game_doc = await db.games.find_one({
+            "$or": [
+                {"_id": raw_game},
+                {"id": raw_game},
+                {"slug": raw_game.lower()},
+                {"name": {"$regex": f"^{re.escape(raw_game)}$", "$options": "i"}},
+            ]
+        })
+    game_id = str(game_doc.get("_id", game_doc.get("id"))) if game_doc else (raw_game or "esports")
+    game_name = (game_doc.get("name") if game_doc else None) or payload.game or raw_game or "Esports"
+
+    bcast = dict(payload.broadcast or {})
+    if bcast.get("stream_url") is not None:
+        bcast["stream_url"] = validate_broadcast_url(bcast.get("stream_url"))
+
+    tid = generate_uuid()
+    base_slug = _slugify(payload.slug or raw_name)
+    existing_slug = await db.tournaments.find_one({"slug": base_slug})
+    final_slug = f"{base_slug}-{tid[:6]}" if existing_slug else base_slug
+
+    now_dt = get_utc_now()
+    entry_fee = float(
+        payload.entry_fee if payload.entry_fee is not None else (payload.entry_fee_inr or 0)
+    )
+    prize_pool = float(
+        payload.prize_pool if payload.prize_pool is not None else (payload.prize_pool_inr or 0)
+    )
+    starts_at = payload.starts_at or (
+        payload.registration_deadline.isoformat()
+        if payload.registration_deadline
+        else now_dt.isoformat()
+    )
+
+    doc = {
+        "_id": tid,
+        "id": tid,
+        "tournament_id": tid,
+        "slug": final_slug,
+        "name": raw_name,
+        "title": raw_name,
+        "game": game_name,
+        "game_name": game_name,
+        "game_id": game_id,
+        "organizer_id": admin_user.id,
+        "format": fmt,
+        "match_structure": "BATTLE_ROYALE" if fmt == "battle_royale" else "KNOCKOUT",
+        "tournament_type": "Battle Royale" if fmt == "battle_royale" else "Knockout",
+        "participation_mode": "SOLO" if team_size == 1 else ("DUO" if team_size == 2 else ("TRIO" if team_size == 3 else "SQUAD")),
+        "registration_type": "SOLO" if team_size == 1 else "TEAM",
+        "is_solo": team_size == 1,
+        "registration_capacity": cap,
+        "max_teams": cap,
+        "team_size": team_size,
+        "min_team_size": team_size,
+        "max_team_size": team_size,
+        "players_per_team": team_size,
+        "registration_deadline": payload.registration_deadline,
+        "starts_at": starts_at,
+        "entry_fee": entry_fee,
+        "entry_fee_inr": int(round(entry_fee)),
+        "prize_pool": prize_pool,
+        "prize_pool_inr": int(round(prize_pool)),
+        "prize_distribution": payload.prize_distribution,
+        "rules": payload.rules,
+        "schedule": payload.schedule,
+        "status": leg_status,
+        "engine_status": eng_status,
+        "format_config": validated_cfg,
+        "broadcast": {
+            "stream_url": bcast.get("stream_url"),
+            "is_live": bool(bcast.get("is_live", False)),
+            "overlay_enabled": bool(bcast.get("overlay_enabled", True)),
+            "featured_match_id": bcast.get("featured_match_id"),
+        },
+        "champion": None,
+        "description": payload.description,
+        "banner_url": payload.banner_url,
+        "is_dummy": False,
+        "created_at": now_dt,
+        "updated_at": now_dt,
+    }
+    await db.tournaments.insert_one(doc)
+    await write_audit_log(
+        db,
+        tournament_id=tid,
+        action="CREATE_TOURNAMENT",
+        actor_admin_id=admin_user.id,
+        new_value={"name": raw_name, "format": fmt, "status": eng_status, "format_config": validated_cfg},
+        reason="Created tournament via unified engine",
+    )
+    cleaned = _clean_doc(doc) or {}
+    cleaned["status"] = eng_status
+    return cleaned
+
+
+@admin_router.patch("/tournaments/{tournament_id}")
+async def update_unified_tournament(
+    tournament_id: str,
+    payload: UpdateTournamentEnginePayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+
+    fmt = normalize_format_string(payload.format or tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    cap = int(
+        payload.registration_capacity
+        or payload.max_teams
+        or tourn_doc.get("registration_capacity")
+        or tourn_doc.get("max_teams")
+        or 16
+    )
+    team_size = int(
+        payload.team_size
+        or tourn_doc.get("team_size")
+        or tourn_doc.get("max_team_size")
+        or 1
+    )
+    cfg_input = payload.format_config if payload.format_config is not None else tourn_doc.get("format_config")
+    validated_cfg = validate_format_config(
+        fmt, cfg_input, registration_capacity=cap, team_size=team_size
+    )
+
+    now_dt = get_utc_now()
+    updates: Dict[str, Any] = {
+        "format": fmt,
+        "match_structure": "BATTLE_ROYALE" if fmt == "battle_royale" else "KNOCKOUT",
+        "format_config": validated_cfg,
+        "registration_capacity": cap,
+        "max_teams": cap,
+        "team_size": team_size,
+        "updated_at": now_dt,
+    }
+    if payload.name is not None or payload.title is not None:
+        new_name = (payload.name or payload.title or "").strip()
+        if not new_name:
+            raise HTTPException(status_code=422, detail="Tournament name cannot be empty.")
+        updates["name"] = new_name
+        updates["title"] = new_name
+    if payload.game is not None or payload.game_id is not None:
+        raw_g = (payload.game_id or payload.game or "").strip()
+        if raw_g:
+            updates["game"] = payload.game or raw_g
+            updates["game_name"] = payload.game or raw_g
+            updates["game_id"] = payload.game_id or raw_g
+    if payload.registration_deadline is not None:
+        updates["registration_deadline"] = payload.registration_deadline
+    if payload.starts_at is not None:
+        updates["starts_at"] = payload.starts_at
+    if payload.entry_fee is not None or payload.entry_fee_inr is not None:
+        fee = float(payload.entry_fee if payload.entry_fee is not None else (payload.entry_fee_inr or 0))
+        updates["entry_fee"] = fee
+        updates["entry_fee_inr"] = int(round(fee))
+    if payload.prize_pool is not None or payload.prize_pool_inr is not None:
+        pool = float(payload.prize_pool if payload.prize_pool is not None else (payload.prize_pool_inr or 0))
+        updates["prize_pool"] = pool
+        updates["prize_pool_inr"] = int(round(pool))
+    if payload.prize_distribution is not None:
+        updates["prize_distribution"] = payload.prize_distribution
+    if payload.rules is not None:
+        updates["rules"] = payload.rules
+    if payload.schedule is not None:
+        updates["schedule"] = payload.schedule
+    if payload.description is not None:
+        updates["description"] = payload.description
+    if payload.banner_url is not None:
+        updates["banner_url"] = payload.banner_url
+    if payload.status is not None:
+        eng_st = normalize_tournament_status(payload.status)
+        updates["engine_status"] = eng_st
+        updates["status"] = to_legacy_tournament_status(eng_st)
+
+    await db.tournaments.update_one({"_id": tourn_doc["_id"]}, {"$set": updates})
+    await write_audit_log(
+        db,
+        tournament_id=tid,
+        action="UPDATE_TOURNAMENT",
+        actor_admin_id=admin_user.id,
+        previous_value={"status": tourn_doc.get("engine_status") or tourn_doc.get("status")},
+        new_value=_clean_doc(updates),
+        reason="Updated tournament settings",
+    )
+    updated = await db.tournaments.find_one({"_id": tourn_doc["_id"]})
+    cleaned = _clean_doc(updated) or {}
+    cleaned["status"] = normalize_tournament_status(updated.get("engine_status") or updated.get("status"))
+    return cleaned
+
+
+@admin_router.post("/tournaments/{tournament_id}/generate-structure")
+async def generate_structure_endpoint(
+    tournament_id: str,
+    payload: GenerateStructurePayload = Body(default_factory=GenerateStructurePayload),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await generate_tournament_structure(
+        db,
+        tournament_id,
+        admin_id=admin_user.id,
+        preview=payload.preview,
+        rng_seed=payload.random_seed,
+    )
+
+
+@admin_router.get("/tournaments/{tournament_id}/matches")
+async def admin_list_tournament_matches(
+    tournament_id: str,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    matches = await db.matches.find({"tournament_id": tid}).sort("match_number", 1).to_list(length=1000)
+    parts = await db.match_participants.find({"tournament_id": tid}).to_list(length=5000)
+    parts_map: Dict[str, List[Dict[str, Any]]] = {}
+    for p in parts:
+        parts_map.setdefault(str(p.get("match_id")), []).append(_clean_doc(p) or {})
+    out = []
+    for m in matches:
+        c = _clean_doc(m) or {}
+        mid = str(c.get("match_id") or c.get("id"))
+        c["participants"] = sorted(parts_map.get(mid, []), key=lambda x: str(x.get("slot")))
+        out.append(c)
+    return {"tournament_id": tid, "matches": out}
+
+
+@admin_router.patch("/tournaments/{tournament_id}/matches/{match_id}/assignments")
+async def patch_match_assignments(
+    tournament_id: str,
+    match_id: str,
+    payload: AssignmentsUpdatePayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_match_assignments(
+        db,
+        tournament_id,
+        match_id,
+        assignments=payload.assignments,
+        admin_id=admin_user.id,
+        reason=payload.reason,
+    )
+
+
+@admin_router.patch("/tournaments/{tournament_id}/matches/{match_id}/status")
+async def patch_match_status(
+    tournament_id: str,
+    match_id: str,
+    payload: MatchStatusTransitionPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    room_id = (
+        payload.room_credentials.room_id
+        if payload.room_credentials and payload.room_credentials.room_id is not None
+        else payload.room_id
+    )
+    room_pw = (
+        payload.room_credentials.room_password
+        if payload.room_credentials and payload.room_credentials.room_password is not None
+        else payload.room_password
+    )
+    return await transition_match_status(
+        db,
+        tournament_id,
+        match_id,
+        new_status=payload.status,
+        admin_id=admin_user.id,
+        room_id=room_id,
+        room_password=room_pw,
+        scheduled_at=payload.scheduled_at,
+        map_name=payload.map_name,
+        instructions=payload.instructions,
+        featured_match=payload.featured_match,
+        reason=payload.reason,
+    )
+
+
+@admin_router.patch("/tournaments/{tournament_id}/matches/{match_id}/live-telemetry")
+async def patch_match_live_telemetry(
+    tournament_id: str,
+    match_id: str,
+    payload: LiveTelemetryPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_live_telemetry(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_user.id,
+        participant_updates=payload.participant_updates,
+        score_a=payload.score_a,
+        score_b=payload.score_b,
+        live_score=payload.live_score,
+    )
+
+
+@admin_router.post("/tournaments/{tournament_id}/matches/{match_id}/submit-result")
+async def post_submit_match_result(
+    tournament_id: str,
+    match_id: str,
+    payload: Dict[str, Any] = Body(...),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await submit_match_result(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_user.id,
+        payload=payload,
+    )
+
+
+@admin_router.post("/tournaments/{tournament_id}/matches/{match_id}/approve-result")
+async def post_approve_match_result(
+    tournament_id: str,
+    match_id: str,
+    payload: ApproveResultPayload = Body(default_factory=ApproveResultPayload),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    resolved_key = payload.approval_idempotency_key or idempotency_key
+    return await approve_match_result(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_user.id,
+        approval_idempotency_key=resolved_key,
+    )
+
+
+@admin_router.post("/tournaments/{tournament_id}/matches/{match_id}/override")
+async def post_override_match_result(
+    tournament_id: str,
+    match_id: str,
+    payload: OverrideResultPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await override_match_result(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_user.id,
+        reason=payload.reason,
+        payload=payload.model_dump(),
+    )
+
+
+@admin_router.patch("/tournaments/{tournament_id}/broadcast")
+async def patch_tournament_broadcast(
+    tournament_id: str,
+    payload: BroadcastUpdatePayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+
+    prev_bcast = dict(tourn_doc.get("broadcast") or {})
+    new_bcast = dict(prev_bcast)
+
+    if "stream_url" in payload.model_fields_set:
+        new_bcast["stream_url"] = validate_broadcast_url(payload.stream_url)
+    if payload.is_live is not None:
+        new_bcast["is_live"] = payload.is_live
+    if payload.overlay_enabled is not None:
+        new_bcast["overlay_enabled"] = payload.overlay_enabled
+    if "featured_match_id" in payload.model_fields_set:
+        if payload.featured_match_id:
+            m_check = await db.matches.find_one({
+                "tournament_id": tid,
+                "$or": [{"_id": payload.featured_match_id}, {"match_id": payload.featured_match_id}],
+            })
+            if not m_check:
+                raise HTTPException(status_code=404, detail="Featured match_id not found in tournament")
+        new_bcast["featured_match_id"] = payload.featured_match_id
+
+    now_dt = get_utc_now()
+    await db.tournaments.update_one(
+        {"_id": tourn_doc["_id"]},
+        {
+            "$set": {
+                "broadcast": new_bcast,
+                "live_stream_url": new_bcast.get("stream_url"),
+                "updated_at": now_dt,
+            }
+        },
+    )
+    await write_audit_log(
+        db,
+        tournament_id=tid,
+        action="UPDATE_BROADCAST",
+        actor_admin_id=admin_user.id,
+        previous_value=prev_bcast,
+        new_value=new_bcast,
+        reason="Updated tournament broadcast settings",
+    )
+    await emit_tournament_event(
+        "BROADCAST_UPDATED",
+        tid,
+        match_id=new_bcast.get("featured_match_id"),
+        payload=new_bcast,
+    )
+    return {"status": "success", "tournament_id": tid, "broadcast": new_bcast}
+
+
+@admin_router.get("/tournaments/{tournament_id}/audit-logs")
+async def get_tournament_engine_audit_logs(
+    tournament_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    logs = await db.tournament_audit_logs.find({"tournament_id": tid}).sort("timestamp", -1).to_list(length=limit)
+    return {"tournament_id": tid, "audit_logs": [_clean_doc(l) for l in logs]}
