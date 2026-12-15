@@ -3,12 +3,14 @@ import asyncio
 import base64
 import errno
 import hashlib
+import hmac
 import json
 import multiprocessing
 import os
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -768,6 +770,22 @@ async def test_upload_idempotency_and_resend_webhook_and_attachment_only_downloa
     monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
     monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
     monkeypatch.setattr(settings, "EMAIL_ENABLED", False)
+    test_secret_raw = hashlib.sha256(b"ametheus-test-svix-signing-key-v1").digest()
+    test_webhook_secret = "whsec_" + base64.b64encode(test_secret_raw).decode("utf-8")
+    monkeypatch.setattr(settings, "RESEND_WEBHOOK_SECRET", test_webhook_secret)
+
+    def _signed_svix_headers(svix_id: str, raw_body: bytes) -> dict:
+        ts = str(int(time.time()))
+        to_sign = f"{svix_id}.{ts}.".encode("utf-8") + raw_body
+        sig = base64.b64encode(
+            hmac.new(test_secret_raw, to_sign, hashlib.sha256).digest()
+        ).decode("utf-8")
+        return {
+            "content-type": "application/json",
+            "svix-id": svix_id,
+            "svix-timestamp": ts,
+            "svix-signature": f"v1,{sig}",
+        }
 
     cfg = _worker_cfg(tmp_path)
     admin_user = User(
@@ -826,18 +844,23 @@ async def test_upload_idempotency_and_resend_webhook_and_attachment_only_downloa
                     ],
                 },
             }
+            raw_webhook_body = json.dumps(webhook_payload, separators=(",", ":")).encode("utf-8")
+            hdrs_evt1 = _signed_svix_headers("svix_evt_e2e_1", raw_webhook_body)
+            hdrs_evt2 = _signed_svix_headers("svix_evt_e2e_2", raw_webhook_body)
+            assert hdrs_evt1["svix-signature"] != hdrs_evt2["svix-signature"]
+
             r1 = await ac.post(
                 "/api/v1/webhooks/resend/inbound",
-                json=webhook_payload,
-                headers={"svix-id": "svix_evt_e2e_1"},
+                content=raw_webhook_body,
+                headers=hdrs_evt1,
             )
             assert r1.status_code == 200
             tid = r1.json()["ticket_id"]
 
             r_dup = await ac.post(
                 "/api/v1/webhooks/resend/inbound",
-                json=webhook_payload,
-                headers={"svix-id": "svix_evt_e2e_2"},
+                content=raw_webhook_body,
+                headers=hdrs_evt2,
             )
             assert r_dup.status_code == 200
             assert r_dup.json()["status"] == "duplicate"
@@ -1109,6 +1132,22 @@ async def test_acceptance_ast_isolation_macro_fifo_size_corrupt_receipt_and_rese
     monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
     monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
     monkeypatch.setattr(settings, "EMAIL_ENABLED", False)
+    test_secret_raw = hashlib.sha256(b"ametheus-test-svix-signing-key-v1").digest()
+    test_webhook_secret = "whsec_" + base64.b64encode(test_secret_raw).decode("utf-8")
+    monkeypatch.setattr(settings, "RESEND_WEBHOOK_SECRET", test_webhook_secret)
+
+    def _signed_svix_headers(svix_id: str, raw_body: bytes) -> dict:
+        ts = str(int(time.time()))
+        to_sign = f"{svix_id}.{ts}.".encode("utf-8") + raw_body
+        sig = base64.b64encode(
+            hmac.new(test_secret_raw, to_sign, hashlib.sha256).digest()
+        ).decode("utf-8")
+        return {
+            "content-type": "application/json",
+            "svix-id": svix_id,
+            "svix-timestamp": ts,
+            "svix-signature": f"v1,{sig}",
+        }
 
     class _StreamCtx:
         status_code = 200
