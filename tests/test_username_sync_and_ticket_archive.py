@@ -483,9 +483,29 @@ async def test_update_profile_username_excludes_objectid_and_clerk_id_from_confl
 
 
 @pytest.mark.asyncio
-async def test_support_attachments_user_reply_and_access_control(mock_db):
-    """Users can upload attachments, attach them to tickets and replies, and fetch on demand with owner/admin RBAC."""
+async def test_support_attachments_user_reply_and_access_control(mock_db, tmp_path, monkeypatch):
+    """Users can upload attachments, scan them to clean, attach them to tickets and replies, and fetch on demand with owner/admin RBAC."""
     from app.api.deps import get_current_user_optional
+    from app.services.attachment_scanner_client import UnixSocketScannerClient, ScannerScanResult
+    from app.services.attachment_scan_orchestrator import scan_attachment_once
+    from app.services.attachment_storage import get_attachment_dirs, move_attachment_atomic, safe_attachment_path
+
+    monkeypatch.setattr(settings, "ATTACHMENT_STORAGE_ROOT", str(tmp_path / "attachments"))
+
+    class _MockCleanScanner(UnixSocketScannerClient):
+        async def scan_attachment(self, *, attachment_id: str, expected_sha256: str, expected_size_bytes: int) -> ScannerScanResult:
+            dirs = get_attachment_dirs()
+            q_path = safe_attachment_path(dirs.quarantine, attachment_id)
+            c_path = safe_attachment_path(dirs.clean, attachment_id)
+            move_attachment_atomic(q_path, c_path)
+            return ScannerScanResult(
+                verdict="clean",
+                reason_code="SCAN_CLEAN",
+                verified_sha256=expected_sha256,
+                verified_size_bytes=expected_size_bytes,
+            )
+
+    scanner = _MockCleanScanner()
 
     player = User(
         id="player_att_1",
@@ -520,7 +540,7 @@ async def test_support_attachments_user_reply_and_access_control(mock_db):
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
-            # 1. Upload screenshot attachment
+            # 1. Upload screenshot attachment -> starts as pending_scan
             upload_res = await ac.post(
                 "/api/v1/support/attachments",
                 files={"file": ("utr_proof.png", b"\x89PNG\r\n\x1a\nfakeimgdata", "image/png")},
@@ -528,7 +548,15 @@ async def test_support_attachments_user_reply_and_access_control(mock_db):
             assert upload_res.status_code == 201, upload_res.text
             att1 = upload_res.json()
             assert att1["filename"] == "utr_proof.png"
+            assert att1["scan_status"] == "pending_scan"
             assert att1["url"] == f"/api/v1/support/attachments/{att1['id']}"
+
+            # Hard gate blocks download while still pending_scan
+            pending_dl = await ac.get(att1["url"])
+            assert pending_dl.status_code == 409
+
+            # Run clean scan promotion
+            await scan_attachment_once(mock_db, att1["id"], scanner_client=scanner)
 
             # 2. Create support ticket with attachment
             create_res = await ac.post(
@@ -552,6 +580,7 @@ async def test_support_attachments_user_reply_and_access_control(mock_db):
             )
             assert log_res.status_code == 201, log_res.text
             att2 = log_res.json()
+            await scan_attachment_once(mock_db, att2["id"], scanner_client=scanner)
 
             reply_res = await ac.post(
                 f"/api/v1/support/my-tickets/{tid}/reply",
@@ -563,8 +592,9 @@ async def test_support_attachments_user_reply_and_access_control(mock_db):
             assert thread_data["status"] == "WAITING_FOR_ADMIN"
             assert len(thread_data["messages"][0]["attachments"]) == 1
             assert thread_data["messages"][-1]["attachments"][0]["filename"] == "client.log"
+            assert thread_data["messages"][-1]["attachments"][0]["scan_status"] == "clean"
 
-            # 4. Owner can download attachment
+            # 4. Owner can download clean attachment
             dl_owner = await ac.get(att2["url"])
             assert dl_owner.status_code == 200
             assert dl_owner.content == b"INFO started client\n"
@@ -576,7 +606,7 @@ async def test_support_attachments_user_reply_and_access_control(mock_db):
             t_other = await ac.get(f"/api/v1/support/my-tickets/{tid}")
             assert t_other.status_code == 403
 
-            # 6. Admin can fetch attachment on demand
+            # 6. Admin can fetch clean attachment on demand
             active_user["user"] = admin_user
             dl_admin = await ac.get(att1["url"])
             assert dl_admin.status_code == 200

@@ -5,10 +5,24 @@ import re
 import secrets
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import StreamingResponse
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.api.deps import get_db, get_current_user, get_current_user_optional, require_organizer
 from app.core.ws import ws_manager
+from app.services.attachment_storage import (
+    compute_file_sha256_and_size,
+    get_attachment_dirs,
+    ingest_attachment_bytes_to_quarantine,
+    safe_attachment_path,
+    sanitize_display_filename,
+    validate_uuid4_attachment_id,
+)
+from app.services.attachment_validator import (
+    SAFE_INLINE_PREVIEW_MIMES,
+    check_path_is_regular_file,
+)
+from app.services.attachment_scan_orchestrator import trigger_scan_worker
 from app.models.user import User
 from app.models.support import (
     SupportAttachment,
@@ -109,12 +123,23 @@ def _clean_message_dict(m: dict, ticket_id: str) -> dict:
     if isinstance(raw_attachments, list):
         for att in raw_attachments:
             if isinstance(att, dict):
+                att_id = str(att.get("id") or "att_1")
+                size_bytes = int(att.get("size_bytes") or att.get("size") or 0)
+                detected_mime = att.get("detected_mime")
                 clean_attachments.append({
-                    "id": str(att.get("id") or "att_1"),
+                    "id": att_id,
                     "filename": str(att.get("filename") or "attachment"),
-                    "content_type": str(att.get("content_type") or att.get("contentType") or "application/octet-stream"),
-                    "size": int(att.get("size") or 0),
-                    "url": att.get("url") or att.get("download_url"),
+                    "original_filename": att.get("original_filename") or str(att.get("filename") or "attachment"),
+                    "content_type": str(detected_mime or att.get("content_type") or att.get("contentType") or "application/octet-stream"),
+                    "detected_mime": detected_mime,
+                    "size": size_bytes,
+                    "size_bytes": size_bytes,
+                    "sha256": att.get("sha256"),
+                    "url": att.get("url") or f"/api/v1/support/attachments/{att_id}",
+                    "scan_status": str(att.get("scan_status") or "pending_scan"),
+                    "scan_reason_code": att.get("scan_reason_code"),
+                    "scanned_at": att.get("scanned_at"),
+                    "updated_at": att.get("updated_at"),
                 })
     msg["attachments"] = clean_attachments
     return msg
@@ -308,46 +333,111 @@ async def _hydrate_ticket_docs(db: AsyncIOMotorDatabase, docs: List[dict]) -> Li
                     existing_ids.add(m_id)
             cleaned["messages"].sort(key=lambda x: str(x.get("created_at", "")))
         cleaned_list.append(cleaned)
+    await _overlay_authoritative_attachment_states(db, cleaned_list)
     return cleaned_list
 
 
-MAX_SUPPORT_ATTACHMENT_BYTES = 10 * 1024 * 1024
-ALLOWED_SUPPORT_ATTACHMENT_TYPES = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-    "application/pdf": ".pdf",
-    "text/plain": ".txt",
-    "text/csv": ".csv",
-    "text/markdown": ".md",
-    "application/json": ".json",
-    "application/zip": ".zip",
-    "application/x-zip-compressed": ".zip",
-}
-ALLOWED_SUPPORT_ATTACHMENT_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".txt", ".log", ".csv", ".json", ".md", ".zip"}
+async def _overlay_authoritative_attachment_states(db: AsyncIOMotorDatabase, cleaned_tickets: List[dict]) -> None:
+    """Overlays live scan_status, verified MIME, SHA-256, and size metadata from support_attachments."""
+    att_ids: list[str] = []
+    for t in cleaned_tickets:
+        for m in t.get("messages", []):
+            for a in m.get("attachments", []):
+                if isinstance(a, dict) and a.get("id"):
+                    att_ids.append(str(a["id"]))
+    if not att_ids:
+        return
+
+    live_map: dict[str, dict] = {}
+    async for a_doc in db.support_attachments.find(
+        {"_id": {"$in": list(set(att_ids))}},
+        {"data": 0, "storage_path": 0, "malware_signature": 0},
+    ):
+        live_map[str(a_doc.get("id") or a_doc["_id"])] = a_doc
+
+    for t in cleaned_tickets:
+        for m in t.get("messages", []):
+            for a in m.get("attachments", []):
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get("id") or "")
+                live = live_map.get(aid)
+                if not live:
+                    continue
+                a["scan_status"] = str(live.get("scan_status") or a.get("scan_status") or "pending_scan")
+                a["scan_reason_code"] = live.get("scan_reason_code")
+                a["detected_mime"] = live.get("detected_mime")
+                a["sha256"] = live.get("sha256")
+                sz = int(live.get("size_bytes") or live.get("size") or a.get("size") or 0)
+                a["size"] = sz
+                a["size_bytes"] = sz
+                a["scanned_at"] = live.get("scanned_at")
+                a["updated_at"] = live.get("updated_at")
+                if live.get("detected_mime"):
+                    a["content_type"] = live["detected_mime"]
+                if live.get("filename"):
+                    a["filename"] = live["filename"]
+                if live.get("original_filename"):
+                    a["original_filename"] = live["original_filename"]
+                a["url"] = f"/api/v1/support/attachments/{aid}"
 
 
 def _sanitize_attachment_filename(filename: Optional[str]) -> str:
-    base = os.path.basename((filename or "attachment").strip()).replace('"', "").replace("\r", "").replace("\n", "")
-    cleaned = re.sub(r"[^a-zA-Z0-9._\-\s]", "_", base).strip()
-    return cleaned or "attachment"
+    return sanitize_display_filename(filename)
 
 
-def _normalize_ticket_attachments(attachments: Optional[List[SupportAttachmentInput]]) -> List[SupportAttachment]:
+async def _bind_ticket_attachments(
+    db: AsyncIOMotorDatabase,
+    attachments: Optional[List[SupportAttachmentInput]],
+    ticket_id: str,
+) -> List[SupportAttachment]:
+    """
+    Resolves submitted attachment IDs against authoritative db.support_attachments rows
+    so clients can never spoof scan_status, MIME type, SHA-256, or size.
+    """
     normalized: List[SupportAttachment] = []
     for att in attachments or []:
-        att_id = (att.id or f"att_{secrets.token_hex(6)}").strip()
-        att_url = att.url or f"/api/v1/support/attachments/{att_id}"
-        normalized.append(
-            SupportAttachment(
-                id=att_id,
-                filename=_sanitize_attachment_filename(att.filename),
-                content_type=att.content_type or "application/octet-stream",
-                size=max(0, int(att.size or 0)),
-                url=att_url,
-            )
+        att_id = str(att.id or "").strip()
+        stored = await db.support_attachments.find_one(
+            {"$or": [{"_id": att_id}, {"id": att_id}]},
+            {"data": 0},
         )
+        if stored:
+            await db.support_attachments.update_one(
+                {"_id": stored["_id"]},
+                {"$set": {"ticket_id": ticket_id}},
+            )
+            normalized.append(
+                SupportAttachment(
+                    id=str(stored.get("id") or stored["_id"]),
+                    filename=str(stored.get("filename") or _sanitize_attachment_filename(att.filename)),
+                    original_filename=stored.get("original_filename"),
+                    content_type=str(stored.get("detected_mime") or stored.get("content_type") or "application/octet-stream"),
+                    detected_mime=stored.get("detected_mime"),
+                    size=int(stored.get("size_bytes") or stored.get("size") or 0),
+                    size_bytes=int(stored.get("size_bytes") or stored.get("size") or 0),
+                    sha256=stored.get("sha256"),
+                    url=f"/api/v1/support/attachments/{stored.get('id') or stored['_id']}",
+                    scan_status=str(stored.get("scan_status") or "pending_scan"),
+                    scan_reason_code=stored.get("scan_reason_code"),
+                    scanned_at=stored.get("scanned_at"),
+                    updated_at=stored.get("updated_at"),
+                )
+            )
+        else:
+            # Reject or fail-closed unregistered attachment references (never clean)
+            normalized.append(
+                SupportAttachment(
+                    id=att_id or "missing",
+                    filename=_sanitize_attachment_filename(att.filename),
+                    content_type="application/octet-stream",
+                    size=0,
+                    size_bytes=0,
+                    url=f"/api/v1/support/attachments/{att_id}",
+                    scan_status="failed",
+                    scan_reason_code="UNREGISTERED_ATTACHMENT",
+                )
+            )
     return normalized
 
 
@@ -383,65 +473,67 @@ async def _resolve_ticket_username(db: AsyncIOMotorDatabase, cleaned: dict) -> d
 @router.post("/attachments", response_model=SupportAttachmentResponse, status_code=status.HTTP_201_CREATED)
 async def upload_support_attachment(
     file: UploadFile = File(...),
+    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
     current_user: Optional[User] = Depends(get_current_user_optional),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """Stores a user-submitted support attachment (image, PDF, log, text, JSON, ZIP) in MongoDB."""
-    content = await file.read()
-    if not content:
-        raise HTTPException(status_code=400, detail="Attachment file is empty.")
-    if len(content) > MAX_SUPPORT_ATTACHMENT_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Attachment exceeds the 10MB file size limit.",
-        )
+    """
+    Streams an uploaded support attachment into `quarantine/.staging-{uuid4}.part` -> `quarantine/{uuid4}`,
+    computes SHA-256 and byte length, enforces O(1) file/MIME validation (never accessing
+    root-owned `tmp/` or `blocked/`), supports optional `Idempotency-Key` deduplication,
+    and queues valid quarantined artifacts for isolated ClamAV scanning over Unix-domain socket.
+    """
+    async def _chunk_reader():
+        while True:
+            chunk = await file.read(65536)
+            if not chunk:
+                break
+            yield chunk
 
-    clean_filename = _sanitize_attachment_filename(file.filename)
-    _, ext = os.path.splitext(clean_filename.lower())
-    raw_ctype = (file.content_type or "application/octet-stream").split(";")[0].strip().lower()
+    dedup_key = None
+    if idempotency_key and idempotency_key.strip():
+        clean_idem = re.sub(r"[^a-zA-Z0-9._:-]", "_", idempotency_key.strip())[:128]
+        actor = str(current_user.id) if current_user and getattr(current_user, "id", None) else "anon"
+        dedup_key = f"upload:{actor}:{clean_idem}"
 
-    if ext not in ALLOWED_SUPPORT_ATTACHMENT_EXTS and raw_ctype not in ALLOWED_SUPPORT_ATTACHMENT_TYPES:
+    att_doc = await ingest_attachment_bytes_to_quarantine(
+        db,
+        raw_bytes_or_chunks=_chunk_reader(),
+        original_filename=file.filename,
+        declared_content_type=file.content_type,
+        uploaded_by=current_user.id if current_user else None,
+        dedup_key=dedup_key,
+        validate_immediately=True,
+    )
+
+    if att_doc.get("scan_status") == "blocked":
+        code = att_doc.get("scan_reason_code") or "BLOCKED_UNSAFE_FILE"
+        if code == "BLOCKED_MAX_SIZE_EXCEEDED":
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Attachment exceeds the maximum allowed file size limit.",
+            )
         raise HTTPException(
             status_code=400,
-            detail="Unsupported file type. Allowed: PNG, JPG, WEBP, GIF, PDF, TXT, LOG, CSV, JSON, MD, ZIP.",
+            detail=f"Attachment blocked by security validation ({code}).",
         )
 
-    if raw_ctype in ("", "application/octet-stream"):
-        ext_map = {
-            ".png": "image/png",
-            ".jpg": "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".webp": "image/webp",
-            ".gif": "image/gif",
-            ".pdf": "application/pdf",
-            ".txt": "text/plain",
-            ".log": "text/plain",
-            ".csv": "text/csv",
-            ".md": "text/markdown",
-            ".json": "application/json",
-            ".zip": "application/zip",
-        }
-        raw_ctype = ext_map.get(ext, "application/octet-stream")
-
-    att_id = f"att_{secrets.token_hex(8)}"
-    now_iso = datetime.now(timezone.utc).isoformat()
-    await db.support_attachments.insert_one({
-        "_id": att_id,
-        "id": att_id,
-        "filename": clean_filename,
-        "content_type": raw_ctype,
-        "size": len(content),
-        "data": base64.b64encode(content).decode("utf-8"),
-        "uploaded_by": current_user.id if current_user else None,
-        "created_at": now_iso,
-    })
-
+    if att_doc.get("scan_status") == "pending_scan":
+        trigger_scan_worker()
     return SupportAttachmentResponse(
-        id=att_id,
-        filename=clean_filename,
-        content_type=raw_ctype,
-        size=len(content),
-        url=f"/api/v1/support/attachments/{att_id}",
+        id=att_doc["id"],
+        filename=att_doc["filename"],
+        original_filename=att_doc.get("original_filename"),
+        content_type=att_doc.get("detected_mime") or att_doc.get("content_type") or "application/octet-stream",
+        detected_mime=att_doc.get("detected_mime"),
+        size=int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+        size_bytes=int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+        sha256=att_doc.get("sha256"),
+        url=att_doc.get("url"),
+        scan_status=str(att_doc.get("scan_status") or "pending_scan"),
+        scan_reason_code=att_doc.get("scan_reason_code"),
+        scanned_at=att_doc.get("scanned_at"),
+        updated_at=att_doc.get("updated_at"),
     )
 
 
@@ -451,8 +543,20 @@ async def get_support_attachment(
     current_user: User = Depends(get_current_user),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """Fetches a stored support attachment strictly on demand for authorized admins or the ticket owner."""
-    att_doc = await db.support_attachments.find_one({"$or": [{"_id": attachment_id}, {"id": attachment_id}]})
+    """
+    Strictly gated attachment download endpoint:
+    - Enforces authentication & ticket-owner/staff RBAC
+    - Validates opaque UUIDv4 ID (never accepts paths or sender filenames)
+    - Hard state gate: serves bytes ONLY when scan_status == 'clean' and file exists in clean/{uuid4}
+    - Verifies SHA-256, byte length, and regular non-symlink status on disk before streaming
+    - Sets nosniff, sandbox CSP, private no-store cache headers, and verified Content-Type
+    """
+    try:
+        uid = validate_uuid4_attachment_id(attachment_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Support attachment not found")
+
+    att_doc = await db.support_attachments.find_one({"$or": [{"_id": uid}, {"id": uid}]})
     if not att_doc:
         raise HTTPException(status_code=404, detail="Support attachment not found")
 
@@ -463,29 +567,71 @@ async def get_support_attachment(
         uid_set = {str(current_user.id or ""), str(current_user.clerk_user_id or "")}
         allowed = bool(uploader and uploader in uid_set)
         if not allowed:
-            ticket_match = await db.support_tickets.find_one({"messages.attachments.id": attachment_id})
+            ticket_match = await db.support_tickets.find_one({"messages.attachments.id": uid})
             if ticket_match and await _user_owns_ticket(ticket_match, current_user):
                 allowed = True
         if not allowed:
             raise HTTPException(status_code=403, detail="Not authorized to access this attachment")
 
+    scan_status = str(att_doc.get("scan_status") or "pending_scan")
+    if scan_status in ("pending_scan", "scanning"):
+        raise HTTPException(
+            status_code=409,
+            detail="Attachment security scan is still in progress. Access blocked until scanning finishes.",
+        )
+    if scan_status == "blocked":
+        raise HTTPException(
+            status_code=403,
+            detail="Attachment was blocked as unsafe and cannot be downloaded.",
+        )
+    if scan_status == "failed":
+        raise HTTPException(
+            status_code=422,
+            detail="Attachment security scan failed; download unavailable.",
+        )
+    if scan_status != "clean":
+        raise HTTPException(status_code=403, detail="Attachment access denied.")
+
+    dirs = get_attachment_dirs()
+    clean_path = safe_attachment_path(dirs.clean, uid)
+    fs_err = check_path_is_regular_file(str(clean_path))
+    if fs_err:
+        raise HTTPException(status_code=404, detail="Verified clean attachment file not found in storage.")
+
     try:
-        raw_bytes = base64.b64decode(att_doc.get("data", ""))
-    except Exception:
-        raise HTTPException(status_code=500, detail="Failed to decode stored attachment")
+        disk_sha, disk_size = compute_file_sha256_and_size(clean_path)
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="Clean attachment storage permission check failed.")
+    except (FileNotFoundError, OSError):
+        raise HTTPException(status_code=404, detail="Verified clean attachment file not found in storage.")
+    expected_sha = str(att_doc.get("sha256") or "").strip().lower()
+    expected_size = int(att_doc.get("size_bytes") or att_doc.get("size") or 0)
+    if not expected_sha or disk_sha != expected_sha or (expected_size > 0 and disk_size != expected_size):
+        raise HTTPException(status_code=409, detail="Clean attachment integrity verification failed.")
 
-    content_type = att_doc.get("content_type") or "application/octet-stream"
-    filename = _sanitize_attachment_filename(att_doc.get("filename"))
-    is_inline = content_type.startswith("image/") or content_type in ("application/pdf", "text/plain", "text/csv", "text/markdown", "application/json")
-    disposition = "inline" if is_inline else "attachment"
+    verified_mime = str(att_doc.get("detected_mime") or "").strip().lower()
+    if not verified_mime or verified_mime in ("text/html", "image/svg+xml"):
+        verified_mime = "application/octet-stream"
 
-    return Response(
-        content=raw_bytes,
-        media_type=content_type,
+    filename = _sanitize_attachment_filename(att_doc.get("original_filename") or att_doc.get("filename"))
+    disposition = "inline" if verified_mime in SAFE_INLINE_PREVIEW_MIMES else "attachment"
+
+    async def _file_stream():
+        with open(clean_path, "rb") as fp:
+            while True:
+                chunk = fp.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+
+    return StreamingResponse(
+        _file_stream(),
+        media_type=verified_mime,
         headers={
-            "Cache-Control": "private, max-age=3600",
+            "Cache-Control": "private, no-store",
             "Content-Disposition": f'{disposition}; filename="{filename}"',
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
         },
     )
 
@@ -571,7 +717,7 @@ async def create_support_ticket(
         updated_at=now_iso,
     )
 
-    initial_attachments = _normalize_ticket_attachments(payload.attachments)
+    initial_attachments = await _bind_ticket_attachments(db, payload.attachments, ticket_id)
     initial_user_msg = SupportMessage(
         ticket_id=ticket_id,
         thread_id=ticket_id,
@@ -968,6 +1114,7 @@ async def get_support_ticket_details(
                 cleaned.setdefault("logs", []).append(l)
 
     cleaned = await _resolve_ticket_username(db, cleaned)
+    await _overlay_authoritative_attachment_states(db, [cleaned])
     return SupportTicketResponse(**cleaned)
 
 
@@ -1004,6 +1151,7 @@ async def get_my_support_ticket_details(
             if l.get("id") not in log_ids:
                 cleaned.setdefault("logs", []).append(l)
     cleaned = await _resolve_ticket_username(db, cleaned)
+    await _overlay_authoritative_attachment_states(db, [cleaned])
     return SupportTicketResponse(**cleaned)
 
 
@@ -1021,14 +1169,13 @@ async def user_reply_support_ticket(
     if not await _user_owns_ticket(doc, current_user):
         raise HTTPException(status_code=403, detail="Not authorized to reply to this support ticket.")
 
+    clean_tid = doc.get("ticket_id", ticket_id)
     clean_msg = (payload.message or "").strip()
-    user_attachments = _normalize_ticket_attachments(payload.attachments)
+    user_attachments = await _bind_ticket_attachments(db, payload.attachments, clean_tid)
     if not clean_msg and not user_attachments:
         raise HTTPException(status_code=400, detail="Reply message or at least one attachment is required.")
     if not clean_msg and user_attachments:
         clean_msg = f"Attached {len(user_attachments)} file(s)."
-
-    clean_tid = doc.get("ticket_id", ticket_id)
     now_iso = datetime.now(timezone.utc).isoformat()
     actor_name = current_user.username or current_user.display_name or doc.get("name") or "Contender"
     actor_email = (current_user.email or doc.get("email") or "").strip().lower()
@@ -1329,7 +1476,7 @@ async def reply_support_ticket(
         admin_msg_id = f"<AMT-REPLY-{secrets.token_hex(6)}@ametheus.games>"
 
     # Save ADMIN SupportMessage
-    admin_attachments = _normalize_ticket_attachments(payload.attachments)
+    admin_attachments = await _bind_ticket_attachments(db, payload.attachments, clean_tid)
     admin_msg = SupportMessage(
         ticket_id=clean_tid,
         thread_id=clean_tid,

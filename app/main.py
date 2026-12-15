@@ -30,7 +30,19 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[AMETHEUS Email Startup Warning]: {e}")
 
+    try:
+        from app.services.attachment_scan_orchestrator import start_attachment_scan_orchestrator
+        start_attachment_scan_orchestrator()
+    except Exception as e:
+        print(f"[AMETHEUS Attachment Orchestrator Warning]: {e}")
+
     yield
+
+    try:
+        from app.services.attachment_scan_orchestrator import stop_attachment_scan_orchestrator
+        await stop_attachment_scan_orchestrator()
+    except Exception:
+        pass
 
 app = FastAPI(
     title=settings.PROJECT_NAME,

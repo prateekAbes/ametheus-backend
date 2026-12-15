@@ -1,8 +1,11 @@
 import secrets
 import string
+import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import List, Literal, Optional
 from pydantic import BaseModel, Field
+
+AttachmentScanStatus = Literal["pending_scan", "scanning", "clean", "blocked", "failed"]
 
 
 def generate_ticket_id() -> str:
@@ -14,12 +17,26 @@ def generate_ticket_id() -> str:
 
 
 class SupportAttachment(BaseModel):
-    id: str = Field(default_factory=lambda: f"att_{secrets.token_hex(6)}")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     filename: str
+    original_filename: Optional[str] = None
     content_type: str = "application/octet-stream"
+    detected_mime: Optional[str] = None
     size: int = 0
+    size_bytes: int = 0
+    sha256: Optional[str] = None
     url: Optional[str] = None
     storage_path: Optional[str] = None
+    scan_status: AttachmentScanStatus = "pending_scan"
+    scan_reason_code: Optional[str] = None
+    malware_signature: Optional[str] = None
+    attempt_count: int = 0
+    lease_expires_at: Optional[str] = None
+    next_retry_at: Optional[str] = None
+    scanned_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    resend_email_id: Optional[str] = None
+    resend_attachment_id: Optional[str] = None
 
     def to_mongo(self) -> dict:
         return self.model_dump()
@@ -40,6 +57,7 @@ class SupportMessage(BaseModel):
     message_id: Optional[str] = None  # Actual Message-ID header (e.g. <AMT-...@ametheus.games>)
     in_reply_to: Optional[str] = None  # In-Reply-To header
     references: Optional[List[str]] = None  # References header list
+    resend_email_id: Optional[str] = None
     direction: str = "inbound"  # "inbound" or "outbound"
     message_type: str = "USER"  # "USER", "ADMIN", or "SYSTEM"
     sender_role: str = "USER"  # "USER", "ADMIN", or "SYSTEM"

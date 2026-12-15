@@ -72,6 +72,36 @@ class Settings(BaseSettings):
     RESEND_API_KEY: Optional[str] = None
     RESEND_WEBHOOK_SECRET: Optional[str] = None
 
+    # =========================================================
+    # SECURE ATTACHMENT QUARANTINE & CLAMAV SCANNER CONFIG
+    # =========================================================
+    ATTACHMENT_STORAGE_ROOT: str = "/var/lib/ametheus-attachments"
+    ATTACHMENT_TMP_DIR: Optional[str] = None
+    ATTACHMENT_QUARANTINE_DIR: Optional[str] = None
+    ATTACHMENT_CLEAN_DIR: Optional[str] = None
+    ATTACHMENT_BLOCKED_DIR: Optional[str] = None
+    ATTACHMENT_MAX_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MiB
+    ATTACHMENT_MAX_ARCHIVE_ENTRIES: int = 100
+    ATTACHMENT_MAX_ARCHIVE_DEPTH: int = 2
+    ATTACHMENT_MAX_ARCHIVE_UNCOMPRESSED_BYTES: int = 25 * 1024 * 1024  # 25 MiB
+    ATTACHMENT_MAX_ARCHIVE_RATIO: float = 50.0
+    ATTACHMENT_SCANNER_ENABLED: bool = True
+    ATTACHMENT_SCANNER_SOCKET_PATH: str = "/run/ametheus-scanner/scanner.sock"
+    ATTACHMENT_SCANNER_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    ATTACHMENT_SCANNER_TIMEOUT_SECONDS: float = 90.0
+    ATTACHMENT_SCAN_LEASE_SECONDS: int = 240
+    ATTACHMENT_SCAN_MAX_RETRIES: int = 5
+    ATTACHMENT_SCAN_RETRY_BASE_SECONDS: int = 15
+    ATTACHMENT_SCAN_POLL_INTERVAL_SECONDS: float = 2.0
+    ATTACHMENT_CLAMAV_IMAGE: Optional[str] = None
+    ATTACHMENT_CLAMAV_DB_DIR: Optional[str] = None
+    ATTACHMENT_CLAMAV_UID: int = 1002
+    ATTACHMENT_CLAMAV_GID: int = 1002
+    ATTACHMENT_SCANNER_CPUS: str = "1.0"
+    ATTACHMENT_SCANNER_MEMORY: str = "1536m"
+    ATTACHMENT_SCANNER_PIDS_LIMIT: int = 64
+    ATTACHMENT_SCANNER_TMPFS_SIZE: str = "64m"
+
     @field_validator(
         "EMAIL_ENABLED",
         "SMTP_USE_TLS",

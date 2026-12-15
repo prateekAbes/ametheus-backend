@@ -69,9 +69,17 @@ class SupportLogResponse(BaseModel):
 class SupportAttachmentResponse(BaseModel):
     id: str
     filename: str
+    original_filename: Optional[str] = None
     content_type: str = "application/octet-stream"
+    detected_mime: Optional[str] = None
     size: int = 0
+    size_bytes: int = 0
+    sha256: Optional[str] = None
     url: Optional[str] = None
+    scan_status: str = "pending_scan"
+    scan_reason_code: Optional[str] = None
+    scanned_at: Optional[str] = None
+    updated_at: Optional[str] = None
     model_config = ConfigDict(from_attributes=True, extra="ignore")
 
 

@@ -442,10 +442,14 @@ On Mon, Oct 6, 2026 at 2:30 PM Ametheus Support <support@ametheus.games> wrote:
 
 
 @pytest.mark.asyncio
-async def test_inbound_email_with_attachments(mock_db):
+async def test_inbound_email_with_attachments(mock_db, tmp_path, monkeypatch):
     """
-    Test 10: Inbound email attachments are extracted and persisted in SupportMessage.
+    Test 10: Inbound email attachments are quarantined immediately with server UUIDv4
+    metadata and never auto-marked clean until scanning completes.
     """
+    import base64
+
+    monkeypatch.setattr(settings, "ATTACHMENT_STORAGE_ROOT", str(tmp_path / "attachments"))
     ticket_id = "AMT-ATT001"
     now = "2026-10-06T13:00:00Z"
 
@@ -460,7 +464,9 @@ async def test_inbound_email_with_attachments(mock_db):
         "updated_at": now,
     })
 
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake_png_payload"
     inbound_payload = {
+        "email_id": "email_resend_att1",
         "from": "Gamer <gamer@example.com>",
         "to": "support@ametheus.games",
         "subject": f"Bug report [{ticket_id}]",
@@ -471,8 +477,8 @@ async def test_inbound_email_with_attachments(mock_db):
                 "id": "att_123",
                 "filename": "screenshot.png",
                 "content_type": "image/png",
-                "size": 102400,
-                "download_url": "https://resend.com/files/screenshot.png",
+                "size": len(png_bytes),
+                "content": base64.b64encode(png_bytes).decode("utf-8"),
             }
         ],
     }
@@ -486,8 +492,9 @@ async def test_inbound_email_with_attachments(mock_db):
     att = msg["attachments"][0]
     assert att["filename"] == "screenshot.png"
     assert att["content_type"] == "image/png"
-    assert att["size"] == 102400
-    assert att["url"] == "https://resend.com/files/screenshot.png"
+    assert att["size"] == len(png_bytes)
+    assert att["scan_status"] == "pending_scan"
+    assert att["url"] == f"/api/v1/support/attachments/{att['id']}"
 
 
 @pytest.mark.asyncio

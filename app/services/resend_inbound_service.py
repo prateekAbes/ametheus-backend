@@ -12,6 +12,12 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.core.config import settings
 from app.models.support import SupportTicket, SupportMessage, SupportAttachment, SupportLogEntry, generate_ticket_id
 from app.services.email_service import send_ticket_confirmation_email
+from app.services.attachment_storage import (
+    ingest_attachment_bytes_to_quarantine,
+    create_failed_attachment_placeholder,
+    sanitize_display_filename,
+)
+from app.services.attachment_scan_orchestrator import trigger_scan_worker
 
 logger = logging.getLogger("ametheus.resend_inbound")
 
@@ -340,24 +346,8 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
     elif isinstance(references_raw, str):
         references = [r.strip() for r in references_raw.split() if r.strip()]
 
-    # Attachments extraction
-    attachments_raw = data.get("attachments") or []
-    processed_attachments: List[SupportAttachment] = []
-    for att in attachments_raw:
-        if isinstance(att, dict):
-            processed_attachments.append(
-                SupportAttachment(
-                    id=att.get("id") or f"att_{secrets.token_hex(6)}",
-                    filename=att.get("filename") or "attachment",
-                    content_type=att.get("content_type") or att.get("contentType") or "application/octet-stream",
-                    size=int(att.get("size") or 0),
-                    url=att.get("download_url") or att.get("url") or None,
-                )
-            )
-
-    logger.info(f"[RESEND INBOUND] Sender: {sender_email} | Message-ID: {message_id} | In-Reply-To: {in_reply_to} | Subject: '{subject}'")
-
-    # 1. Deduplication / Idempotency Check
+    # 1. Deduplication / Idempotency Check (runs BEFORE attachment ingestion so
+    # duplicate webhook deliveries never duplicate files or overwrite active/completed scans)
     existing_message = await db.support_messages.find_one({"message_id": message_id})
     if existing_message:
         logger.info(f"[RESEND INBOUND] Duplicate webhook ignored for Message-ID: {message_id}")
@@ -367,6 +357,104 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
             "message_id": existing_message.get("id"),
             "ticket_id": existing_message.get("ticket_id"),
         }
+
+    # Attachments ingestion into isolated quarantine storage (fail-closed, pending_scan or blocked)
+    attachments_raw = data.get("attachments") or []
+    resend_email_id = str(data.get("email_id") or data.get("id") or "") or None
+    processed_attachments: List[SupportAttachment] = []
+    for att_idx, att in enumerate(attachments_raw):
+        if not isinstance(att, dict):
+            continue
+        resend_att_id = str(att.get("id") or f"idx_{att_idx}")
+        raw_filename = att.get("filename") or "attachment"
+        att_ctype = str(att.get("content_type") or att.get("contentType") or "application/octet-stream")
+        declared_size = int(att.get("size") or 0)
+        dl_url = att.get("download_url") or att.get("url") or None
+        dedup_key = f"resend:{message_id}:{att_idx}:{resend_att_id}"
+
+        raw_bytes: Optional[bytes] = None
+        fetch_failed = False
+
+        inline_b64 = att.get("content") or att.get("data")
+        if isinstance(inline_b64, str) and inline_b64.strip():
+            try:
+                raw_bytes = base64.b64decode(inline_b64.strip())
+            except Exception:
+                fetch_failed = True
+        else:
+            if not dl_url and resend_email_id and att.get("id") and settings.RESEND_API_KEY:
+                try:
+                    import httpx
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        meta_resp = await client.get(
+                            f"https://api.resend.com/emails/receiving/{resend_email_id}/attachments/{att['id']}",
+                            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY}"},
+                        )
+                        if meta_resp.status_code == 200:
+                            dl_url = meta_resp.json().get("download_url")
+                except Exception as meta_err:
+                    logger.warning(f"[RESEND INBOUND] Failed attachment metadata lookup '{raw_filename}': {meta_err}")
+                    fetch_failed = True
+
+            if dl_url and (dl_url.startswith("http://") or dl_url.startswith("https://")) and (settings.RESEND_API_KEY or att.get("_fetch_in_test")):
+                try:
+                    import httpx
+                    async with httpx.AsyncClient(timeout=20.0) as client:
+                        dl_resp = await client.get(dl_url)
+                        if dl_resp.status_code == 200 and dl_resp.content is not None:
+                            raw_bytes = dl_resp.content
+                        else:
+                            fetch_failed = True
+                except Exception as dl_err:
+                    logger.warning(f"[RESEND INBOUND] Failed to download attachment '{raw_filename}': {dl_err}")
+                    fetch_failed = True
+
+        if raw_bytes is not None:
+            att_doc = await ingest_attachment_bytes_to_quarantine(
+                db,
+                raw_bytes_or_chunks=raw_bytes,
+                original_filename=raw_filename,
+                declared_content_type=att_ctype,
+                message_id=message_id,
+                resend_email_id=resend_email_id,
+                resend_attachment_id=resend_att_id,
+                dedup_key=dedup_key,
+                validate_immediately=True,
+            )
+        else:
+            att_doc = await create_failed_attachment_placeholder(
+                db,
+                original_filename=raw_filename,
+                declared_content_type=att_ctype,
+                declared_size=declared_size,
+                reason_code="INGESTION_FETCH_FAILED" if fetch_failed else "AWAITING_ATTACHMENT_BYTES",
+                message_id=message_id,
+                resend_email_id=resend_email_id,
+                resend_attachment_id=resend_att_id,
+                dedup_key=dedup_key,
+            )
+
+        processed_attachments.append(
+            SupportAttachment(
+                id=att_doc["id"],
+                filename=att_doc.get("filename") or sanitize_display_filename(raw_filename),
+                original_filename=att_doc.get("original_filename"),
+                content_type=att_doc.get("detected_mime") or att_doc.get("content_type") or att_ctype,
+                detected_mime=att_doc.get("detected_mime"),
+                size=int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+                size_bytes=int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+                sha256=att_doc.get("sha256"),
+                url=att_doc.get("url"),
+                scan_status=att_doc.get("scan_status", "pending_scan"),
+                scan_reason_code=att_doc.get("scan_reason_code"),
+                scanned_at=att_doc.get("scanned_at"),
+                updated_at=att_doc.get("updated_at"),
+                resend_email_id=resend_email_id,
+                resend_attachment_id=resend_att_id,
+            )
+        )
+
+    logger.info(f"[RESEND INBOUND] Sender: {sender_email} | Message-ID: {message_id} | In-Reply-To: {in_reply_to} | Subject: '{subject}'")
 
     now_iso = datetime.now(timezone.utc).isoformat()
     clean_body = extract_reply_body(text_content) or (text_content.strip() if text_content else "No message text.")
@@ -427,6 +515,7 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
             message_id=message_id,
             in_reply_to=in_reply_to,
             references=references,
+            resend_email_id=resend_email_id,
             direction="inbound",
             message_type="USER",
             sender_role="USER",
@@ -436,6 +525,13 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
 
         msg_mongo = new_msg.to_mongo()
         await db.support_messages.insert_one(msg_mongo)
+
+        if processed_attachments:
+            await db.support_attachments.update_many(
+                {"_id": {"$in": [a.id for a in processed_attachments]}},
+                {"$set": {"ticket_id": ticket_id}},
+            )
+            trigger_scan_worker()
 
         # Audit / Support Log
         inbound_log = SupportLogEntry(
@@ -506,6 +602,7 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
             message_id=message_id,
             in_reply_to=in_reply_to,
             references=references,
+            resend_email_id=resend_email_id,
             direction="inbound",
             message_type="USER",
             sender_role="USER",
@@ -514,6 +611,13 @@ async def process_resend_inbound_email(db: AsyncIOMotorDatabase, data: Dict[str,
         )
         initial_msg_doc = initial_user_msg.to_mongo()
         await db.support_messages.insert_one(initial_msg_doc)
+
+        if processed_attachments:
+            await db.support_attachments.update_many(
+                {"_id": {"$in": [a.id for a in processed_attachments]}},
+                {"$set": {"ticket_id": new_tid}},
+            )
+            trigger_scan_worker()
 
         init_log = SupportLogEntry(
             ticket_id=new_tid,
