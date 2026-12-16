@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AsyncIterable, Dict, Iterable, Optional, Union
+from typing import AsyncIterable, Callable, Dict, Iterable, Optional, Union
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.config import settings
@@ -18,6 +18,14 @@ from app.services.attachment_validator import (
 
 _UUID4_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _INGESTION_LOCKS: dict[str, asyncio.Lock] = {}
+
+VERIFICATION_MARKER_VALUE = "AMETHEUS_PROD_VERIFY_V1"
+ALLOWED_VERIFICATION_PURPOSES = frozenset({
+    "clean_scan_verify",
+    "clean_download_verify",
+    "infected_reject_verify",
+    "failure_retry_verify",
+})
 
 
 @dataclass(frozen=True)
@@ -408,6 +416,11 @@ async def _ingest_attachment_bytes_unlocked(
                 "resend_email_id": resend_email_id,
                 "resend_attachment_id": resend_attachment_id,
                 "dedup_key": dedup_key,
+                "is_verification_test": False,
+                "verification_marker": None,
+                "verification_purpose": None,
+                "verification_created_by": None,
+                "verification_nonce": None,
                 "created_at": now_iso,
                 "updated_at": now_iso,
             }
@@ -476,6 +489,11 @@ async def _ingest_attachment_bytes_unlocked(
         "resend_email_id": resend_email_id,
         "resend_attachment_id": resend_attachment_id,
         "dedup_key": dedup_key,
+        "is_verification_test": False,
+        "verification_marker": None,
+        "verification_purpose": None,
+        "verification_created_by": None,
+        "verification_nonce": None,
         "created_at": now_iso,
         "updated_at": now_iso,
     }
@@ -537,8 +555,108 @@ async def create_failed_attachment_placeholder(
         "resend_email_id": resend_email_id,
         "resend_attachment_id": resend_attachment_id,
         "dedup_key": dedup_key,
+        "is_verification_test": False,
+        "verification_marker": None,
+        "verification_purpose": None,
+        "verification_created_by": None,
+        "verification_nonce": None,
         "created_at": now_iso,
         "updated_at": now_iso,
     }
     await db.support_attachments.insert_one(doc)
     return doc
+
+
+def unlink_verified_quarantine_file(
+    quarantine_dir: Path,
+    attachment_id: str,
+    *,
+    expected_uid: Optional[int] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> str:
+    """
+    Safely remove ONLY `quarantine/{uuid4}` owned by the FastAPI service (`ubuntu`).
+    Never operates on `clean/`, `blocked/`, or `tmp/`.
+    Rejects symlinks, special files (FIFO/socket/device/dir), wrong directory, or wrong UID.
+    Verifies `(st_dev, st_ino)` matches `fstat` immediately prior to `unlinkat`.
+    """
+    import errno
+
+    uid = validate_uuid4_attachment_id(attachment_id)
+    if not os.path.lexists(str(quarantine_dir)):
+        return "absent"
+
+    q_lstat = os.lstat(str(quarantine_dir))
+    if stat.S_ISLNK(q_lstat.st_mode) or not stat.S_ISDIR(q_lstat.st_mode):
+        raise PermissionError("Quarantine directory must be a real non-symlink directory.")
+
+    target = (quarantine_dir / uid).resolve()
+    base = quarantine_dir.resolve()
+    if target.parent != base:
+        raise ValueError("Resolved quarantine path escapes quarantine directory.")
+
+    eff_uid = expected_uid
+    if eff_uid is None and os.name != "nt" and hasattr(os, "geteuid"):
+        eff_uid = os.geteuid()
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    ro_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+
+    dir_fd: Optional[int] = None
+    if os.name != "nt" and os.open in os.supports_dir_fd:
+        dir_fd = os.open(str(quarantine_dir), dir_flags)
+
+    try:
+        try:
+            if dir_fd is not None:
+                fd = os.open(uid, ro_flags, dir_fd=dir_fd)
+            else:
+                fd = os.open(str(quarantine_dir / uid), ro_flags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return "absent"
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"Refusing symlink in quarantine/{uid}") from exc
+            raise PermissionError(f"Cannot safely open quarantine/{uid}: {exc}") from exc
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Refusing non-regular file in quarantine/{uid}")
+            if eff_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
+                actual_uid = stat_uid_override_fn(st) if stat_uid_override_fn else int(st.st_uid)
+                if int(actual_uid) != int(eff_uid):
+                    raise PermissionError(
+                        f"Quarantine file owner UID {actual_uid} != expected UID {eff_uid}"
+                    )
+            expected_dev_ino = (int(st.st_dev), int(st.st_ino))
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+        if dir_fd is not None and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
+            st_now = os.stat(uid, dir_fd=dir_fd, follow_symlinks=False)
+            if not stat.S_ISREG(st_now.st_mode) or (int(st_now.st_dev), int(st_now.st_ino)) != expected_dev_ino:
+                raise PermissionError(f"Inode/type mismatch prior to unlink in quarantine/{uid}")
+            os.unlink(uid, dir_fd=dir_fd)
+        else:
+            st_now = os.lstat(str(quarantine_dir / uid))
+            if not stat.S_ISREG(st_now.st_mode) or (int(st_now.st_dev), int(st_now.st_ino)) != expected_dev_ino:
+                raise PermissionError(f"Inode/type mismatch prior to unlink in quarantine/{uid}")
+            (quarantine_dir / uid).unlink(missing_ok=True)
+        fsync_directory(quarantine_dir)
+        return "deleted"
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass

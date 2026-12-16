@@ -1,0 +1,27 @@
+# Optional, narrowly scoped sudoers template for API-triggered test-attachment cleanup.
+# DO NOT weaken /var/lib/ametheus-attachments permissions or allow shell execution.
+#
+# Recommended installation (only if operator wants API cleanup to clear root-owned
+# clean/, blocked/, and tmp/ files automatically without manual root CLI execution):
+#   1. Copy/adapt to /etc/sudoers.d/ametheus-attachment-cleanup (mode 0440 root:root)
+#   2. Validate with: sudo visudo -cf /etc/sudoers.d/ametheus-attachment-cleanup
+#   3. Set ATTACHMENT_CLEANUP_USE_SUDO=true in backend systemd EnvironmentFile
+#
+# Security guarantees:
+# - Helper accepts ONLY --attachment-id <uuid4>, --scope {clean,blocked,worker-artifacts,all-root},
+#   optional --request-id <uuid4>, and --json (unknown args fail closed in argparse).
+# - Helper NEVER imports MongoDB/FastAPI, NEVER accepts arbitrary filesystem paths,
+#   and verifies O_DIRECTORY / O_NOFOLLOW / S_ISREG / UID ownership / flock / inode before unlinkat.
+#
+# Option A (least privilege without wildcard args if wrapping via a root-owned wrapper script):
+# ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/ametheus-cleanup-test-attachment
+#
+# Option B (exact fixed-argument pattern with NO trailing `*` wildcard — review before enabling):
+# Defaults!/home/ubuntu/backend/.venv/bin/python !requiretty, env_reset
+# ubuntu ALL=(root) NOPASSWD: /home/ubuntu/backend/.venv/bin/python -m app.workers.attachment_cleanup_helper --attachment-id [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-4[0-9a-f][0-9a-f][0-9a-f]-[89ab][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] --scope all-root --json
+#
+# Manual Alternative (zero passwordless sudoers required; leave ATTACHMENT_CLEANUP_USE_SUDO=false):
+# After running API tests on VPS, run manually over SSH as root/sudo:
+#   sudo /home/ubuntu/backend/.venv/bin/python -m app.workers.attachment_cleanup_helper --attachment-id <UUID> --scope all-root --json
+# Then finalize DB/quarantine via API or:
+#   sudo /home/ubuntu/backend/.venv/bin/python -m app.services.test_attachment_cleanup --attachment-id <UUID> --actor <admin> --confirm

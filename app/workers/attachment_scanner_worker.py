@@ -107,6 +107,7 @@ def _open_flags_dir() -> int:
     return (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
 
@@ -251,6 +252,15 @@ class InodeMismatchError(OSError):
 
 class SpecialFileError(OSError):
     """Raised when an attachment entry is a special file (FIFO, socket, device, directory)."""
+
+
+class StorageLayoutError(OSError):
+    """Raised when a storage or lock directory fails security/ownership verification."""
+
+    def __init__(self, reason_code: str, detail: str) -> None:
+        super().__init__(detail)
+        self.reason_code = reason_code
+        self.detail = detail
 
 
 def validate_pinned_image_ref(image_ref: str) -> Optional[str]:
@@ -408,25 +418,344 @@ def _resolve_gid(group_name: Optional[str]) -> Optional[int]:
         return None
 
 
+def _stat_uid_value(st: os.stat_result, stat_uid_override_fn: Optional[Callable[[os.stat_result], int]]) -> int:
+    return int(stat_uid_override_fn(st)) if stat_uid_override_fn is not None else int(st.st_uid)
+
+
+def _verify_dir_stat_security(
+    st: os.stat_result,
+    *,
+    label: str,
+    expected_uid: Optional[int],
+    forbidden_mode_bits: int = 0,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> None:
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Target '{label}' is symlinked or not a directory.")
+    if expected_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
+        actual_uid = _stat_uid_value(st, stat_uid_override_fn)
+        if actual_uid != int(expected_uid):
+            raise StorageLayoutError(
+                "DIRECTORY_OWNERSHIP_MISMATCH",
+                f"Directory '{label}' owner UID {actual_uid} != expected UID {expected_uid}.",
+            )
+    if forbidden_mode_bits and os.name != "nt":
+        bad_bits = stat.S_IMODE(st.st_mode) & forbidden_mode_bits
+        if bad_bits:
+            raise StorageLayoutError(
+                "DIRECTORY_PERMISSION_UNSAFE",
+                f"Directory '{label}' has unsafe permissions {oct(stat.S_IMODE(st.st_mode))}.",
+            )
+
+
+def _map_open_dir_error(exc: OSError, label: str, *, is_root: bool) -> StorageLayoutError:
+    if exc.errno == errno.ENOENT:
+        return StorageLayoutError(
+            "STORAGE_ROOT_MISSING" if is_root else "STORAGE_DIR_MISSING",
+            f"Required directory does not exist: {label}",
+        )
+    if exc.errno == errno.ELOOP:
+        return StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlinked directory: {label}")
+    if exc.errno == errno.ENOTDIR:
+        return StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Path is not a real directory: {label}")
+    if exc.errno in (errno.EACCES, errno.EPERM):
+        return StorageLayoutError("DIRECTORY_PERMISSION_DENIED", f"Permission denied opening directory {label}: {exc}")
+    return StorageLayoutError("DIRECTORY_OPEN_FAILED", f"Failed opening directory {label}: {exc}")
+
+
+@contextlib.contextmanager
+def open_verified_dir_ctx(
+    root_path: Path,
+    segments: tuple[str, ...] = (),
+    *,
+    expected_root_uid: Optional[int] = None,
+    segment_uids: Optional[dict[str, Optional[int]]] = None,
+    root_forbidden_mode_bits: int = 0,
+    segment_forbidden_mode_bits: Optional[dict[str, int]] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+    missing_last_segment_ok: bool = False,
+):
+    """
+    Open and verify `root_path / segment_1 / ...` without using `Path.resolve()` on Linux.
+
+    On POSIX with `dir_fd` support, each hop uses `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
+    relative to the previously verified parent `dir_fd`, checks `os.fstat(fd)` + ownership +
+    mode bits + parent link identity, and verifies `stat("..", dir_fd=child_fd)` matches parent
+    `(st_dev, st_ino)`. Only the Windows fallback (without `dir_fd`) uses `.resolve()`.
+    """
+    if _supports_dir_fd():
+        try:
+            root_fd = os.open(str(root_path), _open_flags_dir())
+        except OSError as exc:
+            raise _map_open_dir_error(exc, str(root_path), is_root=True) from exc
+
+        opened_fds: list[int] = [root_fd]
+        try:
+            root_st = os.fstat(root_fd)
+            _verify_dir_stat_security(
+                root_st,
+                label=str(root_path),
+                expected_uid=expected_root_uid,
+                forbidden_mode_bits=root_forbidden_mode_bits,
+                stat_uid_override_fn=stat_uid_override_fn,
+            )
+            try:
+                root_lstat = os.lstat(str(root_path))
+            except OSError as exc:
+                raise _map_open_dir_error(exc, str(root_path), is_root=True) from exc
+            if stat.S_ISLNK(root_lstat.st_mode) or (int(root_lstat.st_dev), int(root_lstat.st_ino)) != (
+                int(root_st.st_dev),
+                int(root_st.st_ino),
+            ):
+                raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Storage root identity mismatch: {root_path}")
+
+            cur_fd = root_fd
+            cur_st = root_st
+            cur_path = root_path
+
+            for idx, seg in enumerate(segments):
+                if "/" in seg or "\\" in seg or seg in ("", ".", ".."):
+                    raise StorageLayoutError("INVALID_DIRECTORY_SEGMENT", f"Unsafe directory segment: {seg!r}")
+                child_path = cur_path / seg
+                try:
+                    child_fd = os.open(seg, _open_flags_dir(), dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT and missing_last_segment_ok and idx == len(segments) - 1:
+                        yield None, child_path
+                        return
+                    raise _map_open_dir_error(exc, str(child_path), is_root=False) from exc
+
+                opened_fds.append(child_fd)
+                child_st = os.fstat(child_fd)
+                seg_uid = segment_uids.get(seg) if segment_uids else expected_root_uid
+                seg_forbidden = (segment_forbidden_mode_bits or {}).get(seg, 0)
+                _verify_dir_stat_security(
+                    child_st,
+                    label=str(child_path),
+                    expected_uid=seg_uid,
+                    forbidden_mode_bits=seg_forbidden,
+                    stat_uid_override_fn=stat_uid_override_fn,
+                )
+
+                # Confirm child link and ".." identity strictly through open descriptors (no Path.resolve())
+                link_st = _stat_no_follow(cur_path, seg, dir_fd=cur_fd)
+                if stat.S_ISLNK(link_st.st_mode) or (int(link_st.st_dev), int(link_st.st_ino)) != (
+                    int(child_st.st_dev),
+                    int(child_st.st_ino),
+                ):
+                    raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Directory link swapped: {child_path}")
+
+                dotdot_st = os.stat("..", dir_fd=child_fd, follow_symlinks=False)
+                if (int(dotdot_st.st_dev), int(dotdot_st.st_ino)) != (int(cur_st.st_dev), int(cur_st.st_ino)):
+                    raise StorageLayoutError(
+                        "DIRECTORY_CONTAINMENT_MISMATCH",
+                        f"Descriptor '..' mismatch inside {child_path}.",
+                    )
+
+                cur_fd = child_fd
+                cur_st = child_st
+                cur_path = child_path
+
+            yield cur_fd, cur_path
+            return
+        finally:
+            for fd in reversed(opened_fds):
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    # Windows / non-dir_fd fallback (never used on Linux)
+    try:
+        root_lstat = os.lstat(str(root_path))
+    except OSError as exc:
+        raise _map_open_dir_error(exc, str(root_path), is_root=True) from exc
+    _verify_dir_stat_security(
+        root_lstat,
+        label=str(root_path),
+        expected_uid=expected_root_uid,
+        stat_uid_override_fn=stat_uid_override_fn,
+    )
+
+    cur_path = root_path
+    for idx, seg in enumerate(segments):
+        if "/" in seg or "\\" in seg or seg in ("", ".", ".."):
+            raise StorageLayoutError("INVALID_DIRECTORY_SEGMENT", f"Unsafe directory segment: {seg!r}")
+        child_path = cur_path / seg
+        try:
+            child_st = os.lstat(str(child_path))
+        except OSError as exc:
+            if exc.errno == errno.ENOENT and missing_last_segment_ok and idx == len(segments) - 1:
+                yield None, child_path
+                return
+            raise _map_open_dir_error(exc, str(child_path), is_root=False) from exc
+
+        seg_uid = segment_uids.get(seg) if segment_uids else expected_root_uid
+        _verify_dir_stat_security(
+            child_st,
+            label=str(child_path),
+            expected_uid=seg_uid,
+            stat_uid_override_fn=stat_uid_override_fn,
+        )
+        if child_path.resolve().parent != cur_path.resolve() or child_path.resolve().name != seg:
+            raise StorageLayoutError("WRONG_DIRECTORY", f"Directory '{child_path}' escaped expected parent.")
+        cur_path = child_path
+
+    yield None, cur_path
+
+
+def verify_storage_layout(
+    config: WorkerConfig,
+    *,
+    expected_root_uid: Optional[int] = None,
+    check_quarantine: bool = True,
+    check_clean: bool = True,
+    check_blocked: bool = True,
+    check_tmp: bool = True,
+    enforce_strict_modes: Optional[bool] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> None:
+    """
+    Strictly validate the worker storage layout without creating, chowning, or repairing
+    any existing tampered directories or symlinks.
+    """
+    is_root = _is_posix_root()
+    strict_modes = is_root if enforce_strict_modes is None else bool(enforce_strict_modes)
+    eff_root_uid = expected_root_uid
+    if eff_root_uid is None and os.name != "nt" and hasattr(os, "geteuid"):
+        eff_root_uid = 0 if is_root else os.geteuid()
+
+    root_forbidden = 0o002 if strict_modes else 0
+    private_forbidden = 0o077 if strict_modes else 0
+    clean_forbidden = 0o022 if strict_modes else 0
+    quarantine_forbidden = 0o077 if strict_modes else 0
+
+    with open_verified_dir_ctx(
+        config.storage_root,
+        (),
+        expected_root_uid=eff_root_uid,
+        root_forbidden_mode_bits=root_forbidden,
+        stat_uid_override_fn=stat_uid_override_fn,
+    ):
+        pass
+
+    if check_quarantine:
+        # Note: in production VPS `quarantine/` is owned by `ubuntu` (not `root`),
+        # so root worker checks non-symlink/dir/mode rather than requiring UID == 0.
+        q_uid = None if is_root else eff_root_uid
+        with open_verified_dir_ctx(
+            config.storage_root,
+            ("quarantine",),
+            expected_root_uid=eff_root_uid,
+            segment_uids={"quarantine": q_uid},
+            root_forbidden_mode_bits=root_forbidden,
+            segment_forbidden_mode_bits={"quarantine": quarantine_forbidden},
+            stat_uid_override_fn=stat_uid_override_fn,
+        ):
+            pass
+
+    if check_clean:
+        with open_verified_dir_ctx(
+            config.storage_root,
+            ("clean",),
+            expected_root_uid=eff_root_uid,
+            segment_uids={"clean": eff_root_uid},
+            root_forbidden_mode_bits=root_forbidden,
+            segment_forbidden_mode_bits={"clean": clean_forbidden},
+            stat_uid_override_fn=stat_uid_override_fn,
+        ):
+            pass
+
+    if check_blocked:
+        with open_verified_dir_ctx(
+            config.storage_root,
+            ("blocked",),
+            expected_root_uid=eff_root_uid,
+            segment_uids={"blocked": eff_root_uid},
+            root_forbidden_mode_bits=root_forbidden,
+            segment_forbidden_mode_bits={"blocked": private_forbidden},
+            stat_uid_override_fn=stat_uid_override_fn,
+        ):
+            pass
+
+    if check_tmp:
+        for tmp_sub in ("staging", "receipts", "locks"):
+            with open_verified_dir_ctx(
+                config.storage_root,
+                ("tmp", tmp_sub),
+                expected_root_uid=eff_root_uid,
+                segment_uids={"tmp": eff_root_uid, tmp_sub: eff_root_uid},
+                root_forbidden_mode_bits=root_forbidden,
+                segment_forbidden_mode_bits={"tmp": private_forbidden, tmp_sub: private_forbidden},
+                stat_uid_override_fn=stat_uid_override_fn,
+            ):
+                pass
+
+
 def _ensure_dir(path: Path, mode: int, *, gid: Optional[int] = None) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    if _is_posix_root():
-        if gid is not None and hasattr(os, "chown"):
-            os.chown(str(path), 0, gid)
+    """
+    Create missing initial provisioning directory safely; NEVER repair or chmod/chown
+    a pre-existing symlink or tampered directory.
+    """
+    if os.path.lexists(str(path)):
+        lstat_res = os.lstat(str(path))
+        if stat.S_ISLNK(lstat_res.st_mode):
+            raise StorageLayoutError("SYMLINK_REJECTED", f"Refusing pre-existing symlink directory: {path}")
+        if not stat.S_ISDIR(lstat_res.st_mode):
+            raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Refusing non-directory at path: {path}")
+        # Verify open via O_DIRECTORY | O_NOFOLLOW and refuse silent repair of wrong owner/unsafe perms
+        with open_verified_dir_ctx(path, ()):
+            pass
+        return
+
+    path.mkdir(parents=False, exist_ok=False)
+    if _supports_dir_fd():
+        fd = os.open(str(path), _open_flags_dir())
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Created entry is not directory: {path}")
+            if _is_posix_root():
+                if gid is not None and hasattr(os, "fchown"):
+                    os.fchown(fd, 0, gid)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, mode)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    elif os.name != "nt":
         os.chmod(str(path), mode)
 
 
 def ensure_worker_directories(config: WorkerConfig) -> None:
-    """Create worker-owned directories with least-privilege permissions on startup."""
+    """Explicit initial provisioning for worker directories (never mutates existing dirs)."""
     clean_gid = _resolve_clean_gid(config)
+    config.storage_root.parent.mkdir(parents=True, exist_ok=True)
     _ensure_dir(config.storage_root, 0o755)
-    _ensure_dir(config.quarantine_dir, 0o700)
-    _ensure_dir(config.clean_dir, 0o750, gid=clean_gid)
-    _ensure_dir(config.blocked_dir, 0o700)
-    _ensure_dir(config.tmp_dir, 0o700)
-    _ensure_dir(config.staging_dir, 0o700)
-    _ensure_dir(config.receipts_dir, 0o700)
-    _ensure_dir(config.locks_dir, 0o700)
+    if _is_posix_root():
+        # Storage root must not be world-writable; refuse pre-existing unsafe permissions
+        root_st = os.lstat(str(config.storage_root))
+        _verify_dir_stat_security(root_st, label=str(config.storage_root), expected_uid=0, forbidden_mode_bits=0o002)
+
+    if not os.path.lexists(str(config.quarantine_dir)):
+        _ensure_dir(config.quarantine_dir, 0o700)
+    else:
+        verify_storage_layout(config, check_quarantine=True, check_clean=False, check_blocked=False, check_tmp=False)
+
+    if not os.path.lexists(str(config.clean_dir)):
+        _ensure_dir(config.clean_dir, 0o750, gid=clean_gid)
+    else:
+        verify_storage_layout(config, check_quarantine=False, check_clean=True, check_blocked=False, check_tmp=False)
+
+    if not os.path.lexists(str(config.blocked_dir)):
+        _ensure_dir(config.blocked_dir, 0o700)
+    else:
+        verify_storage_layout(config, check_quarantine=False, check_clean=False, check_blocked=True, check_tmp=False)
+
+    if not os.path.lexists(str(config.tmp_dir)):
+        _ensure_dir(config.tmp_dir, 0o700)
+    for sub in (config.staging_dir, config.receipts_dir, config.locks_dir):
+        if not os.path.lexists(str(sub)):
+            _ensure_dir(sub, 0o700)
+    verify_storage_layout(config)
 
 
 @contextlib.contextmanager
@@ -434,8 +763,14 @@ def _open_dir_fd_ctx(dir_path: Path):
     if not _supports_dir_fd():
         yield None
         return
-    fd = os.open(str(dir_path), _open_flags_dir())
     try:
+        fd = os.open(str(dir_path), _open_flags_dir())
+    except OSError as exc:
+        raise _map_open_dir_error(exc, str(dir_path), is_root=False) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Target '{dir_path}' is not a directory.")
         yield fd
     finally:
         with contextlib.suppress(OSError):
@@ -532,7 +867,6 @@ def copy_open_fd_to_dir_atomic(
     Stream bytes directly from verified `in_fd` into `dest_dir/{temp_name}` with fsync + permissions,
     then atomically `renameat` / `replace` onto `dest_dir/{final_name}`, computing SHA-256 & byte length.
     """
-    dest_dir.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_dir / temp_name
     final_path = dest_dir / final_name
 
@@ -690,13 +1024,10 @@ def build_receipt_payload(
 
 
 def write_receipt_atomic(config: WorkerConfig, receipt: dict[str, Any]) -> Path:
-    """Atomically write and fsync durable receipt JSON inside `tmp/receipts/`."""
+    """Atomically write and fsync durable receipt JSON inside verified `tmp/receipts/`."""
     attachment_id = receipt["attachment_id"]
-    config.receipts_dir.mkdir(parents=True, exist_ok=True)
     tmp_name = f".tmp.{attachment_id}.{uuid.uuid4().hex}.json"
     final_name = f"{attachment_id}.json"
-    tmp_path = config.receipts_dir / tmp_name
-    receipt_path = config.receipts_dir / final_name
     encoded = (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8")
 
     flags = (
@@ -707,7 +1038,15 @@ def write_receipt_atomic(config: WorkerConfig, receipt: dict[str, Any]) -> Path:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    with _open_dir_fd_ctx(config.receipts_dir) as rdfd:
+    eff_uid = 0 if _is_posix_root() else (os.geteuid() if (os.name != "nt" and hasattr(os, "geteuid")) else None)
+    with open_verified_dir_ctx(
+        config.storage_root,
+        ("tmp", "receipts"),
+        expected_root_uid=eff_uid,
+        segment_uids={"tmp": eff_uid, "receipts": eff_uid},
+    ) as (rdfd, receipts_dir):
+        tmp_path = receipts_dir / tmp_name
+        receipt_path = receipts_dir / final_name
         if rdfd is not None and _supports_dir_fd():
             fd = os.open(tmp_name, flags, 0o600, dir_fd=rdfd)
         else:
@@ -725,8 +1064,12 @@ def write_receipt_atomic(config: WorkerConfig, receipt: dict[str, Any]) -> Path:
         except Exception:
             with contextlib.suppress(OSError):
                 os.close(fd)
-            with contextlib.suppress(OSError):
-                tmp_path.unlink(missing_ok=True)
+            if rdfd is not None and _supports_dir_fd():
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=rdfd)
+            else:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
             raise
         else:
             os.close(fd)
@@ -735,49 +1078,137 @@ def write_receipt_atomic(config: WorkerConfig, receipt: dict[str, Any]) -> Path:
             os.replace(tmp_name, final_name, src_dir_fd=rdfd, dst_dir_fd=rdfd)
         else:
             os.replace(str(tmp_path), str(receipt_path))
-        _fsync_dir_fd(rdfd, config.receipts_dir)
+        _fsync_dir_fd(rdfd, receipts_dir)
     return receipt_path
+
+
+def _validate_receipt_dict(data: Any, attachment_id: str) -> Optional[str]:
+    if not isinstance(data, dict):
+        return "Receipt JSON payload must be an object."
+    if data.get("protocol_version") != PROTOCOL_VERSION:
+        return "Receipt protocol_version mismatch."
+    if data.get("attachment_id") != attachment_id:
+        return "Receipt attachment_id does not match target attachment."
+    if data.get("verdict") not in {"clean", "blocked"}:
+        return "Receipt verdict invalid."
+    if not isinstance(data.get("sha256"), str) or not _SHA256_RE.match(data["sha256"]):
+        return "Receipt sha256 invalid."
+    if type(data.get("size_bytes")) is not int or data["size_bytes"] <= 0:
+        return "Receipt size_bytes invalid."
+    digest_field = data.get("scanner_image_digest") or data.get("scanner_image")
+    if not isinstance(digest_field, str) or not digest_field.strip():
+        return "Receipt scanner_image_digest missing."
+    return None
+
+
+def read_verified_receipt_at_fd(
+    receipts_dir: Path,
+    receipts_dfd: Optional[int],
+    *,
+    attachment_id: str,
+    expected_uid: Optional[int] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> tuple[Optional[dict[str, Any]], Optional[tuple[int, int]]]:
+    """
+    Read and validate durable receipt JSON strictly through `receipts_dfd`.
+
+    Returns `(None, None)` ONLY when the receipt file does not exist (`ENOENT`).
+    Raises `StorageLayoutError` fail-closed on symlink, special file, ownership mismatch,
+    read failure, corrupt JSON, or mismatched receipt schema/attachment identity.
+    """
+    uid = validate_uuid4_strict(attachment_id, "attachment_id")
+    receipt_name = f"{uid}.json"
+    try:
+        lstat_entry = _stat_no_follow(receipts_dir, receipt_name, dir_fd=receipts_dfd)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, None
+        raise StorageLayoutError(
+            "RECEIPT_IDENTITY_MISMATCH",
+            f"Unable to stat receipt tmp/receipts/{receipt_name}: {exc}",
+        ) from exc
+
+    if stat.S_ISLNK(lstat_entry.st_mode):
+        raise StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlink receipt tmp/receipts/{receipt_name}")
+    if not stat.S_ISREG(lstat_entry.st_mode):
+        raise StorageLayoutError(
+            "SPECIAL_FILE_REJECTED",
+            f"Refusing non-regular receipt tmp/receipts/{receipt_name}",
+        )
+
+    try:
+        fd, st = _open_regular_file_ro(receipts_dir, receipt_name, dir_fd=receipts_dfd)
+    except SpecialFileError as exc:
+        raise StorageLayoutError(
+            "SPECIAL_FILE_REJECTED",
+            f"Refusing non-regular receipt tmp/receipts/{receipt_name}: {exc}",
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlink receipt tmp/receipts/{receipt_name}") from exc
+        if exc.errno == errno.ENOENT:
+            return None, None
+        raise StorageLayoutError(
+            "RECEIPT_IDENTITY_MISMATCH",
+            f"Cannot safely open receipt tmp/receipts/{receipt_name}: {exc}",
+        ) from exc
+
+    try:
+        if expected_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
+            actual_uid = _stat_uid_value(st, stat_uid_override_fn)
+            if actual_uid != int(expected_uid):
+                raise StorageLayoutError(
+                    "FILE_OWNERSHIP_MISMATCH",
+                    f"Receipt tmp/receipts/{receipt_name} owner UID {actual_uid} != expected UID {expected_uid}.",
+                )
+        dev_ino = (int(st.st_dev), int(st.st_ino))
+        chunks = []
+        while True:
+            c = os.read(fd, 65536)
+            if not c:
+                break
+            chunks.append(c)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+    try:
+        raw = b"".join(chunks).decode("utf-8")
+        data = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise StorageLayoutError(
+            "RECEIPT_IDENTITY_MISMATCH",
+            f"Receipt tmp/receipts/{receipt_name} is corrupt: {exc}",
+        ) from exc
+
+    err = _validate_receipt_dict(data, uid)
+    if err:
+        raise StorageLayoutError("RECEIPT_IDENTITY_MISMATCH", err)
+
+    return data, dev_ino
 
 
 def read_verified_receipt(
     config: WorkerConfig, *, attachment_id: str
 ) -> Optional[dict[str, Any]]:
     """Read and validate durable receipt JSON; returns None if missing, symlinked, or corrupt."""
-    receipt_name = f"{attachment_id}.json"
+    eff_uid = 0 if _is_posix_root() else (os.geteuid() if (os.name != "nt" and hasattr(os, "geteuid")) else None)
     try:
-        with _open_dir_fd_ctx(config.receipts_dir) as rdfd:
-            fd, _ = _open_regular_file_ro(config.receipts_dir, receipt_name, dir_fd=rdfd)
-            try:
-                chunks = []
-                while True:
-                    c = os.read(fd, 65536)
-                    if not c:
-                        break
-                    chunks.append(c)
-                raw = b"".join(chunks).decode("utf-8")
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-        data = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        with open_verified_dir_ctx(
+            config.storage_root,
+            ("tmp", "receipts"),
+            expected_root_uid=eff_uid,
+            segment_uids={"tmp": eff_uid, "receipts": eff_uid},
+        ) as (rdfd, receipts_dir):
+            data, _ = read_verified_receipt_at_fd(
+                receipts_dir,
+                rdfd,
+                attachment_id=attachment_id,
+                expected_uid=eff_uid,
+            )
+            return data
+    except (StorageLayoutError, ProtocolValidationError, OSError):
         return None
-
-    if not isinstance(data, dict):
-        return None
-    if data.get("protocol_version") != PROTOCOL_VERSION:
-        return None
-    if data.get("attachment_id") != attachment_id:
-        return None
-    if data.get("verdict") not in {"clean", "blocked"}:
-        return None
-    if not isinstance(data.get("sha256"), str) or not _SHA256_RE.match(data["sha256"]):
-        return None
-    if type(data.get("size_bytes")) is not int or data["size_bytes"] <= 0:
-        return None
-    digest_field = data.get("scanner_image_digest") or data.get("scanner_image")
-    if not isinstance(digest_field, str) or not digest_field.strip():
-        return None
-    return data
 
 
 def build_clamscan_docker_args(
@@ -877,7 +1308,7 @@ async def run_isolated_clamscan(
     payload_host_path: Path,
     request_id: str,
 ) -> ContainerRunResult:
-    """Execute one-shot isolated `clamscan` container and force-remove container on timeout."""
+    """Execute one-shot isolated `clamscan` container and reap container on timeout or cancellation."""
     args = build_clamscan_docker_args(
         config,
         payload_host_path=payload_host_path,
@@ -888,22 +1319,16 @@ async def run_isolated_clamscan(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(),
-            timeout=config.scanner_timeout_seconds,
-        )
-        return ContainerRunResult(
-            exit_code=int(proc.returncode if proc.returncode is not None else 2),
-            stdout=stdout_b.decode("utf-8", errors="replace"),
-            stderr=stderr_b.decode("utf-8", errors="replace"),
-            timed_out=False,
-        )
-    except asyncio.TimeoutError:
+
+    async def _reap_container() -> None:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
+        while True:
+            try:
+                await asyncio.shield(proc.wait())
+                break
+            except asyncio.CancelledError:
+                continue
         with contextlib.suppress(Exception):
             rm_proc = await asyncio.create_subprocess_exec(
                 config.docker_bin,
@@ -916,57 +1341,264 @@ async def run_isolated_clamscan(
             await asyncio.wait_for(
                 rm_proc.wait(), timeout=config.docker_remove_timeout_seconds
             )
+
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=config.scanner_timeout_seconds,
+        )
+        return ContainerRunResult(
+            exit_code=int(proc.returncode if proc.returncode is not None else 2),
+            stdout=stdout_b.decode("utf-8", errors="replace"),
+            stderr=stderr_b.decode("utf-8", errors="replace"),
+            timed_out=False,
+        )
+    except asyncio.TimeoutError:
+        await _reap_container()
         return ContainerRunResult(
             exit_code=2,
             stdout="",
             stderr="clamscan container timed out",
             timed_out=True,
         )
+    except asyncio.CancelledError:
+        await _reap_container()
+        raise
+
+
+def _open_verified_lock_fd(
+    config: WorkerConfig,
+    attachment_id: str,
+    *,
+    expected_uid: Optional[int] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> tuple[int, tuple[int, int]]:
+    """
+    Validate `attachment_id`, verify `storage_root -> tmp -> locks` via directory FDs,
+    and open `locks/{uid}.lock` with `O_NOFOLLOW` + regular-file + UID checks.
+    Never silently creates/repairs missing lock directories.
+    """
+    uid = validate_uuid4_strict(attachment_id, "attachment_id")
+    eff_uid = expected_uid
+    if eff_uid is None and os.name != "nt" and hasattr(os, "geteuid"):
+        eff_uid = 0 if _is_posix_root() else os.geteuid()
+
+    strict_modes = _is_posix_root()
+    with open_verified_dir_ctx(
+        config.storage_root,
+        ("tmp", "locks"),
+        expected_root_uid=eff_uid,
+        segment_uids={"tmp": eff_uid, "locks": eff_uid},
+        root_forbidden_mode_bits=0o002 if strict_modes else 0,
+        segment_forbidden_mode_bits={"tmp": 0o077, "locks": 0o077} if strict_modes else None,
+        stat_uid_override_fn=stat_uid_override_fn,
+    ) as (locks_dfd, locks_dir):
+        lock_name = f"{uid}.lock"
+        lock_path = locks_dir / lock_name
+        try:
+            l_st = _stat_no_follow(locks_dir, lock_name, dir_fd=locks_dfd)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise StorageLayoutError("LOCK_STAT_FAILED", f"Failed inspecting lock {lock_name}: {exc}") from exc
+        else:
+            if stat.S_ISLNK(l_st.st_mode):
+                raise StorageLayoutError("LOCK_SYMLINK_REJECTED", f"Refusing symlinked lock file: {lock_name}")
+            if not stat.S_ISREG(l_st.st_mode):
+                raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", f"Refusing non-regular lock file: {lock_name}")
+            if eff_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
+                actual_uid = _stat_uid_value(l_st, stat_uid_override_fn)
+                if actual_uid != int(eff_uid):
+                    raise StorageLayoutError(
+                        "FILE_OWNERSHIP_MISMATCH",
+                        f"File 'tmp/locks/{lock_name}' owner UID {actual_uid} != expected UID {eff_uid}.",
+                    )
+
+        open_flags = (
+            os.O_CREAT
+            | os.O_RDWR
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            if locks_dfd is not None and _supports_dir_fd():
+                fd = os.open(lock_name, open_flags, 0o600, dir_fd=locks_dfd)
+            else:
+                fd = os.open(str(lock_path), open_flags, 0o600)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise StorageLayoutError("LOCK_SYMLINK_REJECTED", f"Refusing symlinked lock file: {lock_name}") from exc
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", f"Refusing non-regular lock file: {lock_name}") from exc
+            raise StorageLayoutError("LOCK_OPEN_FAILED", f"Cannot safely open lock {lock_name}: {exc}") from exc
+
+        try:
+            st_fd = os.fstat(fd)
+            if not stat.S_ISREG(st_fd.st_mode):
+                raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", "Opened lock descriptor is not a regular file.")
+            if eff_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
+                actual_uid = _stat_uid_value(st_fd, stat_uid_override_fn)
+                if actual_uid != int(eff_uid):
+                    raise StorageLayoutError(
+                        "FILE_OWNERSHIP_MISMATCH",
+                        f"File 'tmp/locks/{lock_name}' owner UID {actual_uid} != expected UID {eff_uid}.",
+                    )
+            if _is_posix_root() and hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            return fd, (int(st_fd.st_dev), int(st_fd.st_ino))
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+
+
+def _try_lock_fd(fd: int) -> bool:
+    """Attempt non-blocking exclusive lock on open lock descriptor."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    if msvcrt is not None:  # pragma: no cover - Windows locking
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def _verify_locked_fd_identity(
+    config: WorkerConfig,
+    uid: str,
+    expected_dev_ino: tuple[int, int],
+    *,
+    expected_uid: Optional[int] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> None:
+    eff_uid = expected_uid
+    if eff_uid is None and os.name != "nt" and hasattr(os, "geteuid"):
+        eff_uid = 0 if _is_posix_root() else os.geteuid()
+    with open_verified_dir_ctx(
+        config.storage_root,
+        ("tmp", "locks"),
+        expected_root_uid=eff_uid,
+        segment_uids={"tmp": eff_uid, "locks": eff_uid},
+        stat_uid_override_fn=stat_uid_override_fn,
+    ) as (locks_dfd, locks_dir):
+        st_live = _stat_no_follow(locks_dir, f"{uid}.lock", dir_fd=locks_dfd)
+        if not stat.S_ISREG(st_live.st_mode):
+            raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", "Lock file became non-regular after locking.")
+        if (int(st_live.st_dev), int(st_live.st_ino)) != expected_dev_ino:
+            raise StorageLayoutError(
+                "LOCK_INODE_MISMATCH",
+                f"Lock inode for {uid}.lock changed during lock acquisition.",
+            )
+
+
+def _unlock_and_close_lock_fd(fd: int, locked: bool) -> None:
+    """Unlock and close persistent lock FD atomically (never unlinks `.lock` file)."""
+    try:
+        if locked:
+            if fcntl is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            elif msvcrt is not None:  # pragma: no cover - Windows locking
+                with contextlib.suppress(OSError):
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def acquire_attachment_lock_nonblocking(
+    config: WorkerConfig,
+    attachment_id: str,
+    *,
+    expected_uid: Optional[int] = None,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+):
+    """
+    Shared non-blocking exclusive lock protocol used by cleanup helper.
+    Fails closed if `storage_root/tmp/locks` cannot be verified or active lock is held.
+    """
+    uid = validate_uuid4_strict(attachment_id, "attachment_id")
+    fd, dev_ino = _open_verified_lock_fd(
+        config,
+        uid,
+        expected_uid=expected_uid,
+        stat_uid_override_fn=stat_uid_override_fn,
+    )
+    locked = False
+    try:
+        if not _try_lock_fd(fd):
+            raise StorageLayoutError(
+                "ACTIVE_SCAN_LOCK_HELD",
+                f"Attachment {uid} lock is currently held by active scan/worker.",
+            )
+        locked = True
+        _verify_locked_fd_identity(
+            config,
+            uid,
+            dev_ino,
+            expected_uid=expected_uid,
+            stat_uid_override_fn=stat_uid_override_fn,
+        )
+        yield True
+    finally:
+        _unlock_and_close_lock_fd(fd, locked)
 
 
 @contextlib.asynccontextmanager
 async def acquire_attachment_lock(config: WorkerConfig, attachment_id: str):
-    """Coordinate exclusive lock per attachment across tasks AND worker processes."""
-    task_lock = _PROCESS_LOCKS.get(attachment_id)
+    """
+    Coordinate exclusive lock per attachment across tasks AND external processes.
+    - Non-blocking `LOCK_EX | LOCK_NB` polling avoids stalling the event loop or stranding
+      blocked OS lock threads on cancellation.
+    - Cancellation in `finally:` shields unlock+close so lock release is atomic and never
+      releases `task_lock` while scan/unlock cleanup is still executing.
+    - Persistent lock inodes are never deleted.
+    """
+    uid = validate_uuid4_strict(attachment_id, "attachment_id")
+    task_lock = _PROCESS_LOCKS.get(uid)
     if task_lock is None:
         task_lock = asyncio.Lock()
-        _PROCESS_LOCKS[attachment_id] = task_lock
+        _PROCESS_LOCKS[uid] = task_lock
 
-    async with task_lock:
-        config.locks_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = config.locks_dir / f"{attachment_id}.lock"
-        fd = await asyncio.to_thread(
-            os.open,
-            str(lock_path),
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0),
-            0o600,
-        )
-        try:
-            if fcntl is not None:
-                await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_EX)
-            elif msvcrt is not None:  # pragma: no cover - Windows locking
-                def _lock_win() -> None:
-                    if os.fstat(fd).st_size == 0:
-                        os.write(fd, b"\0")
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    await task_lock.acquire()
+    fd: Optional[int] = None
+    locked = False
+    try:
+        fd, dev_ino = await asyncio.to_thread(_open_verified_lock_fd, config, uid)
+        while True:
+            if await asyncio.to_thread(_try_lock_fd, fd):
+                locked = True
+                break
+            await asyncio.sleep(0.02)
 
-                await asyncio.to_thread(_lock_win)
-            yield
-        finally:
-            try:
-                if fcntl is not None:
-                    await asyncio.to_thread(fcntl.flock, fd, fcntl.LOCK_UN)
-                elif msvcrt is not None:  # pragma: no cover - Windows unlocking
-                    def _unlock_win() -> None:
-                        os.lseek(fd, 0, os.SEEK_SET)
-                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-
-                    with contextlib.suppress(OSError):
-                        await asyncio.to_thread(_unlock_win)
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
+        await asyncio.to_thread(_verify_locked_fd_identity, config, uid, dev_ino)
+        yield
+    finally:
+        pending_cancel: Optional[BaseException] = None
+        if fd is not None:
+            while True:
+                try:
+                    await asyncio.shield(
+                        asyncio.to_thread(_unlock_and_close_lock_fd, fd, locked)
+                    )
+                    break
+                except asyncio.CancelledError as exc:
+                    pending_cancel = exc
+        task_lock.release()
+        if pending_cancel is not None:
+            raise pending_cancel
 
 
 def _format_response(
@@ -1060,36 +1692,11 @@ def _cleanup_orphaned_staging_and_temps(config: WorkerConfig) -> dict[str, int]:
 
 
 def _cleanup_abandoned_locks(config: WorkerConfig) -> int:
-    """Safely remove abandoned `.lock` files when no process or active task holds them."""
-    if not config.locks_dir.exists():
-        return 0
-    removed = 0
-    for entry in list(config.locks_dir.iterdir()):
-        if not entry.name.endswith(".lock"):
-            continue
-        att_id = entry.name[: -len(".lock")]
-        lock_obj = _PROCESS_LOCKS.get(att_id)
-        if lock_obj is not None and lock_obj.locked():
-            continue
-        # Only unlink on POSIX if non-blocking flock succeeds (no external process holds lock)
-        can_remove = True
-        if fcntl is not None:
-            try:
-                fd = os.open(str(entry), os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except BlockingIOError:
-                    can_remove = False
-                finally:
-                    os.close(fd)
-            except OSError:
-                can_remove = False
-        if can_remove:
-            with contextlib.suppress(OSError):
-                entry.unlink(missing_ok=True)
-                removed += 1
-    return removed
+    """
+    Persistent lock policy: attachment `.lock` files are never deleted during live
+    worker startup or recovery to prevent POSIX `flock()` inode-split races.
+    """
+    return 0
 
 
 def recover_worker_state(
@@ -1100,13 +1707,16 @@ def recover_worker_state(
 ) -> dict[str, int]:
     """
     Startup & on-demand crash recovery:
-    1. Cleans orphaned `tmp/staging/*`, `clean/.tmp.*`, `blocked/.tmp.*`, and abandoned `.lock`s.
-    2. Audits every file in `clean/`: moves any artifact without a valid, parseable `clean` receipt
+    1. Strictly validates existing storage layout via `verify_storage_layout` (never creates
+       missing directories or silently repairs tampered ownership/permissions).
+    2. Cleans orphaned `tmp/staging/*`, `clean/.tmp.*`, and `blocked/.tmp.*` entries while
+       retaining persistent `.lock` inodes permanently.
+    3. Audits every file in `clean/`: moves any artifact without a valid, parseable `clean` receipt
        matching its exact on-disk `sha256` & `size_bytes` out to `blocked/unverified_<attachment_id>`.
     """
-    ensure_worker_directories(config)
+    verify_storage_layout(config)
     counts = _cleanup_orphaned_staging_and_temps(config)
-    counts["cleaned_locks"] = _cleanup_abandoned_locks(config) if cleanup_abandoned_locks else 0
+    counts["cleaned_locks"] = 0
     quarantined_unverified = 0
 
     if config.clean_dir.exists():
@@ -1259,10 +1869,19 @@ async def process_scan_request(
                     chown_fn=chown_fn,
                 )
 
-            # Clean non-regular entries in clean/{id} (e.g. symlink injected into clean)
+            # Clean non-regular entries in clean/{id} (e.g. symlink injected into clean) via verified clean FD
             elif os.path.lexists(str(clean_path)):
-                with contextlib.suppress(OSError):
-                    clean_path.unlink(missing_ok=True)
+                eff_uid = 0 if _is_posix_root() else (os.geteuid() if (os.name != "nt" and hasattr(os, "geteuid")) else None)
+                with open_verified_dir_ctx(
+                    config.storage_root,
+                    ("clean",),
+                    expected_root_uid=eff_uid,
+                    segment_uids={"clean": eff_uid},
+                ) as (cdfd, _clean_dir_verified):
+                    if cdfd is not None and _supports_dir_fd():
+                        os.unlink(req.attachment_id, dir_fd=cdfd)
+                    else:
+                        clean_path.unlink(missing_ok=True)
 
             # Step 3: Idempotent / recovery check for already-blocked artifact
             if check_regular_file(blocked_path) is None:
@@ -1349,11 +1968,28 @@ async def process_scan_request(
                     q_dev_ino = (int(q_st.st_dev), int(q_st.st_ino))
                     q_fstat_size = int(q_st.st_size)
 
-                    # Step 5: Stream verified FD into tmp/staging/<request_id>/payload (0700 dir, 0640 file, 0:CLAMAV_GID)
-                    config.staging_dir.mkdir(parents=True, exist_ok=True)
-                    stage_request_dir.mkdir(parents=True, exist_ok=True)
-                    if _is_posix_root():
-                        os.chmod(str(stage_request_dir), 0o700)
+                    # Step 5: Stream verified FD into verified tmp/staging/<request_id>/payload (0700 dir, 0640 file, 0:CLAMAV_GID)
+                    eff_uid = 0 if _is_posix_root() else (os.geteuid() if (os.name != "nt" and hasattr(os, "geteuid")) else None)
+                    with open_verified_dir_ctx(
+                        config.storage_root,
+                        ("tmp", "staging"),
+                        expected_root_uid=eff_uid,
+                        segment_uids={"tmp": eff_uid, "staging": eff_uid},
+                    ) as (st_dfd, _staging_dir):
+                        if st_dfd is not None and _supports_dir_fd():
+                            try:
+                                os.mkdir(req.request_id, 0o700, dir_fd=st_dfd)
+                            except FileExistsError:
+                                pass
+                        else:
+                            stage_request_dir.mkdir(parents=False, exist_ok=True)
+                    with open_verified_dir_ctx(
+                        config.storage_root,
+                        ("tmp", "staging", req.request_id),
+                        expected_root_uid=eff_uid,
+                        segment_uids={"tmp": eff_uid, "staging": eff_uid, req.request_id: eff_uid},
+                    ):
+                        pass
 
                     try:
                         payload_path, staged_sha, staged_size = copy_open_fd_to_dir_atomic(

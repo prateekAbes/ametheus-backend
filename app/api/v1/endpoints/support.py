@@ -8,7 +8,15 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from motor.motor_asyncio import AsyncIOMotorDatabase
-from app.api.deps import get_db, get_current_user, get_current_user_optional, require_organizer
+from app.api.deps import get_db, get_current_user, get_current_user_optional, require_organizer, require_super_admin
+from app.services.attachment_storage import (
+    ALLOWED_VERIFICATION_PURPOSES,
+)
+from app.services.test_attachment_cleanup import (
+    TestAttachmentCleanupError,
+    cleanup_verification_attachment,
+    create_authorized_verification_attachment,
+)
 from app.core.ws import ws_manager
 from app.services.attachment_storage import (
     get_attachment_dirs,
@@ -399,6 +407,11 @@ async def _bind_ticket_attachments(
             {"data": 0},
         )
         if stored:
+            if stored.get("is_verification_test") or stored.get("verification_marker"):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Verification test attachments cannot be attached to support tickets or messages.",
+                )
             await db.support_attachments.update_one(
                 {"_id": stored["_id"]},
                 {"$set": {"ticket_id": ticket_id}},
@@ -531,6 +544,136 @@ async def upload_support_attachment(
         scanned_at=att_doc.get("scanned_at"),
         updated_at=att_doc.get("updated_at"),
     )
+
+
+@router.post("/verification-attachments", status_code=status.HTTP_201_CREATED)
+async def create_verification_support_attachment(
+    purpose: str = Query(
+        ...,
+        description="Strict allowlisted verification test purpose.",
+    ),
+    file: UploadFile = File(...),
+    dedup_key: Optional[str] = Query(default=None),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Create an isolated verification-test attachment strictly for authorized production
+    testing. Requires SUPER_ADMIN privilege, explicit purpose allowlist, and zero ticket linkage.
+    """
+    if purpose.strip() not in ALLOWED_VERIFICATION_PURPOSES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail={
+                "reason_code": "INVALID_VERIFICATION_PURPOSE",
+                "message": f"purpose must be one of {sorted(ALLOWED_VERIFICATION_PURPOSES)}",
+            },
+        )
+
+    max_allowed = max(1024, int(settings.ATTACHMENT_MAX_SIZE_BYTES))
+    chunks: list[bytes] = []
+    total_read = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total_read += len(chunk)
+        if total_read > max_allowed:
+            break
+
+    actor_id = str(admin_user.id or admin_user.email or "super_admin")
+    try:
+        att_doc = await create_authorized_verification_attachment(
+            db,
+            raw_bytes_or_chunks=chunks,
+            original_filename=file.filename or "verification.bin",
+            purpose=purpose.strip(),
+            created_by=actor_id,
+            declared_content_type=file.content_type,
+            dedup_key=dedup_key,
+            validate_immediately=True,
+        )
+    except TestAttachmentCleanupError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"reason_code": exc.reason_code, "message": exc.detail},
+        ) from exc
+
+    if att_doc.get("scan_status") == "pending_scan":
+        trigger_scan_worker()
+
+    att_id = str(att_doc.get("id") or att_doc["_id"])
+    return {
+        "id": att_id,
+        "filename": str(att_doc.get("filename") or "verification.bin"),
+        "original_filename": att_doc.get("original_filename"),
+        "content_type": str(att_doc.get("detected_mime") or att_doc.get("content_type") or "application/octet-stream"),
+        "detected_mime": att_doc.get("detected_mime"),
+        "size": int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+        "size_bytes": int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+        "sha256": att_doc.get("sha256"),
+        "url": att_doc.get("url") or f"/api/v1/support/attachments/{att_id}",
+        "scan_status": str(att_doc.get("scan_status") or "pending_scan"),
+        "scan_reason_code": att_doc.get("scan_reason_code"),
+        "is_verification_test": bool(att_doc.get("is_verification_test")),
+        "verification_marker": att_doc.get("verification_marker"),
+        "verification_purpose": att_doc.get("verification_purpose"),
+        "created_at": att_doc.get("created_at"),
+        "updated_at": att_doc.get("updated_at"),
+    }
+
+
+@router.get("/verification-attachments/{attachment_id}/status")
+async def get_verification_attachment_status(
+    attachment_id: str,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Inspect verification attachment metadata without downloading bytes."""
+    att_doc = await db.support_attachments.find_one(
+        {"$or": [{"_id": attachment_id}, {"id": attachment_id}]},
+        {"data": 0},
+    )
+    if not att_doc or not att_doc.get("is_verification_test"):
+        raise HTTPException(status_code=404, detail="Verification attachment not found.")
+    return {
+        "id": str(att_doc.get("id") or att_doc["_id"]),
+        "scan_status": str(att_doc.get("scan_status") or "pending_scan"),
+        "scan_reason_code": att_doc.get("scan_reason_code"),
+        "sha256": att_doc.get("sha256"),
+        "size_bytes": int(att_doc.get("size_bytes") or att_doc.get("size") or 0),
+        "is_verification_test": bool(att_doc.get("is_verification_test")),
+        "verification_marker": att_doc.get("verification_marker"),
+        "verification_purpose": att_doc.get("verification_purpose"),
+        "scanned_at": att_doc.get("scanned_at"),
+        "updated_at": att_doc.get("updated_at"),
+    }
+
+
+@router.post("/verification-attachments/{attachment_id}/cleanup")
+async def cleanup_verification_attachment_endpoint(
+    attachment_id: str,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Strictly scoped, SUPER_ADMIN-only cleanup of a single explicitly marked
+    verification test attachment identified by UUIDv4.
+    Never removes ordinary user or ticket/message/Resend attachments.
+    """
+    actor_id = str(admin_user.id or admin_user.email or "super_admin")
+    try:
+        return await cleanup_verification_attachment(
+            db,
+            attachment_id=attachment_id,
+            actor_id=actor_id,
+        )
+    except TestAttachmentCleanupError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"reason_code": exc.reason_code, "message": exc.detail},
+        ) from exc
 
 
 @router.get("/attachments/{attachment_id}")

@@ -1084,7 +1084,8 @@ async def test_acceptance_ast_isolation_macro_fifo_size_corrupt_receipt_and_rese
     stale_lock.write_bytes(b"")
     rec_stats = recover_worker_state(cfg, cleanup_abandoned_locks=True)
     assert rec_stats["cleaned_blocked_tmps"] >= 1
-    assert rec_stats["cleaned_locks"] >= 1
+    assert rec_stats["cleaned_locks"] == 0
+    assert stale_lock.exists()  # Persistent lock inodes are never unlinked
     assert rec_stats["quarantined_unverified"] == 1
     assert not (cfg.clean_dir / corrupt_clean_id).exists()
     assert (cfg.blocked_dir / f"unverified_{corrupt_clean_id}").exists()
