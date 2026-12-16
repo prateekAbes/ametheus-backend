@@ -5884,3 +5884,226 @@ async def test_hardlinks_rejected_across_all_four_regular_file_helpers(mock_db, 
     assert protected.exists()
 
 
+def test_entrypoint_main_module_boundary_exclusion_and_strict_import_validation(tmp_path):
+    """
+    Regression test for `verify_loaded_module_boundaries()` in `deploy/bin/ametheus-cleanup-test-attachment`:
+    - Excludes ONLY exact `__main__` (since `verify_trusted_boundary()` already validates the executable);
+    - Does NOT exclude arbitrary module names pointing to the same path or filename;
+    - Preserves strict rejection of untrusted imported modules and preloaded `app.*` modules;
+    - Preserves `verify_trusted_boundary()` checks on the executable itself.
+    """
+    import stat as stat_mod
+    import types
+
+    ep = _load_privileged_entrypoint_module()
+    exe_path, lib_dir = _stage_isolated_boundary_tree(tmp_path)
+    backend_root = Path(__file__).resolve().parents[1]
+    helper_py = lib_dir / "app" / "workers" / "attachment_cleanup_helper.py"
+
+    def _ok_stat(node: str) -> os.stat_result:
+        norm = node.replace("\\", "/")
+        if norm.endswith("/ametheus-cleanup-test-attachment"):
+            return _fake_stat_result(stat_mod.S_IFREG | 0o755, uid=0)
+        if norm.endswith(".py"):
+            return _fake_stat_result(stat_mod.S_IFREG | 0o644, uid=0)
+        return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0)
+
+    # 1) Valid root-owned __main__ outside trusted_lib_dir MUST pass alongside trusted deps & stdlib
+    ep.verify_trusted_boundary(
+        executable_path=exe_path,
+        trusted_lib_dir=lib_dir,
+        expected_owner_uid=0,
+        ancestor_stop_at=tmp_path,
+        enforce_posix=True,
+        stat_fn=_ok_stat,
+        access_fn=lambda _p, _m: False,
+        geteuid_fn=lambda: 0,
+    )
+    main_mod = types.ModuleType("__main__")
+    main_mod.__file__ = str(exe_path)
+    prod_main_mod = types.ModuleType("__main__")
+    prod_main_mod.__file__ = "/usr/local/sbin/ametheus-cleanup-test-attachment"
+    trusted_dep = types.ModuleType("app.workers.attachment_cleanup_helper")
+    trusted_dep.__file__ = str(helper_py)
+
+    for candidate_main in (main_mod, prod_main_mod):
+        ep.verify_loaded_module_boundaries(
+            trusted_lib_dir=lib_dir,
+            modules={
+                "__main__": candidate_main,
+                "app.workers.attachment_cleanup_helper": trusted_dep,
+                "os": os,
+            },
+            expected_owner_uid=0,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(stat_mod.S_IFREG | 0o644, uid=0)
+            if Path(p).resolve() == Path(os.__file__).resolve()
+            else _ok_stat(p),
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+
+    # 2) verify_trusted_boundary STILL independently rejects tampered/writable/symlinked executable
+    with pytest.raises(ep.BoundarySecurityError) as exc_bad_exe_uid:
+        ep.verify_trusted_boundary(
+            executable_path=exe_path,
+            trusted_lib_dir=lib_dir,
+            expected_owner_uid=0,
+            ancestor_stop_at=tmp_path,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(stat_mod.S_IFREG | 0o755, uid=1000)
+            if p.replace("\\", "/").endswith("/ametheus-cleanup-test-attachment")
+            else _ok_stat(p),
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_bad_exe_uid.value.reason_code == "HELPER_TAMPERED_OWNER"
+
+    # 3) Non-__main__ module referencing the EXACT same executable path or filename MUST still fail closed
+    for non_main_name in ("ametheus_cleanup_test_attachment", "not_main"):
+        alias_mod = types.ModuleType(non_main_name)
+        alias_mod.__file__ = str(exe_path)
+        with pytest.raises(ep.BoundarySecurityError) as exc_alias:
+            ep.verify_loaded_module_boundaries(
+                trusted_lib_dir=lib_dir,
+                modules={"__main__": main_mod, non_main_name: alias_mod},
+                expected_owner_uid=0,
+                enforce_posix=True,
+                stat_fn=_ok_stat,
+                access_fn=lambda _p, _m: False,
+                geteuid_fn=lambda: 0,
+            )
+        assert exc_alias.value.reason_code == "HELPER_DEPENDENCY_TAMPERED"
+
+    # 4) Untrusted imported module alongside valid __main__ MUST trigger HELPER_DEPENDENCY_TAMPERED
+    rogue_mod = types.ModuleType("rogue_site_mod")
+    rogue_mod.__file__ = str(backend_root / "app" / "services" / "test_attachment_cleanup.py")
+    with pytest.raises(ep.BoundarySecurityError) as exc_rogue:
+        ep.verify_loaded_module_boundaries(
+            trusted_lib_dir=lib_dir,
+            modules={
+                "__main__": main_mod,
+                "app.workers.attachment_cleanup_helper": trusted_dep,
+                "rogue_site_mod": rogue_mod,
+            },
+            expected_owner_uid=0,
+            enforce_posix=True,
+            stat_fn=_ok_stat,
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_rogue.value.reason_code == "HELPER_DEPENDENCY_TAMPERED"
+
+    # 5) Untrusted preloaded app.* module MUST still be rejected by _load_cleanup_dependencies
+    preloaded_app = types.ModuleType("app.core.config")
+    preloaded_app.__file__ = str(backend_root / "app" / "core" / "config.py")
+    with pytest.raises(ep.BoundarySecurityError) as exc_preloaded:
+        ep._load_cleanup_dependencies(
+            trusted_lib_dir=lib_dir,
+            expected_owner_uid=0,
+            ancestor_stop_at=tmp_path,
+            stat_fn=_ok_stat,
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+            modules_override={"__main__": main_mod, "app.core.config": preloaded_app},
+        )
+    assert exc_preloaded.value.reason_code == "HELPER_DEPENDENCY_TAMPERED"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux isolated python3 -IBS execution as __main__")
+def test_linux_entrypoint_executed_as_main_succeeds_and_rejects_untrusted_imports(tmp_path):
+    """
+    End-to-end Linux `/usr/bin/python3 -IBS` process checks where `sys.modules["__main__"].__file__`
+    points to the verified entrypoint in `/usr_local/sbin/ametheus-cleanup-test-attachment`:
+    - Legitimate execution cleans target without false-positive HELPER_DEPENDENCY_TAMPERED;
+    - Tampered entrypoint permissions still fail in verify_trusted_boundary;
+    - Any untrusted imported module or preloaded `app.*` module in real `sys.modules` still fails
+      with HELPER_DEPENDENCY_TAMPERED without deleting target artifacts.
+    """
+    import subprocess
+
+    exe_path, lib_dir = _stage_isolated_boundary_tree(tmp_path)
+    cfg = _worker_cfg(tmp_path / "storage")
+    backend_root = Path(__file__).resolve().parents[1]
+
+    def _run_as_main(att_uid: str, mode: str) -> tuple[int, dict]:
+        runner_code = "\n".join(
+            [
+                "import importlib.machinery, importlib.util, json, os, sys, types",
+                "from pathlib import Path",
+                "p, lib, store, stop_at, aid, repo_root, mode = sys.argv[1:8]",
+                "sys.modules['__main__'].__file__ = p",
+                "if mode == 'rogue_import':",
+                "    m = types.ModuleType('rogue_dep')",
+                "    m.__file__ = str(Path(repo_root) / 'app' / 'services' / 'test_attachment_cleanup.py')",
+                "    sys.modules['rogue_dep'] = m",
+                "elif mode == 'preloaded_app':",
+                "    a = types.ModuleType('app.services.test_attachment_cleanup')",
+                "    a.__file__ = str(Path(repo_root) / 'app' / 'services' / 'test_attachment_cleanup.py')",
+                "    sys.modules['app.services.test_attachment_cleanup'] = a",
+                "loader = importlib.machinery.SourceFileLoader('ep_main', p)",
+                "spec = importlib.util.spec_from_loader('ep_main', loader)",
+                "ep = importlib.util.module_from_spec(spec)",
+                "loader.exec_module(ep)",
+                "code, payload = ep.run_privileged_entrypoint(",
+                "    ['--attachment-id', aid, '--scope', 'all-root', '--json'],",
+                "    executable_path=Path(p), trusted_lib_dir=Path(lib), storage_root=Path(store),",
+                "    expected_owner_uid=os.getuid(), ancestor_stop_at=Path(stop_at)",
+                ")",
+                "print(json.dumps(payload))",
+                "sys.exit(code)",
+            ]
+        )
+        proc = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-IBS",
+                "-c",
+                runner_code,
+                str(exe_path),
+                str(lib_dir),
+                str(cfg.storage_root),
+                str(tmp_path),
+                att_uid,
+                str(backend_root),
+                mode,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.stdout.strip(), f"Empty stdout from subprocess (rc={proc.returncode}): {proc.stderr}"
+        return proc.returncode, json.loads(proc.stdout.strip())
+
+    # 1) Valid root-owned entrypoint running as __main__ succeeds cleanly
+    uid_ok = str(uuid.uuid4()).lower()
+    (cfg.clean_dir / uid_ok).write_bytes(MINIMAL_PNG)
+    code_ok, res_ok = _run_as_main(uid_ok, "clean")
+    assert code_ok == 0, res_ok
+    assert res_ok["status"] == "ok"
+    assert not (cfg.clean_dir / uid_ok).exists()
+
+    # 2) Same __main__ process with untrusted imported module -> HELPER_DEPENDENCY_TAMPERED
+    uid_rogue = str(uuid.uuid4()).lower()
+    (cfg.clean_dir / uid_rogue).write_bytes(MINIMAL_PNG)
+    code_rogue, res_rogue = _run_as_main(uid_rogue, "rogue_import")
+    assert code_rogue == 1
+    assert res_rogue["reason_code"] == "HELPER_DEPENDENCY_TAMPERED"
+    assert (cfg.clean_dir / uid_rogue).exists()
+
+    # 3) Same __main__ process with untrusted preloaded app.* module -> HELPER_DEPENDENCY_TAMPERED
+    uid_preload = str(uuid.uuid4()).lower()
+    (cfg.clean_dir / uid_preload).write_bytes(MINIMAL_PNG)
+    code_preload, res_preload = _run_as_main(uid_preload, "preloaded_app")
+    assert code_preload == 1
+    assert res_preload["reason_code"] == "HELPER_DEPENDENCY_TAMPERED"
+    assert (cfg.clean_dir / uid_preload).exists()
+
+    # 4) Tampered writable executable still rejected at verify_trusted_boundary even as __main__
+    os.chmod(exe_path, 0o775)
+    try:
+        code_tampered, res_tampered = _run_as_main(uid_preload, "clean")
+        assert code_tampered == 1
+        assert res_tampered["reason_code"] == "HELPER_TAMPERED_PERMISSIONS"
+    finally:
+        os.chmod(exe_path, 0o755)

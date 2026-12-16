@@ -306,7 +306,7 @@ def verify_loaded_module_boundaries(
     trusted_root = trusted_lib_dir.resolve()
 
     for mod_name, mod in list(loaded.items()):
-        if mod is None:
+        if mod is None or mod_name == "__main__":
             continue
 
         # Reject namespace packages or modules importing paths from outside trusted boundaries.

@@ -3,7 +3,7 @@
     "app/workers/__init__.py": "4d42c8f12e4d9746d1881380e8120de1e23815d8e6b8c20e8c344e746245a4f5",
     "app/workers/attachment_cleanup_helper.py": "6a46af270f7e1b72788b79a3cf2a78f7875e88c1cc126b4e13b6bbe97faefdee",
     "app/workers/attachment_scanner_worker.py": "54af41216e7d30535d6a09014550c8e5cdf5b4467e4d290ed79eee9f40ed3a36",
-    "deploy/bin/ametheus-cleanup-test-attachment": "e9854f6462218806d9dc90b11f0b7f392cffb305eb1e1b872ccb9ebeb24008cd",
+    "deploy/bin/ametheus-cleanup-test-attachment": "fb37cbbcac40018ff6ed22d42ece380adfb6f08552c4e466ebc25cc6d3c6a161",
     "deploy/sudoers/ametheus-attachment-cleanup.sudoers": "aa44e8f5f90f165ef4674ccd9c7e9811e9635b1de964fe03c749595431fdd65c"
   },
   "schema_version": 1
