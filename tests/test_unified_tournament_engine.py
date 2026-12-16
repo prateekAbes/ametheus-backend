@@ -927,7 +927,9 @@ async def test_format_driven_battle_royale_rounds_no_sub_matches_and_advancement
         ws_events.append((event_type, tournament_id, kwargs))
 
     import app.services.tournament_engine as svc_te
+    import app.api.v1.endpoints.tournament_engine as ep_te
     monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+    monkeypatch.setattr(ep_te, "emit_tournament_event", _capture_ws)
 
     parent_tid = await _seed_parent_tournament(
         mock_db,
@@ -1004,6 +1006,15 @@ async def test_format_driven_battle_royale_rounds_no_sub_matches_and_advancement
             "qualified": idx >= 3,
         })
 
+    # Transition Live Tournament status explicitly from Scheduled to Live before scoring
+    st_live = await client.patch(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )
+    assert st_live.status_code == 200
+    assert st_live.json()["status"] == "live"
+
     upd_res = await client.patch(
         f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}",
         json={"status": "Completed", "standings": updated_rows},
@@ -1059,7 +1070,9 @@ async def test_format_driven_elimination_rounds_matches_scores_and_winner_advanc
         ws_events.append((event_type, tournament_id, kwargs))
 
     import app.services.tournament_engine as svc_te
+    import app.api.v1.endpoints.tournament_engine as ep_te
     monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+    monkeypatch.setattr(ep_te, "emit_tournament_event", _capture_ws)
 
     parent_tid = await _seed_parent_tournament(
         mock_db,
@@ -1132,6 +1145,14 @@ async def test_format_driven_elimination_rounds_matches_scores_and_winner_advanc
     )
     assert m2_res.status_code == 201, m2_res.text
     m2_id = m2_res.json()["match_id"]
+
+    # Explicitly set Live Tournament status to Live before recording match scores
+    st_live = await client.patch(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )
+    assert st_live.status_code == 200
 
     # Update scores & winners on Match 1 and Match 2
     u1 = await client.patch(
@@ -1270,3 +1291,232 @@ async def test_solo_parent_inheritance_zero_teams_loads_all_solo_players(client,
     for m in auto_m.json()["matches"]:
         assert len(m["participants"]) == 2
         assert all(not p.get("team_id") for p in m["participants"])
+
+
+@pytest.mark.asyncio
+async def test_live_desk_locked_until_tournament_live_for_both_formats(client, mock_db, monkeypatch):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="ldlock")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    import app.api.v1.endpoints.tournament_engine as ep_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+    monkeypatch.setattr(ep_te, "emit_tournament_event", _capture_ws)
+
+    # 1. Battle Royale Live Desk lock while Scheduled
+    br_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_ldlock_br",
+        title="BGMI Lock Test",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=25,
+        team_size=4,
+    )
+    await _register_players(mock_db, br_tid, users)
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": br_tid, "format": "battle_royale"},
+        headers=admin_hdr,
+    )
+    br_r1 = (await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds",
+        json={"name": "Round 1", "status": "Scheduled", "assign_all_parent": True},
+        headers=admin_hdr,
+    )).json()
+    br_rid = br_r1["round_id"]
+
+    # Score update rejected while Scheduled
+    locked_br_1 = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_rid}/scores",
+        json={"standings": [{"participant_key": br_r1["standings"][0]["participant_key"], "kills": 5, "placement_points": 10, "auto_compute_total": True}]},
+        headers=admin_hdr,
+    )
+    assert locked_br_1.status_code == 400
+
+    locked_br_2 = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_rid}",
+        json={"standings": [{"participant_key": br_r1["standings"][0]["participant_key"], "kills": 5, "placement_points": 10, "auto_compute_total": True}]},
+        headers=admin_hdr,
+    )
+    assert locked_br_2.status_code == 400
+
+    # Transition tournament to Live -> Live Desk unlocks cleanly
+    go_live_br = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )
+    assert go_live_br.status_code == 200
+    assert go_live_br.json()["display_status"] == "Live"
+
+    ok_br = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_rid}/scores",
+        json={
+            "standings": [
+                {
+                    "participant_key": row["participant_key"],
+                    "kills": 4 if idx == 0 else 1,
+                    "placement_points": 10 if idx == 0 else 2,
+                    "auto_compute_total": True,
+                    "qualified": idx == 0,
+                }
+                for idx, row in enumerate(br_r1["standings"])
+            ]
+        },
+        headers=admin_hdr,
+    )
+    assert ok_br.status_code == 200, ok_br.text
+    assert ok_br.json()["standings"][0]["total_points"] == 14
+    assert any(ev[0] == "TOURNAMENT_STATUS_UPDATED" and ev[1] == br_tid for ev in ws_events)
+    assert any(ev[0] == "STANDINGS_RECALCULATED" and ev[1] == br_tid for ev in ws_events)
+
+    # 2. Elimination Live Desk lock while Scheduled
+    el_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_ldlock_el",
+        title="Valorant Lock Test",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=8,
+        team_size=1,
+    )
+    await _register_players(mock_db, el_tid, users)
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": el_tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+    el_r1 = (await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/rounds",
+        json={"name": "Round 1", "status": "Scheduled"},
+        headers=admin_hdr,
+    )).json()
+    el_rid = el_r1["round_id"]
+    m_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/rounds/{el_rid}/matches",
+        json={"auto_pair": True},
+        headers=admin_hdr,
+    )
+    el_mid = m_res.json()["matches"][0]["match_id"]
+
+    # Score update rejected while Scheduled on both Live Desk score route & match route
+    locked_el_1 = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/matches/{el_mid}/scores",
+        json={"score_a": 13, "score_b": 8},
+        headers=admin_hdr,
+    )
+    assert locked_el_1.status_code == 400
+
+    locked_el_2 = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/matches/{el_mid}",
+        json={"score_a": 13, "score_b": 8},
+        headers=admin_hdr,
+    )
+    assert locked_el_2.status_code == 400
+
+    # Structure-only edits (label rename) while Scheduled remain permitted
+    struct_ok = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/matches/{el_mid}",
+        json={"label": "Quarterfinal 1"},
+        headers=admin_hdr,
+    )
+    assert struct_ok.status_code == 200
+
+    # Transition tournament to Live -> Elimination Live Desk unlocks cleanly
+    assert (await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )).status_code == 200
+
+    ok_el = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/matches/{el_mid}/scores",
+        json={"score_a": 13, "score_b": 9, "status": "Live"},
+        headers=admin_hdr,
+    )
+    assert ok_el.status_code == 200, ok_el.text
+    assert ok_el.json()["score_a"] == 13
+    assert ok_el.json()["score_b"] == 9
+    assert any(ev[0] == "MATCH_UPDATED" and ev[1] == el_tid for ev in ws_events)
+
+    # Transition tournament to Completed -> Live Desk locks again
+    assert (await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/status",
+        json={"status": "Completed"},
+        headers=admin_hdr,
+    )).status_code == 200
+
+    locked_completed = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/matches/{el_mid}/scores",
+        json={"score_a": 14, "score_b": 12},
+        headers=admin_hdr,
+    )
+    assert locked_completed.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_standalone_broadcast_youtube_url_and_three_stream_statuses_without_obs(client, mock_db, monkeypatch):
+    await _seed_admin_game_and_players(mock_db, 2, prefix="bcast3")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    import app.api.v1.endpoints.tournament_engine as ep_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+    monkeypatch.setattr(ep_te, "emit_tournament_event", _capture_ws)
+
+    tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_bcast3",
+        title="YouTube Broadcast Test",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=8,
+        team_size=5,
+    )
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+
+    yt_link = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    # Invalid stream status rejected cleanly
+    bad_st = await client.patch(
+        f"/api/v1/admin/live-tournaments/{tid}/broadcast",
+        json={"youtube_url": yt_link, "stream_status": "ended"},
+        headers=admin_hdr,
+    )
+    assert bad_st.status_code == 422
+
+    for st_val, expected_live in (("not_started", False), ("live", True), ("paused", False)):
+        res = await client.patch(
+            f"/api/v1/admin/live-tournaments/{tid}/broadcast",
+            json={"youtube_url": yt_link, "stream_status": st_val},
+            headers=admin_hdr,
+        )
+        assert res.status_code == 200, res.text
+        b = res.json()["broadcast"]
+        assert b["youtube_url"] == yt_link
+        assert b["stream_url"] == yt_link
+        assert b["stream_status"] == st_val
+        assert b["is_live"] is expected_live
+        assert "overlay_enabled" not in b
+
+        pub = (await client.get(f"/api/v1/tournaments/{tid}/structure")).json()
+        assert pub["tournament"]["broadcast"]["stream_status"] == st_val
+        assert pub["tournament"]["broadcast"]["youtube_url"] == yt_link
+        assert "overlay_enabled" not in pub["tournament"]["broadcast"]
+
+    assert sum(1 for ev in ws_events if ev[0] == "BROADCAST_UPDATED" and ev[1] == tid) == 3

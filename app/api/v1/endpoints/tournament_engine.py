@@ -30,14 +30,19 @@ from app.services.tournament_engine import (
     get_public_structure,
     get_tournament_leaderboards,
     load_eligible_participants,
+    normalize_broadcast_doc,
     normalize_format_string,
+    normalize_stream_status,
     normalize_tournament_status,
     override_match_result,
     participant_check_in,
     sanitize_match_for_public,
     submit_match_result,
     to_legacy_tournament_status,
+    transition_live_tournament_status,
     transition_match_status,
+    update_br_live_desk_scores,
+    update_elimination_live_desk_scores,
     update_elimination_match_details,
     update_format_round,
     update_live_telemetry,
@@ -160,10 +165,26 @@ class OverrideResultPayload(BaseModel):
 
 
 class BroadcastUpdatePayload(BaseModel):
+    youtube_url: Optional[str] = None
     stream_url: Optional[str] = None
+    stream_status: Optional[str] = None
     is_live: Optional[bool] = None
-    overlay_enabled: Optional[bool] = None
     featured_match_id: Optional[str] = None
+
+
+class LiveTournamentStatusPayload(BaseModel):
+    status: str
+
+
+class LiveDeskRoundScoresPayload(BaseModel):
+    standings: List[Dict[str, Any]]
+
+
+class LiveDeskMatchScoresPayload(BaseModel):
+    score_a: int
+    score_b: int
+    winner_id: Optional[str] = None
+    status: Optional[str] = None
 
 
 class CreateRoundPayload(BaseModel):
@@ -319,12 +340,11 @@ async def _serialize_live_tournament_item(
     game_name = t.get("game") or t.get("game_name") or games_map.get(str(t.get("game_id") or "")) or "Esports"
 
     # Determine currently_challenging live match or next active matchup from real MongoDB state
-    bcast = _clean_doc(t.get("broadcast")) or {
-        "stream_url": t.get("live_stream_url"),
-        "is_live": t_status == "live" and bool(t.get("live_stream_url")),
-        "overlay_enabled": True,
-        "featured_match_id": None,
-    }
+    bcast = normalize_broadcast_doc(
+        t.get("broadcast"),
+        fallback_stream_url=t.get("live_stream_url"),
+        fallback_live=t_status == "live",
+    )
     featured_match_doc = None
     if bcast.get("featured_match_id"):
         featured_match_doc = await db.matches.find_one({
@@ -703,16 +723,27 @@ async def _extend_parent_to_live_tournament(
         fmt, payload.format_config, registration_capacity=cap, team_size=team_size
     )
 
-    existing_bcast = _clean_doc(parent_doc.get("broadcast")) or {}
+    existing_bcast = normalize_broadcast_doc(
+        parent_doc.get("broadcast"),
+        fallback_stream_url=parent_doc.get("live_stream_url"),
+    )
     req_bcast = dict(payload.broadcast or {})
+    raw_url = req_bcast.get("youtube_url", req_bcast.get("stream_url", existing_bcast.get("stream_url")))
+    if raw_url is not None:
+        raw_url = validate_broadcast_url(raw_url)
+    raw_st = req_bcast.get("stream_status")
+    clean_st = (
+        normalize_stream_status(raw_st)
+        if raw_st is not None
+        else ("live" if bool(req_bcast.get("is_live", existing_bcast.get("is_live", False))) else existing_bcast.get("stream_status", "not_started"))
+    )
     merged_bcast = {
-        "stream_url": req_bcast.get("stream_url", existing_bcast.get("stream_url") or parent_doc.get("live_stream_url")),
-        "is_live": bool(req_bcast.get("is_live", existing_bcast.get("is_live", False))),
-        "overlay_enabled": bool(req_bcast.get("overlay_enabled", existing_bcast.get("overlay_enabled", True))),
+        "youtube_url": raw_url,
+        "stream_url": raw_url,
+        "stream_status": clean_st,
+        "is_live": clean_st == "live",
         "featured_match_id": req_bcast.get("featured_match_id", existing_bcast.get("featured_match_id")),
     }
-    if merged_bcast.get("stream_url") is not None:
-        merged_bcast["stream_url"] = validate_broadcast_url(merged_bcast.get("stream_url"))
 
     eligible_participants = await load_eligible_participants(db, parent_doc)
     is_solo_doc = bool(
@@ -1074,6 +1105,7 @@ async def post_override_match_result(
 
 
 @admin_router.patch("/tournaments/{tournament_id}/broadcast")
+@admin_router.patch("/live-tournaments/{tournament_id}/broadcast")
 async def patch_tournament_broadcast(
     tournament_id: str,
     payload: BroadcastUpdatePayload,
@@ -1085,15 +1117,27 @@ async def patch_tournament_broadcast(
         raise HTTPException(status_code=404, detail="Tournament not found")
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
 
-    prev_bcast = dict(tourn_doc.get("broadcast") or {})
+    prev_bcast = normalize_broadcast_doc(
+        tourn_doc.get("broadcast"),
+        fallback_stream_url=tourn_doc.get("live_stream_url"),
+    )
     new_bcast = dict(prev_bcast)
 
-    if "stream_url" in payload.model_fields_set:
-        new_bcast["stream_url"] = validate_broadcast_url(payload.stream_url)
-    if payload.is_live is not None:
-        new_bcast["is_live"] = payload.is_live
-    if payload.overlay_enabled is not None:
-        new_bcast["overlay_enabled"] = payload.overlay_enabled
+    if "youtube_url" in payload.model_fields_set or "stream_url" in payload.model_fields_set:
+        raw_link = payload.youtube_url if "youtube_url" in payload.model_fields_set else payload.stream_url
+        cleaned_url = validate_broadcast_url(raw_link)
+        new_bcast["youtube_url"] = cleaned_url
+        new_bcast["stream_url"] = cleaned_url
+    if payload.stream_status is not None:
+        clean_st = normalize_stream_status(payload.stream_status)
+        new_bcast["stream_status"] = clean_st
+        new_bcast["is_live"] = clean_st == "live"
+    elif payload.is_live is not None:
+        new_bcast["is_live"] = bool(payload.is_live)
+        if payload.is_live:
+            new_bcast["stream_status"] = "live"
+        elif new_bcast.get("stream_status") == "live":
+            new_bcast["stream_status"] = "paused"
     if "featured_match_id" in payload.model_fields_set:
         if payload.featured_match_id:
             m_check = await db.matches.find_one({
@@ -1131,6 +1175,58 @@ async def patch_tournament_broadcast(
         payload=new_bcast,
     )
     return {"status": "success", "tournament_id": tid, "broadcast": new_bcast}
+
+
+@admin_router.patch("/live-tournaments/{tournament_id}/status")
+async def admin_transition_live_tournament_status(
+    tournament_id: str,
+    payload: LiveTournamentStatusPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await transition_live_tournament_status(
+        db,
+        tournament_id,
+        admin_id=admin_user.id,
+        status_str=payload.status,
+    )
+
+
+@admin_router.patch("/live-tournaments/{tournament_id}/rounds/{round_id}/scores")
+async def admin_update_br_live_desk_scores(
+    tournament_id: str,
+    round_id: str,
+    payload: LiveDeskRoundScoresPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_br_live_desk_scores(
+        db,
+        tournament_id,
+        round_id,
+        admin_id=admin_user.id,
+        standings=payload.standings,
+    )
+
+
+@admin_router.patch("/live-tournaments/{tournament_id}/matches/{match_id}/scores")
+async def admin_update_elimination_live_desk_scores(
+    tournament_id: str,
+    match_id: str,
+    payload: LiveDeskMatchScoresPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_elimination_live_desk_scores(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_user.id,
+        score_a=payload.score_a,
+        score_b=payload.score_b,
+        winner_id=payload.winner_id,
+        status_str=payload.status,
+    )
 
 
 @admin_router.get("/tournaments/{tournament_id}/audit-logs")

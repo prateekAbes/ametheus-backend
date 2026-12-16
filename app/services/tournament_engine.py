@@ -193,6 +193,55 @@ def normalize_tournament_status(raw: Optional[str]) -> str:
     return mapping.get(val, "draft")
 
 
+def normalize_stream_status(raw: Optional[str]) -> str:
+    val = str(raw or "not_started").strip().lower().replace(" ", "_").replace("-", "_")
+    if val in {"not_started", "notstarted", "idle", "offline"}:
+        return "not_started"
+    if val in {"live", "streaming", "active"}:
+        return "live"
+    if val in {"paused", "pause", "break"}:
+        return "paused"
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail="stream_status must be one of: not_started, live, paused.",
+    )
+
+
+def normalize_broadcast_doc(
+    raw_bcast: Optional[Dict[str, Any]],
+    *,
+    fallback_stream_url: Optional[str] = None,
+    fallback_live: bool = False,
+) -> Dict[str, Any]:
+    src = _clean_doc(raw_bcast) or {}
+    raw_url = src.get("youtube_url") or src.get("stream_url") or fallback_stream_url
+    raw_status = src.get("stream_status")
+    if raw_status:
+        try:
+            clean_st = normalize_stream_status(raw_status)
+        except HTTPException:
+            clean_st = "live" if bool(src.get("is_live", fallback_live)) else "not_started"
+    else:
+        clean_st = "live" if bool(src.get("is_live", fallback_live and bool(raw_url))) else "not_started"
+
+    return {
+        "youtube_url": raw_url,
+        "stream_url": raw_url,
+        "stream_status": clean_st,
+        "is_live": clean_st == "live",
+        "featured_match_id": src.get("featured_match_id"),
+    }
+
+
+def require_live_tournament_for_scoring(tourn_doc: Dict[str, Any]) -> None:
+    t_status = normalize_tournament_status(tourn_doc.get("engine_status") or tourn_doc.get("status"))
+    if t_status != "live":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Live Desk score updates are locked while tournament status is Scheduled. Set tournament status to Live first.",
+        )
+
+
 def to_legacy_tournament_status(normalized: str) -> str:
     mapping = {
         "draft": "DRAFT",
@@ -2842,12 +2891,11 @@ async def get_public_structure(
         if g_doc:
             game_name = g_doc.get("name")
 
-    broadcast = _clean_doc(tourn_doc.get("broadcast")) or {
-        "stream_url": tourn_doc.get("live_stream_url"),
-        "is_live": t_status == "live" and bool(tourn_doc.get("live_stream_url")),
-        "overlay_enabled": True,
-        "featured_match_id": None,
-    }
+    broadcast = normalize_broadcast_doc(
+        tourn_doc.get("broadcast"),
+        fallback_stream_url=tourn_doc.get("live_stream_url"),
+        fallback_live=t_status == "live",
+    )
 
     featured_match = None
     f_mid = broadcast.get("featured_match_id")
@@ -3025,12 +3073,6 @@ async def create_format_round(
         ).to_mongo()
         await db.rounds.insert_one(r_doc)
 
-        if r_status == "Live":
-            await db.tournaments.update_one(
-                {"_id": tourn_doc["_id"]},
-                {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
-            )
-
         await write_audit_log(
             db,
             tournament_id=tid,
@@ -3133,6 +3175,7 @@ async def update_format_round(
                     status_code=400,
                     detail="Direct round standings apply to Battle Royale rounds only.",
                 )
+            require_live_tournament_for_scoring(tourn_doc)
             sorted_st = _compute_sorted_br_standings(standings, points_per_kill=ppk)
             updates["standings"] = sorted_st
             # Sync participants list cleanly from standings entries
@@ -3150,11 +3193,6 @@ async def update_format_round(
                 ]
 
         await db.rounds.update_one({"_id": r_doc["_id"]}, {"$set": updates})
-        if updates.get("status") == "Live":
-            await db.tournaments.update_one(
-                {"_id": tourn_doc["_id"]},
-                {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
-            )
 
         updated = await db.rounds.find_one({"_id": r_doc["_id"]})
         await write_audit_log(
@@ -3607,11 +3645,6 @@ async def create_elimination_match_in_round(
             {"_id": r_doc["_id"]},
             {"$set": {"matches_required": len(existing_in_round) + 1, "updated_at": now_dt}},
         )
-        if clean_status == "Live":
-            await db.tournaments.update_one(
-                {"_id": tourn_doc["_id"]},
-                {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
-            )
 
         await write_audit_log(
             db,
@@ -3660,6 +3693,9 @@ async def update_elimination_match_details(
             detail="Battle Royale tournaments do not support individual head-to-head matches.",
         )
 
+    if score_a is not None or score_b is not None or winner_id is not None:
+        require_live_tournament_for_scoring(tourn_doc)
+
     async with _get_lock(tid):
         m_doc = await db.matches.find_one({
             "tournament_id": tid,
@@ -3689,7 +3725,8 @@ async def update_elimination_match_details(
             }
         if stream_url is not None:
             validated_url = validate_broadcast_url(stream_url) if stream_url.strip() else None
-            bcast = dict(tourn_doc.get("broadcast") or {"overlay_enabled": True})
+            bcast = normalize_broadcast_doc(tourn_doc.get("broadcast"))
+            bcast["youtube_url"] = validated_url
             bcast["stream_url"] = validated_url
             bcast["featured_match_id"] = m_id_canon
             await db.tournaments.update_one(
@@ -3772,11 +3809,6 @@ async def update_elimination_match_details(
         if status_str is not None:
             norm_st = normalize_round_status_display(status_str)
             updates["status"] = norm_st
-            if norm_st == "Live":
-                await db.tournaments.update_one(
-                    {"_id": tourn_doc["_id"]},
-                    {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
-                )
 
         await db.matches.update_one({"_id": m_doc["_id"]}, {"$set": updates})
         updated_m = await db.matches.find_one({"_id": m_doc["_id"]}) or m_doc
@@ -3941,3 +3973,121 @@ async def participant_check_in(
             payload={"action": "participant_checked_in", "participant_id": participant["participant_id"]},
         )
         return {"status": "checked_in", "participant": _clean_doc(updated)}
+
+
+async def transition_live_tournament_status(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    *,
+    admin_id: str,
+    status_str: str,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    raw_clean = str(status_str or "").strip().lower().replace(" ", "_")
+    if raw_clean in {"scheduled", "registration_closed"}:
+        target_eng = "registration_closed"
+        target_legacy = "REGISTRATION_CLOSED"
+        display_status = "Scheduled"
+    elif raw_clean in {"live", "ongoing", "in_progress"}:
+        target_eng = "live"
+        target_legacy = "LIVE"
+        display_status = "Live"
+    elif raw_clean in {"completed", "concluded", "finished"}:
+        target_eng = "completed"
+        target_legacy = "COMPLETED"
+        display_status = "Completed"
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Live tournament status must be one of: Scheduled, Live, Completed.",
+        )
+
+    now_dt = get_utc_now()
+    prev_stat = normalize_tournament_status(tourn_doc.get("engine_status") or tourn_doc.get("status"))
+    await db.tournaments.update_one(
+        {"_id": tourn_doc["_id"]},
+        {"$set": {"engine_status": target_eng, "status": target_legacy, "updated_at": now_dt}},
+    )
+    await write_audit_log(
+        db,
+        tournament_id=tid,
+        action="UPDATE_LIVE_TOURNAMENT_STATUS",
+        actor_admin_id=admin_id,
+        previous_value={"status": prev_stat},
+        new_value={"status": target_eng, "display_status": display_status},
+        reason=f"Transitioned live tournament status to {display_status}",
+    )
+    await emit_tournament_event(
+        "TOURNAMENT_STATUS_UPDATED",
+        tid,
+        payload={"status": target_eng, "display_status": display_status},
+    )
+    updated = await db.tournaments.find_one({"_id": tourn_doc["_id"]}) or tourn_doc
+    cleaned = _clean_doc(updated) or {}
+    cleaned["tournament_id"] = tid
+    cleaned["status"] = target_eng
+    cleaned["display_status"] = display_status
+    return cleaned
+
+
+async def update_br_live_desk_scores(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    round_id: str,
+    *,
+    admin_id: str,
+    standings: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    if fmt != "battle_royale":
+        raise HTTPException(
+            status_code=400,
+            detail="Battle Royale round scores apply to Battle Royale tournaments only.",
+        )
+    require_live_tournament_for_scoring(tourn_doc)
+    return await update_format_round(
+        db,
+        tournament_id,
+        round_id,
+        admin_id=admin_id,
+        standings=standings,
+    )
+
+
+async def update_elimination_live_desk_scores(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    match_id: str,
+    *,
+    admin_id: str,
+    score_a: int,
+    score_b: int,
+    winner_id: Optional[str] = None,
+    status_str: Optional[str] = None,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    if fmt != "elimination":
+        raise HTTPException(
+            status_code=400,
+            detail="Elimination match scores apply to Elimination tournaments only.",
+        )
+    require_live_tournament_for_scoring(tourn_doc)
+    return await update_elimination_match_details(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_id,
+        score_a=score_a,
+        score_b=score_b,
+        winner_id=winner_id,
+        status_str=status_str,
+    )

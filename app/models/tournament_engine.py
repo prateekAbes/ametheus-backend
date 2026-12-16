@@ -164,10 +164,14 @@ class TournamentFormatConfig(BaseModel):
     stages: List[EngineStageConfig] = Field(default_factory=list)
 
 
+StreamStatusType = Literal["not_started", "live", "paused"]
+
+
 class BroadcastConfig(BaseModel):
+    youtube_url: Optional[str] = None
     stream_url: Optional[str] = None
+    stream_status: StreamStatusType = "not_started"
     is_live: bool = False
-    overlay_enabled: bool = True
     featured_match_id: Optional[str] = None
 
 
