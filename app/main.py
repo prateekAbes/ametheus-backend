@@ -2,7 +2,6 @@ from app.api.v1.endpoints.webhooks import resend_inbound_webhook
 import re
 import time
 import traceback
-from collections import defaultdict
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +9,11 @@ from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.database import get_database, init_db_indexes
+from app.core.rate_limit import (
+    classify_rate_limit,
+    rate_limiter,
+    resolve_rate_limit_identity,
+)
 from app.core.ws import handle_ticker_websocket
 from app.api.v1.api import api_router
 
@@ -87,10 +91,6 @@ def is_allowed_cors_origin(origin: str | None) -> bool:
 
 # Rate Limiting & Request Logging Middleware (registered BEFORE CORSMiddleware so
 # Starlette executes CORSMiddleware as the outermost user middleware)
-RATE_LIMIT_WINDOW = 60.0  # seconds
-RATE_LIMIT_MAX_REQUESTS = 300
-_ip_request_timestamps: dict[str, list[float]] = defaultdict(list)
-
 EXEMPT_PATHS = {
     "/",
     "/health",
@@ -112,6 +112,8 @@ async def rate_limit_and_logging_middleware(request: Request, call_next):
     if "/.git" in lower_path or "/.env" in lower_path or lower_path.endswith((".git", ".env", ".yaml", ".yml")):
         return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
+    rate_limit_headers: dict[str, str] = {}
+
     # Rate Limiting Check (exempt health, docs, openapi, OPTIONS preflight, and WebSocket paths)
     if (
         request.method != "OPTIONS"
@@ -119,29 +121,48 @@ async def rate_limit_and_logging_middleware(request: Request, call_next):
         and not path.startswith("/ws/")
         and not path.startswith(f"{settings.API_V1_STR}/ws/")
     ):
-        forwarded_for = request.headers.get("x-forwarded-for")
-        if forwarded_for:
-            client_ip = forwarded_for.split(",")[0].strip()
-        else:
-            client_ip = request.client.host if request.client else "unknown"
-
-        now = time.time()
-        timestamps = [ts for ts in _ip_request_timestamps[client_ip]
-                      if now - ts < RATE_LIMIT_WINDOW]
-        if len(timestamps) >= RATE_LIMIT_MAX_REQUESTS:
+        identity, is_authenticated = resolve_rate_limit_identity(request)
+        policy = classify_rate_limit(
+            request.method,
+            path,
+            api_prefix=settings.API_V1_STR,
+            is_authenticated=is_authenticated,
+        )
+        decision = rate_limiter.check(
+            f"{identity}:{policy.category}",
+            limit=policy.limit,
+            window_seconds=policy.window_seconds,
+        )
+        rate_limit_headers = {
+            "X-RateLimit-Limit": str(decision.limit),
+            "X-RateLimit-Remaining": str(decision.remaining),
+        }
+        if not decision.allowed:
+            headers = {
+                **rate_limit_headers,
+                "Retry-After": str(decision.retry_after_seconds),
+            }
+            origin = request.headers.get("origin")
+            if is_allowed_cors_origin(origin):
+                headers["Access-Control-Allow-Origin"] = origin.strip().rstrip("/")
+                headers["Access-Control-Allow-Credentials"] = "true"
+                headers["Vary"] = "Origin"
             return JSONResponse(
                 status_code=429,
-                headers={"Retry-After": "5"},
+                headers=headers,
                 content={
-                    "detail": "Too many requests. Rate limit exceeded (300 req/min). Please try again shortly."
+                    "detail": (
+                        f"Too many requests. Rate limit exceeded ({decision.limit} req/min). "
+                        f"Please retry in {decision.retry_after_seconds}s."
+                    )
                 },
             )
-        timestamps.append(now)
-        _ip_request_timestamps[client_ip] = timestamps
 
     # Request Logging
     start_time = time.perf_counter()
     response = await call_next(request)
+    for k, v in rate_limit_headers.items():
+        response.headers.setdefault(k, v)
     duration_ms = (time.perf_counter() - start_time) * 1000
     print(
         f"[AMETHEUS HTTP] {request.method} {path} -> {response.status_code} ({duration_ms:.1f}ms)")
