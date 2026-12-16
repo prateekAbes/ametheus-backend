@@ -17,7 +17,9 @@ from app.models.user import User
 from app.services.tournament_engine import (
     _clean_doc,
     advance_round_competitors,
+    apply_br_round_bulk_action,
     approve_match_result,
+    award_website_leaderboard_ratings,
     create_elimination_match_in_round,
     create_format_round,
     default_br_lobby_capacity,
@@ -29,6 +31,7 @@ from app.services.tournament_engine import (
     get_participant_matches,
     get_public_structure,
     get_tournament_leaderboards,
+    list_tournament_rating_awards,
     load_eligible_participants,
     normalize_broadcast_doc,
     normalize_format_string,
@@ -47,6 +50,7 @@ from app.services.tournament_engine import (
     update_format_round,
     update_live_telemetry,
     update_match_assignments,
+    update_tournament_scoring_rules,
     validate_broadcast_url,
     validate_format_config,
     validate_live_competition_format,
@@ -185,6 +189,39 @@ class LiveDeskMatchScoresPayload(BaseModel):
     score_b: int
     winner_id: Optional[str] = None
     status: Optional[str] = None
+    crown_champion: bool = False
+
+
+class UpdateScoringRulesPayload(BaseModel):
+    points_per_kill: Optional[float] = None
+    points_per_zone: Optional[float] = None
+    points_table: Optional[Dict[str, float]] = None
+    placement_points_table: Optional[Dict[str, float]] = None
+    quick_bonus_presets: Optional[List[float]] = None
+    winner_rating_delta: Optional[int] = None
+    mvp_rating_delta: Optional[int] = None
+    most_kills_rating_delta: Optional[int] = None
+
+
+class BulkBrRoundActionPayload(BaseModel):
+    action: str
+    participant_keys: Optional[List[str]] = None
+    delta: Optional[float] = None
+    player_user_id: Optional[str] = None
+    placement: Optional[int] = None
+
+
+class RatingAwardItemPayload(BaseModel):
+    player_id: str
+    delta: int
+    role_tag: str = "Award"
+    reason: Optional[str] = None
+
+
+class AwardWebsiteRatingsPayload(BaseModel):
+    round_id: Optional[str] = None
+    match_id: Optional[str] = None
+    awards: List[RatingAwardItemPayload]
 
 
 class CreateRoundPayload(BaseModel):
@@ -234,6 +271,7 @@ class UpdateEliminationMatchPayload(BaseModel):
     stream_url: Optional[str] = None
     clear_competitor_a: bool = False
     clear_competitor_b: bool = False
+    crown_champion: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1226,6 +1264,7 @@ async def admin_update_elimination_live_desk_scores(
         score_b=payload.score_b,
         winner_id=payload.winner_id,
         status_str=payload.status,
+        crown_champion=payload.crown_champion,
     )
 
 
@@ -1391,6 +1430,7 @@ async def admin_update_elimination_match(
         stream_url=payload.stream_url,
         clear_competitor_a=payload.clear_competitor_a,
         clear_competitor_b=payload.clear_competitor_b,
+        crown_champion=payload.crown_champion,
     )
 
 
@@ -1402,3 +1442,72 @@ async def admin_delete_elimination_match(
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
     return await delete_elimination_match(db, tournament_id, match_id, admin_id=admin_user.id)
+
+
+@admin_router.patch("/live-tournaments/{tournament_id}/rules")
+async def admin_update_scoring_rules(
+    tournament_id: str,
+    payload: UpdateScoringRulesPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_tournament_scoring_rules(
+        db,
+        tournament_id,
+        admin_id=admin_user.id,
+        rules_patch=payload.model_dump(exclude_none=True),
+    )
+
+
+@admin_router.post("/live-tournaments/{tournament_id}/rounds/{round_id}/bulk-action")
+async def admin_br_round_bulk_action(
+    tournament_id: str,
+    round_id: str,
+    payload: BulkBrRoundActionPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await apply_br_round_bulk_action(
+        db,
+        tournament_id,
+        round_id,
+        admin_id=admin_user.id,
+        action=payload.action,
+        participant_keys=payload.participant_keys,
+        delta=payload.delta,
+        player_user_id=payload.player_user_id,
+        placement=payload.placement,
+    )
+
+
+@admin_router.get("/live-tournaments/{tournament_id}/rating-awards")
+async def admin_list_rating_awards(
+    tournament_id: str,
+    round_id: Optional[str] = Query(default=None),
+    match_id: Optional[str] = Query(default=None),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await list_tournament_rating_awards(
+        db,
+        tournament_id,
+        round_id=round_id,
+        match_id=match_id,
+    )
+
+
+@admin_router.post("/live-tournaments/{tournament_id}/rating-awards")
+async def admin_award_website_ratings(
+    tournament_id: str,
+    payload: AwardWebsiteRatingsPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await award_website_leaderboard_ratings(
+        db,
+        tournament_id,
+        admin_user=admin_user,
+        round_id=payload.round_id,
+        match_id=payload.match_id,
+        awards=[a.model_dump() for a in payload.awards],
+    )

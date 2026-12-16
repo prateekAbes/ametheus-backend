@@ -1520,3 +1520,463 @@ async def test_standalone_broadcast_youtube_url_and_three_stream_statuses_withou
         assert "overlay_enabled" not in pub["tournament"]["broadcast"]
 
     assert sum(1 for ev in ws_events if ev[0] == "BROADCAST_UPDATED" and ev[1] == tid) == 3
+
+
+@pytest.mark.asyncio
+async def test_preconfigured_scoring_and_rating_rules_patch_and_validation(client, mock_db, monkeypatch):
+    await _seed_admin_game_and_players(mock_db, 2, prefix="rules")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+
+    br_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_rules_br",
+        title="Rules Preset Cup",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=25,
+        team_size=4,
+    )
+    sched_res = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": br_tid, "format": "battle_royale"},
+        headers=admin_hdr,
+    )
+    assert sched_res.status_code == 201
+
+    patch_res = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rules",
+        json={
+            "points_per_kill": 2,
+            "points_per_zone": 2,
+            "points_table": {"1": 15, "2": 12, "3": 10},
+            "quick_bonus_presets": [1, 2, 4, 5, 10],
+            "winner_rating_delta": 20,
+            "mvp_rating_delta": 12,
+            "most_kills_rating_delta": 8,
+        },
+        headers=admin_hdr,
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    cfg = patch_res.json()["format_config"]
+    assert cfg["points_per_kill"] == 2.0
+    assert cfg["points_per_zone"] == 2.0
+    assert cfg["points_table"]["1"] == 15.0
+    assert cfg["quick_bonus_presets"] == [1.0, 2.0, 4.0, 5.0, 10.0]
+    assert cfg["winner_rating_delta"] == 20
+    assert cfg["mvp_rating_delta"] == 12
+    assert cfg["most_kills_rating_delta"] == 8
+
+    # Negative zone points / zero rating delta rejected cleanly
+    bad_zone = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rules",
+        json={"points_per_zone": -1},
+        headers=admin_hdr,
+    )
+    assert bad_zone.status_code == 422
+
+    bad_delta = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rules",
+        json={"winner_rating_delta": 0},
+        headers=admin_hdr,
+    )
+    assert bad_delta.status_code == 422
+
+    pub = (await client.get(f"/api/v1/tournaments/{br_tid}/structure")).json()
+    assert pub["tournament"]["format_config"]["points_per_zone"] == 2.0
+    assert pub["tournament"]["format_config"]["winner_rating_delta"] == 20
+    assert any(ev[0] == "RULES_UPDATED" and ev[1] == br_tid for ev in ws_events)
+
+
+@pytest.mark.asyncio
+async def test_br_25_team_bulk_scoring_auto_placement_and_player_kill_rollup(client, mock_db, monkeypatch):
+    # Seed 25 captains + 3 teammates for team 1 so squad player kill roll-up is tested alongside 25 teams
+    captains = await _seed_admin_game_and_players(mock_db, 25, prefix="br25")
+    extra_members = []
+    for m_idx in range(1, 4):
+        uid = f"br25_squad1_m{m_idx}"
+        extra_members.append({
+            "_id": uid,
+            "id": uid,
+            "email": f"{uid}@ametheus.gg",
+            "username": f"squad1_p{m_idx}",
+            "display_name": f"Squad1 Player {m_idx}",
+            "role": "PLAYER",
+        })
+    await mock_db.users.insert_many(extra_members)
+
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+
+    parent_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_br25_bulk",
+        title="BGMI 25-Team Pro Lobby",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=25,
+        team_size=4,
+    )
+    team_keys = []
+    for idx, cap in enumerate(captains, start=1):
+        team_id = f"team_br25_{idx:02d}"
+        members = [{"user_id": cap["id"]}]
+        if idx == 1:
+            members.extend({"user_id": m["id"]} for m in extra_members)
+        await mock_db.teams.insert_one({
+            "_id": team_id,
+            "id": team_id,
+            "name": f"Squad {idx:02d}",
+            "captain_id": cap["id"],
+            "members": members,
+        })
+        await mock_db.tournament_registrations.insert_one({
+            "_id": f"reg_br25_{idx:02d}",
+            "tournament_id": parent_tid,
+            "team_id": team_id,
+            "player_id": cap["id"],
+            "user_id": cap["id"],
+            "payment_status": "PAID",
+            "status": "CONFIRMED",
+            "seed": idx,
+        })
+        team_keys.append(f"team:{team_id}")
+
+    sched_res = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={
+            "tournament_id": parent_tid,
+            "format": "battle_royale",
+            "format_config": {
+                "points_per_kill": 2,
+                "points_per_zone": 2,
+                "points_table": {"1": 15, "2": 12, "3": 10, "4": 8, "24": 1, "25": 0},
+                "quick_bonus_presets": [1, 2, 4, 5, 10],
+            },
+        },
+        headers=admin_hdr,
+    )
+    assert sched_res.status_code == 201
+
+    assert (await client.patch(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )).status_code == 200
+
+    round_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds",
+        json={"name": "Finals Lobby", "status": "Live", "assign_all_parent": True},
+        headers=admin_hdr,
+    )
+    assert round_res.status_code == 201, round_res.text
+    rid = round_res.json()["round_id"]
+    assert len(round_res.json()["standings"]) == 25
+    assert len(round_res.json()["standings"][0]["roster_members"]) in (1, 4)
+
+    # 1. Bulk +1 zone survived across all 25 teams -> +2 zone points each
+    zone_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+        json={"action": "increment_zone", "participant_keys": team_keys, "delta": 1},
+        headers=admin_hdr,
+    )
+    assert zone_res.status_code == 200, zone_res.text
+    for row in zone_res.json()["standings"]:
+        assert row["zones_survived"] == 1
+        assert row["zone_points"] == 2
+        assert row["total_points"] == 2
+
+    # 2. Bulk +4 bonus across all 25 teams -> total_points becomes 6
+    bonus_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+        json={"action": "add_bonus", "participant_keys": team_keys, "delta": 4},
+        headers=admin_hdr,
+    )
+    assert bonus_res.status_code == 200
+    for row in bonus_res.json()["standings"]:
+        assert row["bonus_points"] == 4
+        assert row["total_points"] == 6
+
+    # 3. Eliminate teams 25 down to 2 sequentially (team_keys[24] -> #25 ... team_keys[1] -> #2)
+    for elim_idx in range(24, 0, -1):
+        res = await client.post(
+            f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+            json={"action": "set_eliminated", "participant_keys": [team_keys[elim_idx]]},
+            headers=admin_hdr,
+        )
+        assert res.status_code == 200
+        by_key = {r["participant_key"]: r for r in res.json()["standings"]}
+        expected_place = elim_idx + 1
+        assert by_key[team_keys[elim_idx]]["placement"] == expected_place
+        assert by_key[team_keys[elim_idx]]["is_alive"] is False
+
+    # Last surviving team (team_keys[0]) auto-receives Rank #1 and 15 placement pts (total = 2 + 4 + 15 = 21)
+    by_key = {r["participant_key"]: r for r in res.json()["standings"]}
+    winner_row = by_key[team_keys[0]]
+    assert winner_row["is_alive"] is True
+    assert winner_row["placement"] == 1
+    assert winner_row["placement_points"] == 15
+    assert winner_row["total_points"] == 21
+    assert len(winner_row["roster_members"]) == 4
+
+    # 4. Mark team 2 back Alive -> clears team 2's #2 and clears team 1's auto-#1
+    revive_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+        json={"action": "set_alive", "participant_keys": [team_keys[1]]},
+        headers=admin_hdr,
+    )
+    assert revive_res.status_code == 200
+    revived_by_key = {r["participant_key"]: r for r in revive_res.json()["standings"]}
+    assert revived_by_key[team_keys[1]]["is_alive"] is True
+    assert revived_by_key[team_keys[1]]["placement"] is None
+    assert revived_by_key[team_keys[0]]["placement"] is None
+
+    # Re-eliminate team 2 -> team 1 becomes #1 again
+    await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+        json={"action": "set_eliminated", "participant_keys": [team_keys[1]]},
+        headers=admin_hdr,
+    )
+
+    # 5. Individual player kills on team 1 member br25_squad1_m2 -> rolls up to team kills + top_fragger
+    star_player_id = "br25_squad1_m2"
+    pk_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+        json={
+            "action": "player_kill",
+            "participant_keys": [team_keys[0]],
+            "player_user_id": star_player_id,
+            "delta": 3,
+        },
+        headers=admin_hdr,
+    )
+    assert pk_res.status_code == 200, pk_res.text
+    pk_by_key = {r["participant_key"]: r for r in pk_res.json()["standings"]}
+    t1_row = pk_by_key[team_keys[0]]
+    assert t1_row["kills"] == 3
+    # Total: 3 kills * 2 (6) + 1 zone * 2 (2) + #1 placement (15) + bonus (4) = 27
+    assert t1_row["total_points"] == 27
+    assert pk_res.json()["top_fragger"]["user_id"] == star_player_id
+    assert pk_res.json()["top_fragger"]["kills"] == 3
+
+    # Manual placement override works cleanly without changing alive flag
+    ov_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{rid}/bulk-action",
+        json={"action": "set_placement", "participant_keys": [team_keys[24]], "placement": 4},
+        headers=admin_hdr,
+    )
+    assert ov_res.status_code == 200
+    ov_by_key = {r["participant_key"]: r for r in ov_res.json()["standings"]}
+    assert ov_by_key[team_keys[24]]["placement"] == 4
+    assert ov_by_key[team_keys[24]]["placement_points"] == 8
+    assert any(ev[0] == "STANDINGS_RECALCULATED" and ev[1] == parent_tid for ev in ws_events)
+
+
+@pytest.mark.asyncio
+async def test_post_match_website_leaderboard_rating_awards_and_duplicate_guard_both_formats(client, mock_db, monkeypatch):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="awd")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    player_hdr = _headers("outsider_player", "PLAYER")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+
+    # --- A. Battle Royale Completed Round Rating Awards ---
+    br_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_award_br",
+        title="BGMI Rating Cup",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=16,
+        team_size=1,
+    )
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": br_tid, "format": "battle_royale"},
+        headers=admin_hdr,
+    )
+    await client.patch(f"/api/v1/admin/live-tournaments/{br_tid}/status", json={"status": "Live"}, headers=admin_hdr)
+
+    for u in users[:2]:
+        await mock_db.tournament_registrations.insert_one({
+            "_id": f"reg_awdbr_{u['id']}",
+            "tournament_id": br_tid,
+            "user_id": u["id"],
+            "player_id": u["id"],
+            "payment_status": "PAID",
+            "status": "CONFIRMED",
+        })
+    br_round = (await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds",
+        json={"name": "Final Zone", "status": "Live", "assign_all_parent": True},
+        headers=admin_hdr,
+    )).json()
+    br_rid = br_round["round_id"]
+
+    # Blocked while round is still Live (must be Completed)
+    not_done = await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rating-awards",
+        json={"round_id": br_rid, "awards": [{"player_id": users[0]["id"], "delta": 15, "role_tag": "Winner"}]},
+        headers=admin_hdr,
+    )
+    assert not_done.status_code == 400
+
+    # Mark round Completed -> admin awards Winner (+15) and Most Kills (+7)
+    await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_rid}",
+        json={"status": "Completed"},
+        headers=admin_hdr,
+    )
+
+    # Non-admin denied
+    forb = await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rating-awards",
+        json={"round_id": br_rid, "awards": [{"player_id": users[0]["id"], "delta": 15, "role_tag": "Winner"}]},
+        headers=player_hdr,
+    )
+    assert forb.status_code == 403
+
+    br_awd = await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rating-awards",
+        json={
+            "round_id": br_rid,
+            "awards": [
+                {"player_id": users[0]["id"], "delta": 15, "role_tag": "Winner"},
+                {"player_id": users[1]["id"], "delta": 7, "role_tag": "Most Kills"},
+            ],
+        },
+        headers=admin_hdr,
+    )
+    assert br_awd.status_code == 200, br_awd.text
+    assert len(br_awd.json()["awards"]) == 2
+
+    # Check player_ratings (game + all) and public leaderboard API
+    pr_game = await mock_db.player_ratings.find_one({"user_id": users[0]["id"], "game_id": "game_bgmi"})
+    pr_all = await mock_db.player_ratings.find_one({"user_id": users[0]["id"], "game_id": "all"})
+    assert pr_game["rating"] == 515
+    assert pr_all["rating"] == 515
+
+    lb_game_res = await client.get("/api/v1/leaderboard?game=bgmi")
+    assert lb_game_res.status_code == 200
+    lb_row = next(r for r in lb_game_res.json() if r["id"] == users[0]["id"])
+    assert lb_row["rating"] == 515
+
+    lb_all_res = await client.get("/api/v1/leaderboard")
+    assert lb_all_res.status_code == 200
+    lb_all_row = next(r for r in lb_all_res.json() if r["id"] == users[0]["id"])
+    assert lb_all_row["rating"] == 515
+
+    # Duplicate award for the same player & BR round returns 409 and does NOT double-credit
+    dup_br = await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rating-awards",
+        json={"round_id": br_rid, "awards": [{"player_id": users[0]["id"], "delta": 15, "role_tag": "Winner"}]},
+        headers=admin_hdr,
+    )
+    assert dup_br.status_code == 409
+    assert (await mock_db.player_ratings.find_one({"user_id": users[0]["id"], "game_id": "all"}))["rating"] == 515
+
+    # --- B. Elimination Completed Match + Champion + Rating Award ---
+    el_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_award_el",
+        title="Valorant Rating Clash",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=8,
+        team_size=1,
+    )
+    for u in users[2:4]:
+        await mock_db.tournament_registrations.insert_one({
+            "_id": f"reg_awdel_{u['id']}",
+            "tournament_id": el_tid,
+            "user_id": u["id"],
+            "player_id": u["id"],
+            "payment_status": "PAID",
+            "status": "CONFIRMED",
+        })
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": el_tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+    await client.patch(f"/api/v1/admin/live-tournaments/{el_tid}/status", json={"status": "Live"}, headers=admin_hdr)
+
+    el_round = (await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/rounds",
+        json={"name": "Final", "status": "Live"},
+        headers=admin_hdr,
+    )).json()
+    el_match = (await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/rounds/{el_round['round_id']}/matches",
+        json={"competitor_a_id": f"user:{users[2]['id']}", "competitor_b_id": f"user:{users[3]['id']}", "status": "Live"},
+        headers=admin_hdr,
+    )).json()
+    el_mid = el_match["match_id"]
+    winner_pid = el_match["participants"][0]["participant_id"]
+
+    # Score match -> Completed + crown_champion=True
+    score_res = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/matches/{el_mid}/scores",
+        json={
+            "score_a": 13,
+            "score_b": 10,
+            "winner_id": winner_pid,
+            "status": "Completed",
+            "crown_champion": True,
+        },
+        headers=admin_hdr,
+    )
+    assert score_res.status_code == 200, score_res.text
+
+    pub_el = (await client.get(f"/api/v1/tournaments/{el_tid}/structure")).json()
+    assert pub_el["tournament"]["champion"]["user_id"] == users[2]["id"]
+
+    el_awd = await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/rating-awards",
+        json={
+            "round_id": el_round["round_id"],
+            "match_id": el_mid,
+            "awards": [
+                {"player_id": users[2]["id"], "delta": 20, "role_tag": "Winner"},
+                {"player_id": users[3]["id"], "delta": 10, "role_tag": "MVP"},
+            ],
+        },
+        headers=admin_hdr,
+    )
+    assert el_awd.status_code == 200, el_awd.text
+    assert (await mock_db.player_ratings.find_one({"user_id": users[2]["id"], "game_id": "all"}))["rating"] == 520
+
+    # Duplicate Elimination match award returns 409
+    dup_el = await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/rating-awards",
+        json={
+            "round_id": el_round["round_id"],
+            "match_id": el_mid,
+            "awards": [{"player_id": users[2]["id"], "delta": 20, "role_tag": "Winner"}],
+        },
+        headers=admin_hdr,
+    )
+    assert dup_el.status_code == 409
+    assert (await mock_db.player_ratings.find_one({"user_id": users[2]["id"], "game_id": "all"}))["rating"] == 520
+    assert any(ev[0] == "RATINGS_AWARDED" and ev[1] == el_tid for ev in ws_events)

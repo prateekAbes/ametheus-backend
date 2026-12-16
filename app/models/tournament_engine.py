@@ -158,6 +158,11 @@ class TournamentFormatConfig(BaseModel):
     rounds_count: int = 1
     points_table: Dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_BR_POINTS_TABLE))
     points_per_kill: float = 1.0
+    points_per_zone: float = 0.0
+    quick_bonus_presets: List[float] = Field(default_factory=lambda: [1.0, 2.0, 4.0, 5.0, 10.0])
+    winner_rating_delta: int = 10
+    mvp_rating_delta: int = 5
+    most_kills_rating_delta: int = 5
     tiebreakers: List[str] = Field(default_factory=lambda: list(DEFAULT_BR_TIEBREAKERS))
     allocation_strategy: str = "balanced"  # random | balanced | seeded
     stage_cutoffs: List[int] = Field(default_factory=list)
