@@ -34,6 +34,14 @@ async def test_migration_identity_configurations(monkeypatch):
     """Verify that all 3 sender identities adhere strictly to centralized Reply-To env routing."""
     monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
     monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL_NAME", "Ametheus Support")
+    monkeypatch.setattr(settings, "NOREPLY_EMAIL", "noreply@ametheus.games")
+    monkeypatch.setattr(settings, "NOREPLY_EMAIL_NAME", "Ametheus")
+    monkeypatch.setattr(settings, "OFFICIAL_EMAIL", "official@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_EMAIL_NAME", "Ametheus")
+    monkeypatch.setattr(settings, "SMTP_HOST", "smtp-relay.brevo.com")
+    monkeypatch.setattr(settings, "SMTP_PORT", 587)
 
     # 1. Automated / No-Reply
     noreply_cfg = get_identity_config("noreply")

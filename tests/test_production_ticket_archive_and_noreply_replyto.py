@@ -269,6 +269,12 @@ async def test_noreply_reply_to_and_actual_mime_headers(monkeypatch):
     """
     monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
     monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL_NAME", "Ametheus Support")
+    monkeypatch.setattr(settings, "NOREPLY_EMAIL", "noreply@ametheus.games")
+    monkeypatch.setattr(settings, "NOREPLY_EMAIL_NAME", "Ametheus")
+    monkeypatch.setattr(settings, "OFFICIAL_EMAIL", "official@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_EMAIL_NAME", "Ametheus")
 
     assert settings.NOREPLY_EMAIL == "noreply@ametheus.games"
     assert settings.INBOUND_REPLY_TO_EMAIL == "support.inbound@ametheus.games"

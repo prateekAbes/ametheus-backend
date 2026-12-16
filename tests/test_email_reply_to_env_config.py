@@ -72,6 +72,12 @@ async def test_all_categories_actual_mime_headers_and_dynamic_env_isolation(monk
 
     monkeypatch.setattr(settings, "INBOUND_REPLY_TO_EMAIL", "support.inbound@ametheus.games")
     monkeypatch.setattr(settings, "OFFICIAL_REPLY_TO_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL", "support@ametheus.games")
+    monkeypatch.setattr(settings, "SUPPORT_EMAIL_NAME", "Ametheus Support")
+    monkeypatch.setattr(settings, "NOREPLY_EMAIL", "noreply@ametheus.games")
+    monkeypatch.setattr(settings, "NOREPLY_EMAIL_NAME", "Ametheus")
+    monkeypatch.setattr(settings, "OFFICIAL_EMAIL", "official@ametheus.games")
+    monkeypatch.setattr(settings, "OFFICIAL_EMAIL_NAME", "Ametheus")
 
     # 1. Support emails -> From: support@ametheus.games, Reply-To: INBOUND_REPLY_TO_EMAIL
     ok, err = await send_support_email(
