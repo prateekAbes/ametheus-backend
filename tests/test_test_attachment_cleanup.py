@@ -2387,7 +2387,17 @@ def test_linux_privileged_installer_toctou_isolation_staging_and_rollback(tmp_pa
     )
     assert shebang_bad.returncode == 2
     assert json.loads(shebang_bad.stdout.strip())["reason_code"] == "INVALID_ARGUMENTS"
-    assert not (backend_root / "deploy" / "bin" / "__pycache__").exists() or True
+
+    shebang_nonroot = subprocess.run(
+        [str(inst_bin1), "--source-dir", str(src_v1), "--manifest", str(root_manifest1), "--json"],
+        capture_output=True,
+        text=True,
+        env=env_polluted,
+        check=False,
+    )
+    assert shebang_nonroot.returncode == 1
+    assert json.loads(shebang_nonroot.stdout.strip())["reason_code"] == "ROOT_REQUIRED"
+    assert not (inst_bin1.parent / "__pycache__").exists()
 
     # 2) Valid clean v1 installation from root-owned manifest in isolated `-IBS` process
     code1, res1 = _run_isolated_installer(
@@ -2412,6 +2422,10 @@ def test_linux_privileged_installer_toctou_isolation_staging_and_rollback(tmp_pa
     assert (prefix1 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
     assert (prefix1 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
     assert (sudoers_d1 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
+    if real_visudo.exists():
+        rb_vis = subprocess.run([str(real_visudo), "-cf", str(dest_sud1)], capture_output=True, text=True, check=False)
+        assert rb_vis.returncode == 0, rb_vis.stderr
+        assert (os.stat(dest_sud1).st_mode & 0o777) == 0o440
     assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
 
     # 3) Source substitution before read -> SOURCE_HASH_MISMATCH, existing v1 untouched
@@ -2542,6 +2556,10 @@ exec "{real_visudo}" "$@"
     assert (prefix1 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
     assert (prefix1 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
     assert (sudoers_d1 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
+    if real_visudo.exists():
+        rb_vis = subprocess.run([str(real_visudo), "-cf", str(dest_sud1)], capture_output=True, text=True, check=False)
+        assert rb_vis.returncode == 0, rb_vis.stderr
+        assert (os.stat(dest_sud1).st_mode & 0o777) == 0o440
 
     # 8) Fresh install mid-activation failure leaves ZERO partial helper artifacts behind
     call_counter.unlink(missing_ok=True)
@@ -2563,5 +2581,3306 @@ exec "{real_visudo}" "$@"
     assert (prefix2 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
     assert (sudoers_d2 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
 
+
+def test_cross_mount_rollback_resilience_and_metadata_preservation(tmp_path, monkeypatch):
+    """
+    Verify rollback behavior under simulated cross-mount (EXDEV), custom prior metadata preservation,
+    partial rollback failures (one target rollback failing must NOT skip rolling back the remaining
+    targets and must surface ROLLBACK_FAILED instead of silently suppressing), and complete temp cleanup.
+    """
+    import stat as stat_mod
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+
+    def _blobs_with_marker(marker: str) -> dict[str, bytes]:
+        return {
+            "deploy/bin/ametheus-cleanup-test-attachment": (
+                (backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment").read_bytes()
+                + f"\n# {marker}\n".encode("utf-8")
+            ),
+            "app/workers/__init__.py": (backend_root / "app" / "workers" / "__init__.py").read_bytes(),
+            "app/workers/attachment_scanner_worker.py": (
+                backend_root / "app" / "workers" / "attachment_scanner_worker.py"
+            ).read_bytes(),
+            "app/workers/attachment_cleanup_helper.py": (
+                (backend_root / "app" / "workers" / "attachment_cleanup_helper.py").read_bytes()
+                + f"\n# {marker}\n".encode("utf-8")
+            ),
+            "deploy/sudoers/ametheus-attachment-cleanup.sudoers": (
+                (backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers").read_bytes()
+                + f"# {marker}\n".encode("utf-8")
+            ),
+        }
+
+    orig_replace = os.replace
+
+    def _setup_install(sbx: Path) -> tuple[Path, Path, Path, Path, Path]:
+        monkeypatch.setattr(inst.os, "replace", orig_replace)
+        monkeypatch.setattr(inst, "_validate_sudoers_file", lambda _v, _s: None)
+        prefix = sbx / "usr_local"
+        sbin = prefix / "sbin"
+        lib = prefix / "lib"
+        sudoers_d = sbx / "sudoers_d"
+        for d in (sbx, prefix, sbin, lib, sudoers_d):
+            d.mkdir(parents=True, exist_ok=True)
+        (sbin / "unrelated-bin").write_text("#!/bin/sh\n", encoding="utf-8")
+        (sudoers_d / "99-keep").write_text("# keep\n", encoding="utf-8")
+
+        res1 = inst.install_from_verified_blobs(
+            _blobs_with_marker("v1-orig"),
+            install_prefix=prefix,
+            sudoers_dir=sudoers_d,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=sbx,
+            sudoers_stop_at=sbx,
+            visudo_bin=Path("/usr/sbin/visudo"),
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+        assert res1["status"] == "ok"
+        dest_bin = sbin / "ametheus-cleanup-test-attachment"
+        dest_lib = lib / "ametheus-cleanup"
+        dest_sud = sudoers_d / "ametheus-attachment-cleanup"
+        if os.name == "posix":
+            os.chmod(dest_bin, 0o750)
+            os.chmod(dest_sud, 0o440)
+        return prefix, sbin, lib, sudoers_d, dest_sud
+
+    # 1) Enforce same-directory os.replace (reject cross-directory moves just like separate filesystems EXDEV)
+    #    while post-activation visudo validation fails: rollback MUST still restore bin, lib, sudoers cleanly.
+    prefix_x, sbin_x, lib_x, sudoers_x, dest_sud_x = _setup_install(tmp_path / "sbx_exdev")
+    dest_bin_x = sbin_x / "ametheus-cleanup-test-attachment"
+
+    def _exdev_guarded_replace(src: str, dst: str) -> None:
+        src_p, dst_p = Path(src), Path(dst)
+        # Disallow cross-mount swaps except moving dest_lib <-> backup_lib under same filesystem check in sandbox:
+        # specifically forbid moving stage_work_dir files directly into sbin_x or sudoers_x!
+        if dst_p in (dest_bin_x, dest_sud_x) and ".ametheus-cleanup-stage." in str(src_p):
+            raise OSError(errno.EXDEV, "Simulated cross-device link")
+        orig_replace(src, dst)
+
+    def _fail_2nd_visudo_factory():
+        cnt = {"n": 0}
+
+        def _fake(_vbin: Path, _spath: Path) -> None:
+            cnt["n"] += 1
+            if cnt["n"] >= 2:
+                raise inst.InstallerSecurityError("SUDOERS_VALIDATION_FAILED", "post-activation invalid syntax")
+
+        return _fake
+
+    monkeypatch.setattr(inst.os, "replace", _exdev_guarded_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    with pytest.raises(inst.InstallerSecurityError) as exc_post:
+        inst.install_from_verified_blobs(
+            _blobs_with_marker("v2-broken-post"),
+            install_prefix=prefix_x,
+            sudoers_dir=sudoers_x,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=tmp_path / "sbx_exdev",
+            sudoers_stop_at=tmp_path / "sbx_exdev",
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+    assert exc_post.value.reason_code == "SUDOERS_VALIDATION_FAILED"
+    assert "v1-orig" in dest_bin_x.read_text(encoding="utf-8")
+    assert "v1-orig" in (lib_x / "ametheus-cleanup" / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "v1-orig" in dest_sud_x.read_text(encoding="utf-8")
+    if os.name == "posix":
+        assert stat_mod.S_IMODE(os.lstat(dest_bin_x).st_mode) == 0o750
+        assert stat_mod.S_IMODE(os.lstat(dest_sud_x).st_mode) == 0o440
+    assert not any(p.name.startswith(".ametheus-") for p in prefix_x.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-") for p in sudoers_x.iterdir())
+    assert (sbin_x / "unrelated-bin").exists()
+    assert (sudoers_x / "99-keep").exists()
+
+    # 2) Partial rollback failure: if sudoers rollback raises an error, bin and lib MUST STILL roll back
+    #    and ROLLBACK_FAILED must be raised (never silently swallowed), with zero leftover temp dotfiles.
+    prefix_p, sbin_p, lib_p, sudoers_p, dest_sud_p = _setup_install(tmp_path / "sbx_partial_rb")
+    dest_bin_p = sbin_p / "ametheus-cleanup-test-attachment"
+
+    def _fail_sudoers_rollback_replace(src: str, dst: str) -> None:
+        if Path(dst) == dest_sud_p and ".ametheus-sudoers-rb." in Path(src).name:
+            raise OSError(errno.EIO, "Simulated I/O failure restoring dest_sudoers")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(inst.os, "replace", _fail_sudoers_rollback_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    with pytest.raises(inst.InstallerSecurityError) as exc_rb_fail:
+        inst.install_from_verified_blobs(
+            _blobs_with_marker("v2-broken-post"),
+            install_prefix=prefix_p,
+            sudoers_dir=sudoers_p,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=tmp_path / "sbx_partial_rb",
+            sudoers_stop_at=tmp_path / "sbx_partial_rb",
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+    assert exc_rb_fail.value.reason_code == "ROLLBACK_FAILED"
+    assert "sudoers:" in exc_rb_fail.value.detail
+    assert "v1-orig" in dest_bin_p.read_text(encoding="utf-8")
+    assert "v1-orig" in (lib_p / "ametheus-cleanup" / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert not any(p.name.startswith(".ametheus-") for p in prefix_p.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-") for p in sudoers_p.iterdir())
+    # Preserved recovery copy of failed sudoers backup MUST survive in root-owned non-writable recovery location!
+    recovery_root_p = lib_p / "ametheus-cleanup-recovery"
+    assert recovery_root_p.is_dir()
+    preserved_sud_files = list(recovery_root_p.rglob("ametheus-attachment-cleanup.sudoers.backup"))
+    assert len(preserved_sud_files) == 1
+    assert "v1-orig" in preserved_sud_files[0].read_text(encoding="utf-8")
+    assert not list(recovery_root_p.rglob("ametheus-cleanup-test-attachment.backup"))
+    assert not list(recovery_root_p.rglob("ametheus-cleanup-backup"))
+    if os.name == "posix":
+        assert stat_mod.S_IMODE(os.lstat(recovery_root_p).st_mode) == 0o700
+        assert stat_mod.S_IMODE(os.lstat(preserved_sud_files[0]).st_mode) == 0o400
+
+
+def test_installer_backup_preservation_on_each_target_rollback_failure(tmp_path, monkeypatch):
+    """
+    Failure-injection tests proving that for EACH installer backup type (`backup_lib`,
+    `backup_bin`, `backup_sudoers`), when restoration fails OR post-restore verification fails:
+    - the unverified/failed backup survives in a root-owned non-writable recovery location
+      (never deleted by generic `finally` cleanup),
+    - if the recovery location itself cannot be used (e.g. symlink trap), the stage backup survives,
+    - unaffected targets still roll back cleanly and unrelated files remain untouched,
+    - the entrypoint process exits non-zero, and
+    - SIGINT / SIGTERM mid-activation triggers rollback + backup verification/preservation and exits non-zero.
+    """
+    import hashlib
+    import shutil
+    import signal
+    import stat as stat_mod
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+
+    def _build_release(src_dir: Path, *, marker: str) -> tuple[dict[str, bytes], Path, str]:
+        (src_dir / "deploy" / "bin").mkdir(parents=True, exist_ok=True)
+        (src_dir / "deploy" / "sudoers").mkdir(parents=True, exist_ok=True)
+        (src_dir / "deploy" / "manifests").mkdir(parents=True, exist_ok=True)
+        (src_dir / "app" / "workers").mkdir(parents=True, exist_ok=True)
+
+        src_bin = src_dir / "deploy" / "bin" / "ametheus-cleanup-test-attachment"
+        src_bin.write_bytes(
+            (backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment").read_bytes()
+            + f"\n# {marker}\n".encode("utf-8")
+        )
+        src_init = src_dir / "app" / "workers" / "__init__.py"
+        src_init.write_bytes((backend_root / "app" / "workers" / "__init__.py").read_bytes())
+        src_scan = src_dir / "app" / "workers" / "attachment_scanner_worker.py"
+        src_scan.write_bytes((backend_root / "app" / "workers" / "attachment_scanner_worker.py").read_bytes())
+        src_help = src_dir / "app" / "workers" / "attachment_cleanup_helper.py"
+        src_help.write_bytes(
+            (backend_root / "app" / "workers" / "attachment_cleanup_helper.py").read_bytes()
+            + f"\n# {marker}\n".encode("utf-8")
+        )
+        src_sud = src_dir / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
+        src_sud.write_bytes(
+            (backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers").read_bytes()
+            + f"# {marker}\n".encode("utf-8")
+        )
+        blobs = {
+            "deploy/bin/ametheus-cleanup-test-attachment": src_bin.read_bytes(),
+            "app/workers/__init__.py": src_init.read_bytes(),
+            "app/workers/attachment_scanner_worker.py": src_scan.read_bytes(),
+            "app/workers/attachment_cleanup_helper.py": src_help.read_bytes(),
+            "deploy/sudoers/ametheus-attachment-cleanup.sudoers": src_sud.read_bytes(),
+        }
+        hashes = {rel: hashlib.sha256(data).hexdigest() for rel, data in blobs.items()}
+        m_bytes = (json.dumps({"schema_version": 1, "files": hashes}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        m_path = src_dir / "deploy" / "manifests" / "cleanup-helper.sha256.json"
+        m_path.write_bytes(m_bytes)
+        return blobs, m_path, hashlib.sha256(m_bytes).hexdigest()
+
+    orig_replace = os.replace
+
+    def _setup_v1(case_name: str) -> tuple[Path, Path, Path, Path, Path, Path, Path]:
+        monkeypatch.setattr(inst.os, "replace", orig_replace)
+        monkeypatch.setattr(inst, "_validate_sudoers_file", lambda _v, _s: None)
+        sbx = tmp_path / case_name
+        prefix = sbx / "usr_local"
+        sbin = prefix / "sbin"
+        lib = prefix / "lib"
+        sudoers_d = sbx / "sudoers_d"
+        inst_bin = sbx / "root_sbin" / "ametheus-install-cleanup-helper"
+        for d in (sbx, sbx / "root_sbin", prefix, sbin, lib, sudoers_d):
+            d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(backend_root / "deploy" / "bin" / "ametheus-install-cleanup-helper", inst_bin)
+        if os.name == "posix":
+            os.chmod(inst_bin, 0o755)
+        (sbin / "unrelated-bin").write_text("#!/bin/sh\necho keep\n", encoding="utf-8")
+        (lib / "unrelated-pkg").mkdir()
+        (lib / "unrelated-pkg" / "data.txt").write_text("keep-lib", encoding="utf-8")
+        (sudoers_d / "99-keep").write_text("# keep-sud\n", encoding="utf-8")
+
+        v1_blobs, _, _ = _build_release(sbx / "src_v1", marker="v1-trusted")
+        res1 = inst.install_from_verified_blobs(
+            v1_blobs,
+            install_prefix=prefix,
+            sudoers_dir=sudoers_d,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=sbx,
+            sudoers_stop_at=sbx,
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+        assert res1["status"] == "ok"
+        return sbx, prefix, sbin, lib, sudoers_d, inst_bin, sbx
+
+    def _fail_2nd_visudo_factory():
+        cnt = {"n": 0}
+
+        def _fake(_vbin: Path, _spath: Path) -> None:
+            cnt["n"] += 1
+            if cnt["n"] >= 2:
+                raise inst.InstallerSecurityError("SUDOERS_VALIDATION_FAILED", "post-activation invalid syntax")
+
+        return _fake
+
+    def _assert_unrelated_untouched(sbin: Path, lib: Path, sudoers_d: Path) -> None:
+        assert (sbin / "unrelated-bin").read_text(encoding="utf-8") == "#!/bin/sh\necho keep\n"
+        assert (lib / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-lib"
+        assert (sudoers_d / "99-keep").read_text(encoding="utf-8") == "# keep-sud\n"
+
+    # 1a) Failed backup_lib restoration (`os.replace` raises EIO restoring dest_lib) via entrypoint -> exits non-zero
+    sbx_lib, pfx_lib, sbin_lib, lib_lib, sud_lib, ibin_lib, _ = _setup_v1("rb_fail_lib_eio")
+    _, m_v2_lib, sha_v2_lib = _build_release(sbx_lib / "src_v2", marker="v2-bad")
+    dest_lib_t1 = lib_lib / "ametheus-cleanup"
+
+    def _fail_lib_replace(src: str, dst: str) -> None:
+        if Path(dst) == dest_lib_t1 and ".ametheus-cleanup-stage." in str(Path(src)) and "rb" in Path(src).name:
+            raise OSError(errno.EIO, "Simulated I/O failure restoring dest_lib")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(inst.os, "replace", _fail_lib_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    code_lib, payload_lib = inst.run_installer_entrypoint(
+        [
+            "--source-dir",
+            str(sbx_lib / "src_v2"),
+            "--manifest",
+            str(m_v2_lib),
+            "--expected-manifest-sha256",
+            sha_v2_lib,
+            "--with-sudoers",
+            "--json",
+        ],
+        installer_path=ibin_lib,
+        install_prefix=pfx_lib,
+        sudoers_dir=sud_lib,
+        expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+        installer_stop_at=sbx_lib,
+        manifest_stop_at=sbx_lib,
+        prefix_stop_at=sbx_lib,
+        sudoers_stop_at=sbx_lib,
+        verify_visudo_binary=False,
+        enforce_posix=False,
+        modules_override={},
+    )
+    assert code_lib != 0
+    assert payload_lib["reason_code"] == "ROLLBACK_FAILED"
+    assert "lib:" in payload_lib["detail"]
+    rec_lib_root = lib_lib / "ametheus-cleanup-recovery"
+    assert rec_lib_root.is_dir()
+    kept_lib_backups = list(rec_lib_root.rglob("ametheus-cleanup-backup"))
+    assert len(kept_lib_backups) == 1
+    assert "v1-trusted" in (kept_lib_backups[0] / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "v1-trusted" in (sbin_lib / "ametheus-cleanup-test-attachment").read_text(encoding="utf-8")
+    assert "v1-trusted" in (sud_lib / "ametheus-attachment-cleanup").read_text(encoding="utf-8")
+    assert not list(rec_lib_root.rglob("ametheus-cleanup-test-attachment.backup"))
+    assert not list(rec_lib_root.rglob("ametheus-attachment-cleanup.sudoers.backup"))
+    assert not any(p.name.startswith(".ametheus-") for p in pfx_lib.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-") for p in sud_lib.iterdir())
+    _assert_unrelated_untouched(sbin_lib, lib_lib, sud_lib)
+
+    # 1b) backup_lib post-restore verification failure (corrupted file in dest_lib immediately after os.replace)
+    sbx_libv, pfx_libv, sbin_libv, lib_libv, sud_libv, ibin_libv, _ = _setup_v1("rb_fail_lib_verify")
+    v2_libv, _, _ = _build_release(sbx_libv / "src_v2", marker="v2-bad")
+    dest_lib_v = lib_libv / "ametheus-cleanup"
+
+    def _tamper_lib_after_replace(src: str, dst: str) -> None:
+        orig_replace(src, dst)
+        if Path(dst) == dest_lib_v and ".ametheus-cleanup-stage." in str(Path(src)) and "rb" in Path(src).name:
+            (dest_lib_v / "app" / "workers" / "attachment_cleanup_helper.py").write_text("# CORRUPT_AFTER_RESTORE\n", encoding="utf-8")
+
+    monkeypatch.setattr(inst.os, "replace", _tamper_lib_after_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    with pytest.raises(inst.InstallerSecurityError) as exc_libv:
+        inst.install_from_verified_blobs(
+            v2_libv,
+            install_prefix=pfx_libv,
+            sudoers_dir=sud_libv,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=sbx_libv,
+            sudoers_stop_at=sbx_libv,
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+    assert exc_libv.value.reason_code == "ROLLBACK_FAILED"
+    kept_libv = list((lib_libv / "ametheus-cleanup-recovery").rglob("ametheus-cleanup-backup"))
+    assert len(kept_libv) == 1
+    assert "v1-trusted" in (kept_libv[0] / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    _assert_unrelated_untouched(sbin_libv, lib_libv, sud_libv)
+
+    # 2a) Failed backup_bin restoration (`os.replace` raises EIO restoring dest_bin) via entrypoint -> exits non-zero
+    sbx_bin, pfx_bin, sbin_bin, lib_bin, sud_bin, ibin_bin, _ = _setup_v1("rb_fail_bin_eio")
+    _, m_v2_bin, sha_v2_bin = _build_release(sbx_bin / "src_v2", marker="v2-bad")
+    dest_bin_t2 = sbin_bin / "ametheus-cleanup-test-attachment"
+
+    def _fail_bin_replace(src: str, dst: str) -> None:
+        if Path(dst) == dest_bin_t2 and ".ametheus-cleanup-bin-rb." in Path(src).name:
+            raise OSError(errno.EIO, "Simulated I/O failure restoring dest_bin")
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(inst.os, "replace", _fail_bin_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    code_bin, payload_bin = inst.run_installer_entrypoint(
+        [
+            "--source-dir",
+            str(sbx_bin / "src_v2"),
+            "--manifest",
+            str(m_v2_bin),
+            "--expected-manifest-sha256",
+            sha_v2_bin,
+            "--with-sudoers",
+            "--json",
+        ],
+        installer_path=ibin_bin,
+        install_prefix=pfx_bin,
+        sudoers_dir=sud_bin,
+        expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+        installer_stop_at=sbx_bin,
+        manifest_stop_at=sbx_bin,
+        prefix_stop_at=sbx_bin,
+        sudoers_stop_at=sbx_bin,
+        verify_visudo_binary=False,
+        enforce_posix=False,
+        modules_override={},
+    )
+    assert code_bin != 0
+    assert payload_bin["reason_code"] == "ROLLBACK_FAILED"
+    assert "bin:" in payload_bin["detail"]
+    rec_bin_root = lib_bin / "ametheus-cleanup-recovery"
+    kept_bin_backups = list(rec_bin_root.rglob("ametheus-cleanup-test-attachment.backup"))
+    assert len(kept_bin_backups) == 1
+    assert "v1-trusted" in kept_bin_backups[0].read_text(encoding="utf-8")
+    assert "v1-trusted" in (lib_bin / "ametheus-cleanup" / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "v1-trusted" in (sud_bin / "ametheus-attachment-cleanup").read_text(encoding="utf-8")
+    assert not list(rec_bin_root.rglob("ametheus-cleanup-backup"))
+    assert not list(rec_bin_root.rglob("ametheus-attachment-cleanup.sudoers.backup"))
+    assert not any(p.name.startswith(".ametheus-") for p in pfx_bin.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-") for p in sud_bin.iterdir())
+    _assert_unrelated_untouched(sbin_bin, lib_bin, sud_bin)
+
+    # 2b) backup_bin post-restore verification failure (dest_bin tampered right after os.replace)
+    sbx_binv, pfx_binv, sbin_binv, lib_binv, sud_binv, _, _ = _setup_v1("rb_fail_bin_verify")
+    v2_binv, _, _ = _build_release(sbx_binv / "src_v2", marker="v2-bad")
+    dest_bin_v = sbin_binv / "ametheus-cleanup-test-attachment"
+
+    def _tamper_bin_after_replace(src: str, dst: str) -> None:
+        orig_replace(src, dst)
+        if Path(dst) == dest_bin_v and ".ametheus-cleanup-bin-rb." in Path(src).name:
+            dest_bin_v.write_text("#!/bin/sh\necho tampered\n", encoding="utf-8")
+
+    monkeypatch.setattr(inst.os, "replace", _tamper_bin_after_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    with pytest.raises(inst.InstallerSecurityError) as exc_binv:
+        inst.install_from_verified_blobs(
+            v2_binv,
+            install_prefix=pfx_binv,
+            sudoers_dir=sud_binv,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=sbx_binv,
+            sudoers_stop_at=sbx_binv,
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+    assert exc_binv.value.reason_code == "ROLLBACK_FAILED"
+    kept_binv = list((lib_binv / "ametheus-cleanup-recovery").rglob("ametheus-cleanup-test-attachment.backup"))
+    assert len(kept_binv) == 1
+    assert "v1-trusted" in kept_binv[0].read_text(encoding="utf-8")
+    _assert_unrelated_untouched(sbin_binv, lib_binv, sud_binv)
+
+    # 3) backup_sudoers post-restore verification failure via entrypoint -> exits non-zero, backup preserved
+    sbx_sudv, pfx_sudv, sbin_sudv, lib_sudv, sud_sudv, ibin_sudv, _ = _setup_v1("rb_fail_sud_verify")
+    _, m_v2_sudv, sha_v2_sudv = _build_release(sbx_sudv / "src_v2", marker="v2-bad")
+    dest_sud_v = sud_sudv / "ametheus-attachment-cleanup"
+
+    def _tamper_sud_after_replace(src: str, dst: str) -> None:
+        orig_replace(src, dst)
+        if Path(dst) == dest_sud_v and ".ametheus-sudoers-rb." in Path(src).name:
+            dest_sud_v.write_text("# CORRUPT_SUDOERS\n", encoding="utf-8")
+
+    monkeypatch.setattr(inst.os, "replace", _tamper_sud_after_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+    code_sudv, payload_sudv = inst.run_installer_entrypoint(
+        [
+            "--source-dir",
+            str(sbx_sudv / "src_v2"),
+            "--manifest",
+            str(m_v2_sudv),
+            "--expected-manifest-sha256",
+            sha_v2_sudv,
+            "--with-sudoers",
+            "--json",
+        ],
+        installer_path=ibin_sudv,
+        install_prefix=pfx_sudv,
+        sudoers_dir=sud_sudv,
+        expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+        installer_stop_at=sbx_sudv,
+        manifest_stop_at=sbx_sudv,
+        prefix_stop_at=sbx_sudv,
+        sudoers_stop_at=sbx_sudv,
+        verify_visudo_binary=False,
+        enforce_posix=False,
+        modules_override={},
+    )
+    assert code_sudv != 0
+    assert payload_sudv["reason_code"] == "ROLLBACK_FAILED"
+    kept_sudv = list((lib_sudv / "ametheus-cleanup-recovery").rglob("ametheus-attachment-cleanup.sudoers.backup"))
+    assert len(kept_sudv) == 1
+    assert "v1-trusted" in kept_sudv[0].read_text(encoding="utf-8")
+    assert "v1-trusted" in (sbin_sudv / "ametheus-cleanup-test-attachment").read_text(encoding="utf-8")
+    assert "v1-trusted" in (lib_sudv / "ametheus-cleanup" / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    _assert_unrelated_untouched(sbin_sudv, lib_sudv, sud_sudv)
+
+    # 4) If recovery_dir itself is untrusted (e.g. symlink trap on POSIX), stage backup MUST NOT be deleted by `finally`!
+    if os.name == "posix":
+        sbx_rec, pfx_rec, sbin_rec, lib_rec, sud_rec, _, _ = _setup_v1("rb_fail_rec_symlink")
+        v2_rec, _, _ = _build_release(sbx_rec / "src_v2", marker="v2-bad")
+        decoy_rec = sbx_rec / "decoy_rec"
+        decoy_rec.mkdir()
+        os.symlink(decoy_rec, lib_rec / "ametheus-cleanup-recovery")
+        dest_bin_r = sbin_rec / "ametheus-cleanup-test-attachment"
+
+        def _fail_bin_r(src: str, dst: str) -> None:
+            if Path(dst) == dest_bin_r and ".ametheus-cleanup-bin-rb." in Path(src).name:
+                raise OSError(errno.EIO, "Simulated bin restore failure")
+            orig_replace(src, dst)
+
+        monkeypatch.setattr(inst.os, "replace", _fail_bin_r)
+        monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo_factory())
+        with pytest.raises(inst.InstallerSecurityError) as exc_rec:
+            inst.install_from_verified_blobs(
+                v2_rec,
+                install_prefix=pfx_rec,
+                sudoers_dir=sud_rec,
+                include_sudoers=True,
+                expected_owner_uid=os.getuid(),
+                prefix_stop_at=sbx_rec,
+                sudoers_stop_at=sbx_rec,
+                verify_visudo_binary=False,
+                enforce_posix=False,
+            )
+        assert exc_rec.value.reason_code == "ROLLBACK_FAILED"
+        assert not list(decoy_rec.iterdir())
+        surviving_stage_bks = list(lib_rec.rglob("ametheus-cleanup-test-attachment.backup"))
+        assert len(surviving_stage_bks) == 1
+        assert "v1-trusted" in surviving_stage_bks[0].read_text(encoding="utf-8")
+        assert stat_mod.S_IMODE(os.lstat(surviving_stage_bks[0].parent).st_mode) == 0o700
+        assert stat_mod.S_IMODE(os.lstat(surviving_stage_bks[0]).st_mode) == 0o400
+        _assert_unrelated_untouched(sbin_rec, lib_rec, sud_rec)
+
+    # 5) SIGINT (and SIGTERM on POSIX) mid-activation inside installer rolls back cleanly & exits non-zero
+    sigs_to_test = [signal.SIGINT] + ([signal.SIGTERM] if os.name == "posix" else [])
+    for sig in sigs_to_test:
+        sbx_sig, pfx_sig, sbin_sig, lib_sig, sud_sig, ibin_sig, _ = _setup_v1(f"sig_{sig.name}")
+        _, m_v2_sig, sha_v2_sig = _build_release(sbx_sig / "src_v2", marker="v2-sig")
+        dest_sud_s = sud_sig / "ametheus-attachment-cleanup"
+
+        def _raise_sig_on_sud_validate(_vbin: Path, spath: Path, *, _sig=sig) -> None:
+            if spath == dest_sud_s:
+                signal.raise_signal(_sig)
+
+        monkeypatch.setattr(inst, "_validate_sudoers_file", _raise_sig_on_sud_validate)
+        code_sig, payload_sig = inst.run_installer_entrypoint(
+            [
+                "--source-dir",
+                str(sbx_sig / "src_v2"),
+                "--manifest",
+                str(m_v2_sig),
+                "--expected-manifest-sha256",
+                sha_v2_sig,
+                "--with-sudoers",
+                "--json",
+            ],
+            installer_path=ibin_sig,
+            install_prefix=pfx_sig,
+            sudoers_dir=sud_sig,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            installer_stop_at=sbx_sig,
+            manifest_stop_at=sbx_sig,
+            prefix_stop_at=sbx_sig,
+            sudoers_stop_at=sbx_sig,
+            verify_visudo_binary=False,
+            enforce_posix=False,
+            modules_override={},
+        )
+        assert code_sig == 128 + int(sig)
+        assert payload_sig["ok"] is False
+        assert "v1-trusted" in (sbin_sig / "ametheus-cleanup-test-attachment").read_text(encoding="utf-8")
+        assert "v1-trusted" in (lib_sig / "ametheus-cleanup" / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+        assert "v1-trusted" in (sud_sig / "ametheus-attachment-cleanup").read_text(encoding="utf-8")
+        assert not any(p.name.startswith(".ametheus-") for p in pfx_sig.rglob("*"))
+        assert not any(p.name.startswith(".ametheus-") for p in sud_sig.iterdir())
+        _assert_unrelated_untouched(sbin_sig, lib_sig, sud_sig)
+
+    # 6) Signal interruption combined with failed bin restoration STILL preserves backup_bin in recovery!
+    sbx_sb, pfx_sb, sbin_sb, lib_sb, sud_sb, ibin_sb, _ = _setup_v1("sig_plus_fail_bin")
+    _, m_v2_sb, sha_v2_sb = _build_release(sbx_sb / "src_v2", marker="v2-sig-fail")
+    dest_sud_sb = sud_sb / "ametheus-attachment-cleanup"
+    dest_bin_sb = sbin_sb / "ametheus-cleanup-test-attachment"
+
+    def _sig_on_sud_and_fail_bin_replace(src: str, dst: str) -> None:
+        if Path(dst) == dest_bin_sb and ".ametheus-cleanup-bin-rb." in Path(src).name:
+            raise OSError(errno.EIO, "Simulated I/O error on bin restore after signal")
+        orig_replace(src, dst)
+
+    def _raise_int_on_sud(_vbin: Path, spath: Path) -> None:
+        if spath == dest_sud_sb:
+            signal.raise_signal(signal.SIGINT)
+
+    monkeypatch.setattr(inst.os, "replace", _sig_on_sud_and_fail_bin_replace)
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _raise_int_on_sud)
+    code_sb, payload_sb = inst.run_installer_entrypoint(
+        [
+            "--source-dir",
+            str(sbx_sb / "src_v2"),
+            "--manifest",
+            str(m_v2_sb),
+            "--expected-manifest-sha256",
+            sha_v2_sb,
+            "--with-sudoers",
+            "--json",
+        ],
+        installer_path=ibin_sb,
+        install_prefix=pfx_sb,
+        sudoers_dir=sud_sb,
+        expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+        installer_stop_at=sbx_sb,
+        manifest_stop_at=sbx_sb,
+        prefix_stop_at=sbx_sb,
+        sudoers_stop_at=sbx_sb,
+        verify_visudo_binary=False,
+        enforce_posix=False,
+        modules_override={},
+    )
+    assert code_sb != 0
+    assert payload_sb["reason_code"] == "ROLLBACK_FAILED"
+    kept_sb = list((lib_sb / "ametheus-cleanup-recovery").rglob("ametheus-cleanup-test-attachment.backup"))
+    assert len(kept_sb) == 1
+    assert "v1-trusted" in kept_sb[0].read_text(encoding="utf-8")
+    _assert_unrelated_untouched(sbin_sb, lib_sb, sud_sb)
+
+
+_LINUX_BOOTSTRAP_SCRIPT_TEMPLATE = r'''
+set -euo pipefail
+umask 077
+
+REPO_DIR="$1"
+DEST_SBIN="$2"
+ETC_DIR="$3"
+EXPECTED_UID="$4"
+EXPECTED_GID="$5"
+CHAIN_STOP_AT="$6"
+EXPECTED_INST_SHA256="$7"
+EXPECTED_MAN_SHA256="$8"
+FAIL_AT="${9:-none}"
+PAUSE_AT="${10:-none}"
+PAUSE_READY_FILE="${11:-}"
+CLEANUP_TRACE_FILE="${12:-}"
+
+DEST_INST="${DEST_SBIN}/ametheus-install-cleanup-helper"
+DEST_MAN="${ETC_DIR}/cleanup-helper.manifest.json"
+SRC_INST="${REPO_DIR}/deploy/bin/ametheus-install-cleanup-helper"
+SRC_MAN="${REPO_DIR}/deploy/manifests/cleanup-helper.sha256.json"
+RECOVERY_DIR="${ETC_DIR}/ametheus-recovery"
+RECOVERY_INCIDENT_DIR=""
+
+STAGE_BIN=""
+STAGE_MAN=""
+BK_INST=""
+BK_MAN=""
+HAD_OLD_INST=0
+OLD_INST_SHA256=""
+OLD_INST_MODE=""
+OLD_INST_UID=""
+OLD_INST_GID=""
+HAD_OLD_MAN=0
+OLD_MAN_SHA256=""
+OLD_MAN_MODE=""
+OLD_MAN_UID=""
+OLD_MAN_GID=""
+INST_ACTIVATED=0
+MAN_ACTIVATED=0
+BOOTSTRAP_COMMITTED=0
+CLEANUP_DONE=0
+SIGNAL_RC=0
+FINAL_RC=0
+BG_WAIT_PID=""
+
+_maybe_pause_for_signal() {
+  local point="$1"
+  if [[ "${PAUSE_AT}" == "${point}" && -n "${PAUSE_READY_FILE}" ]]; then
+    sleep 30 </dev/null >/dev/null 2>&1 &
+    BG_WAIT_PID=$!
+    printf '%s\n' "${point}" > "${PAUSE_READY_FILE}.tmp"
+    mv -f "${PAUSE_READY_FILE}.tmp" "${PAUSE_READY_FILE}"
+    wait "${BG_WAIT_PID}" || true
+    BG_WAIT_PID=""
+  fi
+}
+
+verify_dir_chain() {
+  /usr/bin/python3 -IBS - "$1" "$2" "$3" <<'PY_VDIR'
+import os, stat, sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+exp_uid = int(sys.argv[2])
+stop_at = Path(sys.argv[3])
+
+chain = []
+cur = target
+while True:
+    chain.append(cur)
+    if cur == stop_at or cur.parent == cur:
+        break
+    cur = cur.parent
+chain.reverse()
+for node in chain:
+    st = os.lstat(str(node))
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"symlink rejected: {node}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise RuntimeError(f"not directory: {node}")
+    if int(st.st_uid) != exp_uid or (st.st_mode & 0o022) != 0:
+        raise RuntimeError(f"untrusted dir owner/mode on {node}")
+PY_VDIR
+}
+
+verify_single_target() {
+  /usr/bin/python3 -IBS - "$1" "$2" "$3" "$4" "$5" "$6" <<'PY_VSINGLE'
+import hashlib, hmac, os, stat, sys
+from pathlib import Path
+
+target = Path(sys.argv[1])
+exp_uid = int(sys.argv[2])
+exp_gid = int(sys.argv[3])
+stop_at = Path(sys.argv[4])
+exp_mode = int(sys.argv[5], 8)
+exp_sha = sys.argv[6]
+
+chain = []
+cur = target
+while True:
+    chain.append(cur)
+    if cur == stop_at or cur.parent == cur:
+        break
+    cur = cur.parent
+chain.reverse()
+
+for idx, node in enumerate(chain):
+    st = os.lstat(str(node))
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"symlink rejected: {node}")
+    if int(st.st_uid) != exp_uid:
+        raise RuntimeError(f"owner mismatch on {node}: {st.st_uid}")
+    if idx < len(chain) - 1:
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0:
+            raise RuntimeError(f"dir mode/type invalid on {node}")
+    else:
+        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != exp_mode:
+            raise RuntimeError(f"target meta invalid on {node}")
+        if exp_gid >= 0 and int(st.st_gid) != exp_gid:
+            raise RuntimeError(f"target gid invalid on {node}")
+
+ffd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    st_f = os.fstat(ffd)
+    if not stat.S_ISREG(st_f.st_mode) or stat.S_IMODE(st_f.st_mode) != exp_mode:
+        raise RuntimeError("fd meta mismatch")
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(ffd, 65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    if not hmac.compare_digest(h.hexdigest(), exp_sha):
+        raise RuntimeError(f"live hash mismatch on {target}")
+finally:
+    os.close(ffd)
+PY_VSINGLE
+}
+
+capture_live_backup() {
+  /usr/bin/python3 -IBS - "$1" "$2" "$3" "$4" "$5" <<'PY_CAPTURE'
+import hashlib, hmac, os, stat, sys, tempfile
+from pathlib import Path
+
+target = Path(sys.argv[1])
+bk_dir = Path(sys.argv[2])
+bk_prefix = sys.argv[3]
+exp_uid = int(sys.argv[4])
+stop_at = Path(sys.argv[5])
+
+if not os.path.lexists(str(target)):
+    print("NONE")
+    sys.exit(0)
+
+chain = []
+cur = target
+while True:
+    chain.append(cur)
+    if cur == stop_at or cur.parent == cur:
+        break
+    cur = cur.parent
+chain.reverse()
+for idx, node in enumerate(chain):
+    st = os.lstat(str(node))
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(f"symlink rejected: {node}")
+    if int(st.st_uid) != exp_uid:
+        raise RuntimeError(f"owner mismatch on {node}")
+    if idx < len(chain) - 1:
+        if not stat.S_ISDIR(st.st_mode) or (st.st_mode & 0o022) != 0:
+            raise RuntimeError(f"untrusted dir mode on {node}")
+    else:
+        if not stat.S_ISREG(st.st_mode) or (st.st_mode & 0o022) != 0:
+            raise RuntimeError(f"untrusted target mode/type on {node}")
+
+ffd = os.open(str(target), os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    st_f = os.fstat(ffd)
+    if not stat.S_ISREG(st_f.st_mode):
+        raise RuntimeError(f"not regular file: {target}")
+    chunks = []
+    tot = 0
+    while True:
+        b = os.read(ffd, 65536)
+        if not b:
+            break
+        tot += len(b)
+        if tot > 4 * 1024 * 1024:
+            raise RuntimeError("backup source oversized")
+        chunks.append(b)
+    data = b"".join(chunks)
+finally:
+    os.close(ffd)
+
+sha = hashlib.sha256(data).hexdigest()
+mode = stat.S_IMODE(st_f.st_mode)
+uid = int(st_f.st_uid)
+gid = int(st_f.st_gid)
+
+wfd, bk_str = tempfile.mkstemp(prefix=bk_prefix, dir=str(bk_dir))
+bk_path = Path(bk_str)
+try:
+    mv = memoryview(data)
+    while mv:
+        w = os.write(wfd, mv)
+        mv = mv[w:]
+    if os.geteuid() == 0:
+        os.fchown(wfd, exp_uid, gid)
+    os.fchmod(wfd, 0o400)
+    os.fsync(wfd)
+except Exception:
+    try:
+        os.close(wfd)
+    except OSError:
+        pass
+    try:
+        bk_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise
+os.close(wfd)
+
+vfd = os.open(str(bk_path), os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    vh = hashlib.sha256()
+    while True:
+        b = os.read(vfd, 65536)
+        if not b:
+            break
+        vh.update(b)
+    if not hmac.compare_digest(vh.hexdigest(), sha):
+        raise RuntimeError("backup verification mismatch")
+finally:
+    os.close(vfd)
+
+dfd = os.open(str(bk_dir), os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+
+print(f"OK|{sha}|{mode:04o}|{uid}|{gid}|{bk_path}")
+PY_CAPTURE
+}
+
+_stage_restore_tmp() {
+  /usr/bin/python3 -IBS - "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY_STAGE_RB'
+import hashlib, hmac, os, stat, sys, tempfile
+from pathlib import Path
+
+bk_path = Path(sys.argv[1])
+exp_sha = sys.argv[2]
+exp_mode = int(sys.argv[3], 8)
+exp_uid = int(sys.argv[4])
+exp_gid = int(sys.argv[5])
+stage_dir = Path(sys.argv[6])
+stage_prefix = sys.argv[7]
+
+rfd = os.open(str(bk_path), os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    st_r = os.fstat(rfd)
+    if not stat.S_ISREG(st_r.st_mode):
+        raise RuntimeError("backup is not a regular file")
+    chunks = []
+    while True:
+        b = os.read(rfd, 65536)
+        if not b:
+            break
+        chunks.append(b)
+    data = b"".join(chunks)
+finally:
+    os.close(rfd)
+
+if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), exp_sha):
+    raise RuntimeError("backup SHA-256 integrity mismatch")
+
+wfd, tmp_str = tempfile.mkstemp(prefix=stage_prefix, dir=str(stage_dir))
+tmp_path = Path(tmp_str)
+try:
+    mv = memoryview(data)
+    while mv:
+        w = os.write(wfd, mv)
+        mv = mv[w:]
+    if os.geteuid() == 0:
+        os.fchown(wfd, exp_uid, exp_gid)
+    os.fchmod(wfd, exp_mode)
+    os.fsync(wfd)
+except Exception:
+    try:
+        os.close(wfd)
+    except OSError:
+        pass
+    try:
+        tmp_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise
+os.close(wfd)
+print(str(tmp_path))
+PY_STAGE_RB
+}
+
+_atomic_replace_restore() {
+  local src_path="$1"
+  local dst_path="$2"
+  local restore_kind="$3"
+
+  if [[ "${FAIL_AT}" == "restore_both_fail" ]]; then
+    return 1
+  fi
+  if [[ "${restore_kind}" == "restore_inst" && "${FAIL_AT}" == "restore_inst_fail" ]]; then
+    return 1
+  fi
+  if [[ "${restore_kind}" == "restore_man" && "${FAIL_AT}" == "restore_man_fail" ]]; then
+    return 1
+  fi
+
+  if ! mv -Tf "${src_path}" "${dst_path}"; then
+    return 1
+  fi
+  /usr/bin/python3 -IBS - "$(dirname "${dst_path}")" <<'PY_FSYNC_DIR' || return 1
+import os, sys
+dfd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+try:
+    os.fsync(dfd)
+finally:
+    os.close(dfd)
+PY_FSYNC_DIR
+}
+
+stage_and_restore_from_backup() {
+  local bk_path="$1"
+  local dest_path="$2"
+  local exp_sha="$3"
+  local exp_mode="$4"
+  local exp_uid="$5"
+  local exp_gid="$6"
+  local stage_dir="$7"
+  local stage_prefix="$8"
+  local restore_kind="$9"
+
+  local rb_tmp=""
+  if ! rb_tmp="$(_stage_restore_tmp "${bk_path}" "${exp_sha}" "${exp_mode}" "${exp_uid}" "${exp_gid}" "${stage_dir}" "${stage_prefix}")"; then
+    return 1
+  fi
+  if ! _atomic_replace_restore "${rb_tmp}" "${dest_path}" "${restore_kind}"; then
+    rm -f "${rb_tmp}" 2>/dev/null || true
+    return 1
+  fi
+  if [[ "${restore_kind}" == "restore_inst" && "${FAIL_AT}" == "restore_verify_inst_fail" ]]; then
+    printf '#!/bin/sh\necho CORRUPT_AFTER_RESTORE\n' > "${dest_path}" 2>/dev/null || true
+  elif [[ "${restore_kind}" == "restore_man" && "${FAIL_AT}" == "restore_verify_man_fail" ]]; then
+    printf '{"corrupt":true}\n' > "${dest_path}" 2>/dev/null || true
+  fi
+  if ! verify_single_target "${dest_path}" "${exp_uid}" "${exp_gid}" "${CHAIN_STOP_AT}" "${exp_mode}" "${exp_sha}"; then
+    return 1
+  fi
+  return 0
+}
+
+preserve_backup_to_recovery() {
+  local bk_path="$1"
+  local rec_filename="$2"
+  local exp_sha="$3"
+  local rec_out=""
+
+  if ! rec_out="$(/usr/bin/python3 -IBS - "${bk_path}" "${RECOVERY_DIR}" "${RECOVERY_INCIDENT_DIR}" "${rec_filename}" "${exp_sha}" "${EXPECTED_UID}" "${EXPECTED_GID}" "${CHAIN_STOP_AT}" <<'PY_PRESERVE'
+import hashlib, hmac, os, secrets, stat, sys
+from pathlib import Path
+
+bk_path = Path(sys.argv[1])
+rec_root = Path(sys.argv[2])
+existing_incident = sys.argv[3]
+rec_filename = sys.argv[4]
+exp_sha = sys.argv[5]
+exp_uid = int(sys.argv[6])
+exp_gid = int(sys.argv[7])
+stop_at = Path(sys.argv[8])
+
+if not rec_filename or "/" in rec_filename or "\\" in rec_filename or rec_filename in (".", ".."):
+    raise RuntimeError(f"invalid recovery filename: {rec_filename!r}")
+if ".." in stop_at.parts or ".." in rec_root.parts or not stop_at.is_absolute() or not rec_root.is_absolute():
+    raise RuntimeError("stop_at and recovery root must be canonical absolute paths")
+
+dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+file_ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+file_wr_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+
+def _same_inode(fd: int, path: Path) -> bool:
+    st_fd = os.fstat(fd)
+    st_p = os.lstat(str(path))
+    return (st_fd.st_dev, st_fd.st_ino) == (st_p.st_dev, st_p.st_ino) and not stat.S_ISLNK(st_p.st_mode)
+
+def _open_verified_dir_chain(target_dir: Path, *, check_gid_and_strict_mode_last: bool) -> int:
+    try:
+        rel = target_dir.relative_to(stop_at)
+    except ValueError as exc:
+        raise RuntimeError(f"recovery boundary path {target_dir} is outside {stop_at}") from exc
+    cur_fd = os.open(str(stop_at), dir_flags)
+    cur_path = stop_at
+    try:
+        st_top = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st_top.st_mode) or not _same_inode(cur_fd, cur_path):
+            raise RuntimeError(f"symlink or substitution rejected at {cur_path}")
+        if int(st_top.st_uid) != exp_uid or (st_top.st_mode & 0o022) != 0:
+            raise RuntimeError(f"untrusted owner/mode on recovery boundary: {cur_path}")
+        parts = rel.parts
+        for idx, part in enumerate(parts):
+            nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            cur_path = cur_path / part
+            st_n = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st_n.st_mode) or not _same_inode(cur_fd, cur_path):
+                raise RuntimeError(f"symlink or substitution rejected at {cur_path}")
+            is_last = idx == len(parts) - 1
+            if is_last and check_gid_and_strict_mode_last:
+                if int(st_n.st_uid) != exp_uid or int(st_n.st_gid) != exp_gid or (stat.S_IMODE(st_n.st_mode) & 0o077) != 0:
+                    raise RuntimeError(f"untrusted owner/gid/mode on recovery directory: {cur_path}")
+            else:
+                if int(st_n.st_uid) != exp_uid or (st_n.st_mode & 0o022) != 0:
+                    raise RuntimeError(f"untrusted owner/mode on recovery boundary: {cur_path}")
+        return cur_fd
+    except Exception:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+def _open_or_create_recovery_root() -> int:
+    if rec_root == stop_at:
+        raise RuntimeError("recovery directory cannot equal ancestor stop boundary")
+    parent_fd = _open_verified_dir_chain(rec_root.parent, check_gid_and_strict_mode_last=False)
+    created = False
+    rec_fd = -1
+    try:
+        try:
+            rec_fd = os.open(rec_root.name, dir_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            os.mkdir(rec_root.name, 0o700, dir_fd=parent_fd)
+            created = True
+            rec_fd = os.open(rec_root.name, dir_flags, dir_fd=parent_fd)
+        if created:
+            if hasattr(os, "fchown") and os.geteuid() == 0:
+                os.fchown(rec_fd, exp_uid, exp_gid)
+            if hasattr(os, "fchmod"):
+                os.fchmod(rec_fd, 0o700)
+        st_rec = os.fstat(rec_fd)
+        if not stat.S_ISDIR(st_rec.st_mode) or not _same_inode(rec_fd, rec_root):
+            raise RuntimeError(f"symlink or substitution rejected on recovery dir: {rec_root}")
+        if int(st_rec.st_uid) != exp_uid or int(st_rec.st_gid) != exp_gid:
+            raise RuntimeError(f"untrusted owner/gid on recovery dir: {rec_root}")
+        if (stat.S_IMODE(st_rec.st_mode) & 0o077) != 0:
+            raise RuntimeError(f"recovery dir permissions too broad: {oct(stat.S_IMODE(st_rec.st_mode))}")
+        return rec_fd
+    except Exception:
+        if rec_fd >= 0:
+            try:
+                os.close(rec_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(parent_fd)
+
+def _open_descendant_incident_dir(rec_fd: int, inc_path: Path) -> int:
+    if not inc_path.is_absolute() or ".." in inc_path.parts:
+        raise RuntimeError(f"invalid recovery incident dir: {inc_path}")
+    try:
+        inc_rel = inc_path.relative_to(rec_root)
+    except ValueError as exc:
+        raise RuntimeError(f"existing incident dir {inc_path} must be a descendant of {rec_root}") from exc
+    if not inc_rel.parts:
+        raise RuntimeError(f"existing incident dir {inc_path} cannot equal recovery root {rec_root}")
+
+    cur_fd = os.dup(rec_fd)
+    cur_path = rec_root
+    try:
+        for part in inc_rel.parts:
+            nxt_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            cur_path = cur_path / part
+            st_sub = os.fstat(cur_fd)
+            if not stat.S_ISDIR(st_sub.st_mode) or not _same_inode(cur_fd, cur_path):
+                raise RuntimeError(f"symlink or substitution rejected in incident path: {cur_path}")
+            if int(st_sub.st_uid) != exp_uid or int(st_sub.st_gid) != exp_gid:
+                raise RuntimeError(f"untrusted owner/gid on incident dir: {cur_path}")
+            if (stat.S_IMODE(st_sub.st_mode) & 0o077) != 0:
+                raise RuntimeError(f"incident dir permissions too broad: {cur_path}")
+        return cur_fd
+    except Exception:
+        try:
+            os.close(cur_fd)
+        except OSError:
+            pass
+        raise
+
+rec_fd = _open_or_create_recovery_root()
+inc_fd = -1
+try:
+    if existing_incident:
+        inc_dir = Path(existing_incident)
+        inc_fd = _open_descendant_incident_dir(rec_fd, inc_dir)
+    else:
+        for _ in range(16):
+            cand_name = f"rollback-{secrets.token_hex(6)}"
+            try:
+                os.mkdir(cand_name, 0o700, dir_fd=rec_fd)
+                inc_dir = rec_root / cand_name
+                inc_fd = os.open(cand_name, dir_flags, dir_fd=rec_fd)
+                break
+            except FileExistsError:
+                continue
+        if inc_fd < 0:
+            raise RuntimeError("failed to allocate unique incident dir")
+        if hasattr(os, "fchown") and os.geteuid() == 0:
+            os.fchown(inc_fd, exp_uid, exp_gid)
+        if hasattr(os, "fchmod"):
+            os.fchmod(inc_fd, 0o700)
+        st_inc = os.fstat(inc_fd)
+        if (
+            not stat.S_ISDIR(st_inc.st_mode)
+            or not _same_inode(inc_fd, inc_dir)
+            or int(st_inc.st_uid) != exp_uid
+            or int(st_inc.st_gid) != exp_gid
+            or (stat.S_IMODE(st_inc.st_mode) & 0o077) != 0
+        ):
+            raise RuntimeError("new incident dir metadata verification failed")
+
+    rfd = os.open(str(bk_path), file_ro_flags)
+    try:
+        st_r = os.fstat(rfd)
+        if not stat.S_ISREG(st_r.st_mode):
+            raise RuntimeError("backup is not regular file")
+        chunks = []
+        while True:
+            b = os.read(rfd, 65536)
+            if not b:
+                break
+            chunks.append(b)
+        data = b"".join(chunks)
+    finally:
+        os.close(rfd)
+
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if exp_sha and not hmac.compare_digest(actual_sha, exp_sha):
+        raise RuntimeError("backup SHA-256 mismatch during preservation")
+
+    dst_path = inc_dir / rec_filename
+    wfd = os.open(rec_filename, file_wr_flags, 0o400, dir_fd=inc_fd)
+    try:
+        mv = memoryview(data)
+        while mv:
+            w = os.write(wfd, mv)
+            mv = mv[w:]
+        if hasattr(os, "fchown") and os.geteuid() == 0:
+            os.fchown(wfd, exp_uid, exp_gid)
+        if hasattr(os, "fchmod"):
+            os.fchmod(wfd, 0o400)
+        os.fsync(wfd)
+        st_w = os.fstat(wfd)
+        w_dev_ino = (st_w.st_dev, st_w.st_ino)
+    except Exception:
+        try:
+            os.close(wfd)
+        except OSError:
+            pass
+        try:
+            os.unlink(rec_filename, dir_fd=inc_fd)
+        except OSError:
+            pass
+        raise
+    os.close(wfd)
+
+    vfd = os.open(rec_filename, file_ro_flags, dir_fd=inc_fd)
+    try:
+        st_v = os.fstat(vfd)
+        st_vl = os.lstat(str(dst_path))
+        if (
+            not stat.S_ISREG(st_v.st_mode)
+            or stat.S_ISLNK(st_vl.st_mode)
+            or (st_v.st_dev, st_v.st_ino) != (st_vl.st_dev, st_vl.st_ino)
+            or (st_v.st_dev, st_v.st_ino) != w_dev_ino
+            or int(st_v.st_uid) != exp_uid
+            or int(st_v.st_gid) != exp_gid
+            or stat.S_IMODE(st_v.st_mode) != 0o400
+        ):
+            raise RuntimeError("recovery file metadata verification failed")
+        vh = hashlib.sha256()
+        while True:
+            b = os.read(vfd, 65536)
+            if not b:
+                break
+            vh.update(b)
+        if not hmac.compare_digest(vh.hexdigest(), actual_sha):
+            raise RuntimeError("recovery file SHA-256 verification failed")
+    except Exception:
+        try:
+            os.unlink(rec_filename, dir_fd=inc_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(vfd)
+
+    os.fsync(inc_fd)
+    os.fsync(rec_fd)
+finally:
+    if inc_fd >= 0:
+        os.close(inc_fd)
+    os.close(rec_fd)
+
+print(f"{inc_dir}|{dst_path}")
+PY_PRESERVE
+  )"; then
+    chmod 0400 "${bk_path}" 2>/dev/null || true
+    echo "CRITICAL: failed to move backup to ${RECOVERY_DIR}; preserved recovery backup in place at ${bk_path}" >&2
+    return 1
+  fi
+
+  RECOVERY_INCIDENT_DIR="${rec_out%%|*}"
+  local preserved_path="${rec_out#*|}"
+  rm -f "${bk_path}"
+  if [[ "${bk_path}" == "${BK_INST}" ]]; then BK_INST=""; fi
+  if [[ "${bk_path}" == "${BK_MAN}" ]]; then BK_MAN=""; fi
+  echo "CRITICAL: preserved recovery backup at ${preserved_path}" >&2
+  return 0
+}
+
+cleanup() {
+  local incoming_rc="${1:-$?}"
+  trap '' INT TERM
+  set +e
+  if [[ "${CLEANUP_DONE}" -eq 1 ]]; then
+    return 0
+  fi
+  CLEANUP_DONE=1
+
+  if [[ -n "${CLEANUP_TRACE_FILE}" ]]; then
+    printf 'CLEANUP_RUN\n' >> "${CLEANUP_TRACE_FILE}"
+  fi
+
+  if [[ -n "${BG_WAIT_PID}" ]]; then
+    kill -TERM "${BG_WAIT_PID}" 2>/dev/null || true
+    kill -KILL "${BG_WAIT_PID}" 2>/dev/null || true
+    BG_WAIT_PID=""
+  fi
+
+  local rc="${incoming_rc}"
+  if [[ "${SIGNAL_RC}" -ne 0 ]]; then
+    rc="${SIGNAL_RC}"
+  fi
+  local rb_rc=0
+
+  if [[ -n "${STAGE_BIN}" ]]; then rm -f "${STAGE_BIN}"; STAGE_BIN=""; fi
+  if [[ -n "${STAGE_MAN}" ]]; then rm -f "${STAGE_MAN}"; STAGE_MAN=""; fi
+
+  if [[ "${BOOTSTRAP_COMMITTED}" -eq 1 ]]; then
+    # Live targets already passed verify_final_targets before BOOTSTRAP_COMMITTED=1.
+    if [[ -n "${BK_INST}" ]]; then rm -f "${BK_INST}"; BK_INST=""; fi
+    if [[ -n "${BK_MAN}" ]]; then rm -f "${BK_MAN}"; BK_MAN=""; fi
+    FINAL_RC="${rc}"
+    return 0
+  fi
+
+  local man_verified_ok=0
+  if [[ "${MAN_ACTIVATED}" -eq 1 ]]; then
+    if [[ "${HAD_OLD_MAN}" -eq 1 ]]; then
+      if [[ -n "${BK_MAN}" && -f "${BK_MAN}" ]]; then
+        if stage_and_restore_from_backup "${BK_MAN}" "${DEST_MAN}" "${OLD_MAN_SHA256}" "${OLD_MAN_MODE}" "${OLD_MAN_UID}" "${OLD_MAN_GID}" "${ETC_DIR}" ".cleanup-helper.manifest.rb." "restore_man"; then
+          MAN_ACTIVATED=0
+          man_verified_ok=1
+        else
+          echo "CRITICAL: failed to restore and verify ${DEST_MAN}" >&2
+          rb_rc=1
+        fi
+      else
+        echo "CRITICAL: recovery backup missing for ${DEST_MAN}; refusing removal" >&2
+        rb_rc=1
+      fi
+    else
+      if rm -f "${DEST_MAN}" && [[ ! -e "${DEST_MAN}" && ! -L "${DEST_MAN}" ]]; then
+        MAN_ACTIVATED=0
+        man_verified_ok=1
+      else
+        echo "CRITICAL: failed to remove partial ${DEST_MAN}" >&2
+        rb_rc=1
+      fi
+    fi
+  elif [[ "${HAD_OLD_MAN}" -eq 1 ]]; then
+    if verify_single_target "${DEST_MAN}" "${OLD_MAN_UID}" "${OLD_MAN_GID}" "${CHAIN_STOP_AT}" "${OLD_MAN_MODE}" "${OLD_MAN_SHA256}" 2>/dev/null; then
+      man_verified_ok=1
+    else
+      echo "CRITICAL: untouched ${DEST_MAN} failed verification; preserving backup" >&2
+      rb_rc=1
+    fi
+  else
+    man_verified_ok=1
+  fi
+
+  if [[ -n "${BK_MAN}" ]]; then
+    if [[ "${man_verified_ok}" -eq 1 ]]; then
+      rm -f "${BK_MAN}"
+      BK_MAN=""
+    else
+      preserve_backup_to_recovery "${BK_MAN}" "cleanup-helper.manifest.json.bak" "${OLD_MAN_SHA256}" || rb_rc=1
+    fi
+  fi
+
+  local inst_verified_ok=0
+  if [[ "${INST_ACTIVATED}" -eq 1 ]]; then
+    if [[ "${HAD_OLD_INST}" -eq 1 ]]; then
+      if [[ -n "${BK_INST}" && -f "${BK_INST}" ]]; then
+        if stage_and_restore_from_backup "${BK_INST}" "${DEST_INST}" "${OLD_INST_SHA256}" "${OLD_INST_MODE}" "${OLD_INST_UID}" "${OLD_INST_GID}" "${DEST_SBIN}" ".ametheus-install.rb." "restore_inst"; then
+          INST_ACTIVATED=0
+          inst_verified_ok=1
+        else
+          echo "CRITICAL: failed to restore and verify ${DEST_INST}" >&2
+          rb_rc=1
+        fi
+      else
+        echo "CRITICAL: recovery backup missing for ${DEST_INST}; refusing removal" >&2
+        rb_rc=1
+      fi
+    else
+      if rm -f "${DEST_INST}" && [[ ! -e "${DEST_INST}" && ! -L "${DEST_INST}" ]]; then
+        INST_ACTIVATED=0
+        inst_verified_ok=1
+      else
+        echo "CRITICAL: failed to remove partial ${DEST_INST}" >&2
+        rb_rc=1
+      fi
+    fi
+  elif [[ "${HAD_OLD_INST}" -eq 1 ]]; then
+    if verify_single_target "${DEST_INST}" "${OLD_INST_UID}" "${OLD_INST_GID}" "${CHAIN_STOP_AT}" "${OLD_INST_MODE}" "${OLD_INST_SHA256}" 2>/dev/null; then
+      inst_verified_ok=1
+    else
+      echo "CRITICAL: untouched ${DEST_INST} failed verification; preserving backup" >&2
+      rb_rc=1
+    fi
+  else
+    inst_verified_ok=1
+  fi
+
+  if [[ -n "${BK_INST}" ]]; then
+    if [[ "${inst_verified_ok}" -eq 1 ]]; then
+      rm -f "${BK_INST}"
+      BK_INST=""
+    else
+      preserve_backup_to_recovery "${BK_INST}" "ametheus-install-cleanup-helper.bak" "${OLD_INST_SHA256}" || rb_rc=1
+    fi
+  fi
+
+  if [[ "${rc}" -eq 0 && "${rb_rc}" -ne 0 ]]; then
+    rc="${rb_rc}"
+  fi
+  FINAL_RC="${rc}"
+  return 0
+}
+
+on_int() {
+  trap '' INT TERM
+  if [[ "${SIGNAL_RC}" -eq 0 ]]; then
+    SIGNAL_RC=130
+  fi
+  cleanup "${SIGNAL_RC}"
+  exit "${FINAL_RC}"
+}
+
+on_term() {
+  trap '' INT TERM
+  if [[ "${SIGNAL_RC}" -eq 0 ]]; then
+    SIGNAL_RC=143
+  fi
+  cleanup "${SIGNAL_RC}"
+  exit "${FINAL_RC}"
+}
+
+on_exit() {
+  local exit_rc=$?
+  trap '' INT TERM
+  local target_rc="${exit_rc}"
+  if [[ "${SIGNAL_RC}" -ne 0 ]]; then
+    target_rc="${SIGNAL_RC}"
+  fi
+  cleanup "${target_rc}"
+  exit "${FINAL_RC}"
+}
+
+trap on_exit EXIT
+trap on_int INT
+trap on_term TERM
+
+copy_repo_nofollow() {
+  /usr/bin/python3 -IBS - "$1" "$2" "$3" "$4" "$5" "$6" "$7" <<'PY_COPY'
+import errno, os, stat, sys
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+src = Path(sys.argv[2])
+dst = Path(sys.argv[3])
+mode = int(sys.argv[4], 8)
+uid = int(sys.argv[5])
+gid = int(sys.argv[6])
+max_bytes = int(sys.argv[7])
+
+rel = src.relative_to(repo)
+fds = []
+try:
+    flags_d = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dfd = os.open(str(repo), flags_d)
+    fds.append(dfd)
+    parent = dfd
+    for seg in rel.parts[:-1]:
+        nxt = os.open(seg, flags_d, dir_fd=parent)
+        fds.append(nxt)
+        parent = nxt
+    ffd = os.open(rel.parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    fds.append(ffd)
+    st = os.fstat(ffd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        raise RuntimeError("invalid regular source")
+    chunks = []
+    tot = 0
+    while True:
+        c = os.read(ffd, 65536)
+        if not c:
+            break
+        tot += len(c)
+        if tot > max_bytes:
+            raise RuntimeError("source oversized")
+        chunks.append(c)
+    data = b"".join(chunks)
+finally:
+    for fd in reversed(fds):
+        try: os.close(fd)
+        except OSError: pass
+
+wfd = os.open(str(dst), os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+try:
+    mv = memoryview(data)
+    while mv:
+        w = os.write(wfd, mv)
+        mv = mv[w:]
+    if os.geteuid() == 0:
+        os.fchown(wfd, uid, gid)
+    os.fchmod(wfd, mode)
+    os.fsync(wfd)
+finally:
+    os.close(wfd)
+PY_COPY
+}
+
+verify_final_targets() {
+  verify_single_target "$1" "$3" "$4" "$5" "0755" "$6"
+  verify_single_target "$2" "$3" "$4" "$5" "0644" "$7"
+}
+
+install -d -m 0755 "${DEST_SBIN}" "${ETC_DIR}"
+verify_dir_chain "${DEST_SBIN}" "${EXPECTED_UID}" "${CHAIN_STOP_AT}"
+verify_dir_chain "${ETC_DIR}" "${EXPECTED_UID}" "${CHAIN_STOP_AT}"
+if [[ -L "${DEST_INST}" || -L "${DEST_MAN}" ]]; then
+  echo "Refusing pre-existing symlink destination" >&2
+  exit 1
+fi
+
+STAGE_BIN="$(mktemp -p "${DEST_SBIN}" .ametheus-install.stage.XXXXXX)"
+STAGE_MAN="$(mktemp -p "${ETC_DIR}" .cleanup-helper.manifest.stage.XXXXXX)"
+chmod 0600 "${STAGE_BIN}" "${STAGE_MAN}"
+
+# Stage 1: First copy (installer)
+if [[ "${FAIL_AT}" == "copy_1" ]]; then
+  echo "injected copy_1 failure" >&2
+  exit 11
+fi
+copy_repo_nofollow "${REPO_DIR}" "${SRC_INST}" "${STAGE_BIN}" "0600" "${EXPECTED_UID}" "${EXPECTED_GID}" 1048576
+
+# Stage 2: Second copy (manifest) — kept 0600 until hash check passes
+if [[ "${FAIL_AT}" == "copy_2" ]]; then
+  echo "injected copy_2 failure" >&2
+  exit 12
+fi
+copy_repo_nofollow "${REPO_DIR}" "${SRC_MAN}" "${STAGE_MAN}" "0600" "${EXPECTED_UID}" "${EXPECTED_GID}" 65536
+
+# Stage 3: First hash (staged installer)
+if [[ "${FAIL_AT}" == "hash_1" ]]; then
+  printf '# tampered\n' > "${STAGE_BIN}"
+fi
+printf '%s  %s\n' "${EXPECTED_INST_SHA256}" "${STAGE_BIN}" | sha256sum -c -
+
+# Stage 4: Second hash (staged manifest)
+if [[ "${FAIL_AT}" == "hash_2" ]]; then
+  printf '{}\n' > "${STAGE_MAN}"
+fi
+printf '%s  %s\n' "${EXPECTED_MAN_SHA256}" "${STAGE_MAN}" | sha256sum -c -
+
+# Backup existing live files within each target's own directory (same-mount EXDEV-safe rollback)
+inst_bk_info="$(capture_live_backup "${DEST_INST}" "${DEST_SBIN}" ".ametheus-install.bk.XXXXXX" "${EXPECTED_UID}" "${CHAIN_STOP_AT}")"
+if [[ "${inst_bk_info}" != "NONE" ]]; then
+  IFS='|' read -r _bk_ok OLD_INST_SHA256 OLD_INST_MODE OLD_INST_UID OLD_INST_GID BK_INST <<< "${inst_bk_info}"
+  HAD_OLD_INST=1
+fi
+man_bk_info="$(capture_live_backup "${DEST_MAN}" "${ETC_DIR}" ".cleanup-helper.manifest.bk.XXXXXX" "${EXPECTED_UID}" "${CHAIN_STOP_AT}")"
+if [[ "${man_bk_info}" != "NONE" ]]; then
+  IFS='|' read -r _bk_ok OLD_MAN_SHA256 OLD_MAN_MODE OLD_MAN_UID OLD_MAN_GID BK_MAN <<< "${man_bk_info}"
+  HAD_OLD_MAN=1
+fi
+
+_maybe_pause_for_signal "before_act_inst"
+
+# Stage 5: Installer activation
+if [[ "${FAIL_AT}" == "act_inst" ]]; then
+  echo "injected act_inst failure" >&2
+  exit 15
+fi
+chmod 0755 "${STAGE_BIN}"
+mv -Tf "${STAGE_BIN}" "${DEST_INST}"
+STAGE_BIN=""
+INST_ACTIVATED=1
+
+_maybe_pause_for_signal "before_act_man"
+
+# Stage 6: Manifest activation
+if [[ "${FAIL_AT}" == "act_man" ]]; then
+  echo "injected act_man failure" >&2
+  exit 16
+fi
+chmod 0644 "${STAGE_MAN}"
+mv -Tf "${STAGE_MAN}" "${DEST_MAN}"
+STAGE_MAN=""
+MAN_ACTIVATED=1
+
+_maybe_pause_for_signal "before_verify"
+
+# Stage 7: Final verification on live targets before execution
+if [[ "${FAIL_AT}" == "final_hash" || "${FAIL_AT}" == "restore_inst_fail" || "${FAIL_AT}" == "restore_man_fail" || "${FAIL_AT}" == "restore_both_fail" || "${FAIL_AT}" == "restore_verify_inst_fail" || "${FAIL_AT}" == "restore_verify_man_fail" ]]; then
+  printf '#!/bin/sh\nid\n' > "${DEST_INST}"
+  chmod 0755 "${DEST_INST}"
+elif [[ "${FAIL_AT}" == "final_mode" ]]; then
+  chmod 0775 "${DEST_INST}"
+elif [[ "${FAIL_AT}" == "final_symlink" ]]; then
+  ln -sfn "${SRC_INST}" "${DEST_INST}"
+elif [[ "${FAIL_AT}" == "final_eisdir_inst" ]]; then
+  rm -f "${DEST_INST}"
+  mkdir -m 0755 "${DEST_INST}"
+elif [[ "${FAIL_AT}" == "final_eisdir_man" ]]; then
+  rm -f "${DEST_MAN}"
+  mkdir -m 0755 "${DEST_MAN}"
+fi
+verify_final_targets "${DEST_INST}" "${DEST_MAN}" "${EXPECTED_UID}" "${EXPECTED_GID}" "${CHAIN_STOP_AT}" "${EXPECTED_INST_SHA256}" "${EXPECTED_MAN_SHA256}"
+
+_maybe_pause_for_signal "before_exec"
+
+# New live targets are independently verified: only now remove old backups and commit.
+if [[ -n "${BK_INST}" ]]; then rm -f "${BK_INST}"; BK_INST=""; fi
+if [[ -n "${BK_MAN}" ]]; then rm -f "${BK_MAN}"; BK_MAN=""; fi
+BOOTSTRAP_COMMITTED=1
+
+_maybe_pause_for_signal "after_commit_before_exec"
+
+"${DEST_INST}" --with-sudoers
+'''
+
+
+def _build_bootstrap_test_repo(rdir: Path, *, marker: str, exec_log: Path, real_man_bytes: bytes) -> tuple[Path, Path, str, str]:
+    import hashlib
+
+    (rdir / "deploy" / "bin").mkdir(parents=True, exist_ok=True)
+    (rdir / "deploy" / "manifests").mkdir(parents=True, exist_ok=True)
+    s_inst = rdir / "deploy" / "bin" / "ametheus-install-cleanup-helper"
+    s_inst.write_text(
+        "#!/usr/bin/python3 -IBS\n"
+        "import json, pathlib, sys\n"
+        f"# {marker}\n"
+        f"log_p = pathlib.Path({str(exec_log)!r})\n"
+        "with log_p.open('a', encoding='utf-8') as fh:\n"
+        "    fh.write('EXECUTED:' + ' '.join(sys.argv[1:]) + '\\n')\n"
+        "print(json.dumps({'status': 'ok', 'executed': True}))\n",
+        encoding="utf-8",
+    )
+    os.chmod(s_inst, 0o644)
+    s_man = rdir / "deploy" / "manifests" / "cleanup-helper.sha256.json"
+    s_man.write_bytes(real_man_bytes)
+    inst_sha = hashlib.sha256(s_inst.read_bytes()).hexdigest()
+    man_sha = hashlib.sha256(real_man_bytes).hexdigest()
+    return s_inst, s_man, inst_sha, man_sha
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux bash, sha256sum, O_NOFOLLOW, and POSIX file modes")
+def test_linux_bootstrap_stage_failure_injection(tmp_path):
+    """
+    Exercise the exact fail-fast (`set -euo pipefail`) bootstrap pipeline and inject failures
+    at all 7 stages:
+      1) first copy (installer stage)
+      2) second copy (manifest stage)
+      3) first hash (staged installer SHA-256)
+      4) second hash (staged manifest SHA-256)
+      5) installer activation (chmod/mv -Tf to DEST_INST)
+      6) manifest activation (mv -Tf to DEST_MAN)
+      7) final verification (hash, mode, owner UID, and symlinked ancestor path chain)
+    Confirm every failure cleans staging files via trap, preserves/restores prior live files,
+    and executes the installer ZERO times, while a clean run passes verification and executes ONCE.
+    """
+    import subprocess
+
+    backend_root = Path(__file__).resolve().parents[1]
+    real_man = backend_root / "deploy" / "manifests" / "cleanup-helper.sha256.json"
+    real_man_bytes = real_man.read_bytes()
+
+    def _build_bootstrap_repo(rdir: Path, *, marker: str, exec_log: Path) -> tuple[Path, Path, str, str]:
+        return _build_bootstrap_test_repo(rdir, marker=marker, exec_log=exec_log, real_man_bytes=real_man_bytes)
+
+    bootstrap_script_template = _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE
+
+    uid = str(os.getuid())
+    gid = str(os.getgid())
+
+    def _run_bs(case_dir: Path, fail_at: str, *, preseed_v1: bool) -> tuple[subprocess.CompletedProcess, Path, Path, Path]:
+        case_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(case_dir, 0o755)
+        exec_log = case_dir / "exec.log"
+        repo_v2 = case_dir / "repo_v2"
+        _, _, sha_v2, sha_m2 = _build_bootstrap_repo(repo_v2, marker="release-v2", exec_log=exec_log)
+
+        dest_sbin = case_dir / "usr_local_sbin"
+        etc_dir = case_dir / "etc_ametheus"
+        dest_sbin.mkdir(mode=0o755)
+        etc_dir.mkdir(mode=0o755)
+        dest_inst = dest_sbin / "ametheus-install-cleanup-helper"
+        dest_man = etc_dir / "cleanup-helper.manifest.json"
+        if preseed_v1:
+            dest_inst.write_text("#!/bin/sh\necho old-v1\n", encoding="utf-8")
+            os.chmod(dest_inst, 0o755)
+            dest_man.write_text('{"schema_version": 1, "marker": "old-v1"}\n', encoding="utf-8")
+            os.chmod(dest_man, 0o644)
+
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                bootstrap_script_template,
+                "_",
+                str(repo_v2),
+                str(dest_sbin),
+                str(etc_dir),
+                uid,
+                gid,
+                str(case_dir),
+                sha_v2,
+                sha_m2,
+                fail_at,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc, exec_log, dest_inst, dest_man
+
+    # Failure injection across ALL 7 stages (both preseeded existing install AND fresh install)
+    failure_modes = [
+        "copy_1",
+        "copy_2",
+        "hash_1",
+        "hash_2",
+        "act_inst",
+        "act_man",
+        "final_hash",
+        "final_mode",
+        "final_symlink",
+    ]
+    for mode_name in failure_modes:
+        proc_p, log_p, d_inst_p, d_man_p = _run_bs(tmp_path / f"fail_pre_{mode_name}", mode_name, preseed_v1=True)
+        assert proc_p.returncode != 0, f"{mode_name} unexpectedly passed"
+        assert not log_p.exists() or log_p.read_text(encoding="utf-8") == "", f"Installer ran on {mode_name}"
+        assert "old-v1" in d_inst_p.read_text(encoding="utf-8")
+        assert "old-v1" in d_man_p.read_text(encoding="utf-8")
+        assert not any(p.name.startswith(".") for p in d_inst_p.parent.iterdir())
+        assert not any(p.name.startswith(".") for p in d_man_p.parent.iterdir())
+
+        proc_f, log_f, d_inst_f, d_man_f = _run_bs(tmp_path / f"fail_fresh_{mode_name}", mode_name, preseed_v1=False)
+        assert proc_f.returncode != 0
+        assert not log_f.exists() or log_f.read_text(encoding="utf-8") == ""
+        assert not os.path.lexists(str(d_inst_f))
+        assert not os.path.lexists(str(d_man_f))
+        assert not any(p.name.startswith(".") for p in d_inst_f.parent.iterdir())
+        assert not any(p.name.startswith(".") for p in d_man_f.parent.iterdir())
+
+    # Additional final-verification owner UID rejection test
+    owner_dir = tmp_path / "fail_final_owner"
+    owner_dir.mkdir(mode=0o755)
+    exec_log_own = owner_dir / "exec.log"
+    repo_own = owner_dir / "repo"
+    s_inst_own, s_man_own, sha_own, msha_own = _build_bootstrap_repo(repo_own, marker="owner-chk", exec_log=exec_log_own)
+    sbin_own = owner_dir / "sbin"
+    etc_own = owner_dir / "etc"
+    sbin_own.mkdir(mode=0o755)
+    etc_own.mkdir(mode=0o755)
+    # Ask final verification to expect UID 0 while files are owned by cur uid (>0) -> must reject before exec!
+    proc_own = subprocess.run(
+        [
+            "bash",
+            "-c",
+            bootstrap_script_template,
+            "_",
+            str(repo_own),
+            str(sbin_own),
+            str(etc_own),
+            "0" if os.getuid() != 0 else "65534",
+            gid,
+            str(owner_dir),
+            sha_own,
+            msha_own,
+            "none",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_own.returncode != 0
+    assert not exec_log_own.exists()
+
+    # Additional symlink trap in repo_dir during copy_1 -> rejected by O_NOFOLLOW before staging completes
+    sym_dir = tmp_path / "fail_repo_symlink"
+    sym_dir.mkdir(mode=0o755)
+    exec_log_sym = sym_dir / "exec.log"
+    repo_sym = sym_dir / "repo"
+    s_inst_sym, _, sha_sym, msha_sym = _build_bootstrap_repo(repo_sym, marker="sym-trap", exec_log=exec_log_sym)
+    decoy = sym_dir / "decoy"
+    decoy.write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+    s_inst_sym.unlink()
+    os.symlink(decoy, s_inst_sym)
+    proc_sym = subprocess.run(
+        [
+            "bash",
+            "-c",
+            bootstrap_script_template,
+            "_",
+            str(repo_sym),
+            str(sym_dir / "sbin"),
+            str(sym_dir / "etc"),
+            uid,
+            gid,
+            str(sym_dir),
+            sha_sym,
+            msha_sym,
+            "none",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_sym.returncode != 0
+    assert not exec_log_sym.exists()
+
+    # Clean end-to-end bootstrap passes all 7 stages and executes installer ONCE with zero leftover staging files
+    ok_dir = tmp_path / "clean_bootstrap_ok"
+    proc_ok, log_ok, d_inst_ok, d_man_ok = _run_bs(ok_dir, "none", preseed_v1=True)
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert log_ok.read_text(encoding="utf-8").strip().splitlines() == ["EXECUTED:--with-sudoers"]
+    assert (os.stat(d_inst_ok).st_mode & 0o777) == 0o755
+    assert (os.stat(d_man_ok).st_mode & 0o777) == 0o644
+    assert not any(p.name.startswith(".") for p in d_inst_ok.parent.iterdir())
+    assert not any(p.name.startswith(".") for p in d_man_ok.parent.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux bash, sha256sum, O_NOFOLLOW, and POSIX file modes")
+def test_linux_bootstrap_backup_preservation_on_restore_failure(tmp_path):
+    """
+    Failure-injection tests for failed restoration and failed post-restore verification of BOTH
+    `BK_INST` and `BK_MAN`:
+    - Verifies that when restoration (or post-restore verification) fails, the backup survives
+      in a root-owned, non-writable recovery location (`0o700` dir, `0o400` backup file),
+    - Verifies real kernel EISDIR restoration failure preserves the backup,
+    - Verifies unrelated files remain untouched,
+    - Verifies unaffected targets still roll back and clean up their backups,
+    - Verifies symlinked recovery dir fallback preserves the backup in place without deleting it,
+    - Verifies the process exits non-zero and never executes the installer.
+    """
+    import stat as stat_mod
+    import subprocess
+
+    backend_root = Path(__file__).resolve().parents[1]
+    real_man_bytes = (backend_root / "deploy" / "manifests" / "cleanup-helper.sha256.json").read_bytes()
+    uid = str(os.getuid())
+    gid = str(os.getgid())
+
+    def _run_restore_case(
+        case_name: str,
+        fail_at: str,
+        *,
+        symlink_recovery_to: Optional[Path] = None,
+    ) -> tuple[subprocess.CompletedProcess, Path, Path, Path, Path, Path]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(case_dir, 0o755)
+        exec_log = case_dir / "exec.log"
+        repo_v2 = case_dir / "repo_v2"
+        _, _, sha_v2, sha_m2 = _build_bootstrap_test_repo(
+            repo_v2, marker="release-v2", exec_log=exec_log, real_man_bytes=real_man_bytes
+        )
+
+        dest_sbin = case_dir / "usr_local_sbin"
+        etc_dir = case_dir / "etc_ametheus"
+        dest_sbin.mkdir(mode=0o755)
+        etc_dir.mkdir(mode=0o755)
+        dest_inst = dest_sbin / "ametheus-install-cleanup-helper"
+        dest_man = etc_dir / "cleanup-helper.manifest.json"
+        dest_inst.write_text("#!/bin/sh\necho old-v1-trusted\n", encoding="utf-8")
+        os.chmod(dest_inst, 0o755)
+        dest_man.write_text('{"schema_version": 1, "marker": "old-v1-trusted"}\n', encoding="utf-8")
+        os.chmod(dest_man, 0o644)
+
+        # Unrelated neighbors that must never be touched
+        (dest_sbin / "unrelated-tool").write_text("#!/bin/sh\necho keep-sbin\n", encoding="utf-8")
+        (etc_dir / "unrelated.conf").write_text("keep=etc\n", encoding="utf-8")
+
+        if symlink_recovery_to is not None:
+            os.symlink(symlink_recovery_to, etc_dir / "ametheus-recovery")
+
+        proc = subprocess.run(
+            [
+                "bash",
+                "-c",
+                _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE,
+                "_",
+                str(repo_v2),
+                str(dest_sbin),
+                str(etc_dir),
+                uid,
+                gid,
+                str(case_dir),
+                sha_v2,
+                sha_m2,
+                fail_at,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc, exec_log, dest_sbin, etc_dir, dest_inst, dest_man
+
+    def _assert_neighbors_untouched(dest_sbin: Path, etc_dir: Path) -> None:
+        assert (dest_sbin / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho keep-sbin\n"
+        assert (etc_dir / "unrelated.conf").read_text(encoding="utf-8") == "keep=etc\n"
+
+    # 1) Failed BK_INST restoration (injected mv failure + post-restore verification tamper + real kernel EISDIR)
+    for mode in ("restore_inst_fail", "restore_verify_inst_fail", "final_eisdir_inst"):
+        proc, log_p, sbin_p, etc_p, d_inst, d_man = _run_restore_case(f"bs_{mode}", mode)
+        assert proc.returncode != 0, f"{mode} unexpectedly returned 0"
+        assert not log_p.exists() or log_p.read_text(encoding="utf-8") == ""
+        rec_dir = etc_p / "ametheus-recovery"
+        assert rec_dir.is_dir() and not rec_dir.is_symlink()
+        assert stat_mod.S_IMODE(os.lstat(rec_dir).st_mode) == 0o700
+        inst_bks = list(rec_dir.rglob("ametheus-install-cleanup-helper.bak*"))
+        assert len(inst_bks) == 1, f"Expected BK_INST recovery backup for {mode}, got {list(rec_dir.rglob('*'))}"
+        assert "old-v1-trusted" in inst_bks[0].read_text(encoding="utf-8")
+        assert stat_mod.S_IMODE(os.lstat(inst_bks[0]).st_mode) == 0o400
+        assert stat_mod.S_IMODE(os.lstat(inst_bks[0].parent).st_mode) == 0o700
+        # Unaffected target (DEST_MAN) rolled back and verified cleanly; its backup removed
+        assert "old-v1-trusted" in d_man.read_text(encoding="utf-8")
+        assert not list(rec_dir.rglob("cleanup-helper.manifest.json.bak*"))
+        assert not any(p.name.startswith(".") for p in sbin_p.iterdir())
+        assert not any(p.name.startswith(".") for p in etc_p.iterdir())
+        _assert_neighbors_untouched(sbin_p, etc_p)
+
+    # 2) Failed BK_MAN restoration (injected mv failure + post-restore verification tamper + real kernel EISDIR)
+    for mode in ("restore_man_fail", "restore_verify_man_fail", "final_eisdir_man"):
+        proc, log_p, sbin_p, etc_p, d_inst, d_man = _run_restore_case(f"bs_{mode}", mode)
+        assert proc.returncode != 0, f"{mode} unexpectedly returned 0"
+        assert not log_p.exists() or log_p.read_text(encoding="utf-8") == ""
+        rec_dir = etc_p / "ametheus-recovery"
+        assert rec_dir.is_dir() and not rec_dir.is_symlink()
+        assert stat_mod.S_IMODE(os.lstat(rec_dir).st_mode) == 0o700
+        man_bks = list(rec_dir.rglob("cleanup-helper.manifest.json.bak*"))
+        assert len(man_bks) == 1, f"Expected BK_MAN recovery backup for {mode}, got {list(rec_dir.rglob('*'))}"
+        assert "old-v1-trusted" in man_bks[0].read_text(encoding="utf-8")
+        assert stat_mod.S_IMODE(os.lstat(man_bks[0]).st_mode) == 0o400
+        assert stat_mod.S_IMODE(os.lstat(man_bks[0].parent).st_mode) == 0o700
+        # Unaffected target (DEST_INST) rolled back and verified cleanly; its backup removed
+        assert "old-v1-trusted" in d_inst.read_text(encoding="utf-8")
+        assert not list(rec_dir.rglob("ametheus-install-cleanup-helper.bak*"))
+        assert not any(p.name.startswith(".") for p in sbin_p.iterdir())
+        assert not any(p.name.startswith(".") for p in etc_p.iterdir())
+        _assert_neighbors_untouched(sbin_p, etc_p)
+
+    # 3) Simultaneous failure restoring BOTH BK_INST and BK_MAN -> BOTH preserved intact
+    proc_both, log_both, sbin_both, etc_both, _, _ = _run_restore_case("bs_restore_both", "restore_both_fail")
+    assert proc_both.returncode != 0
+    assert not log_both.exists()
+    rec_both = etc_both / "ametheus-recovery"
+    inst_both = list(rec_both.rglob("ametheus-install-cleanup-helper.bak*"))
+    man_both = list(rec_both.rglob("cleanup-helper.manifest.json.bak*"))
+    assert len(inst_both) == 1 and "old-v1-trusted" in inst_both[0].read_text(encoding="utf-8")
+    assert len(man_both) == 1 and "old-v1-trusted" in man_both[0].read_text(encoding="utf-8")
+    _assert_neighbors_untouched(sbin_both, etc_both)
+
+    # 4) Symlink planted at recovery directory -> decoy untouched and BK_INST still survives in DEST_SBIN (0o400)
+    decoy_rec = tmp_path / "decoy_rec_target"
+    decoy_rec.mkdir(mode=0o755)
+    proc_sym, log_sym, sbin_sym, etc_sym, _, _ = _run_restore_case(
+        "bs_rec_symlink",
+        "restore_inst_fail",
+        symlink_recovery_to=decoy_rec,
+    )
+    assert proc_sym.returncode != 0
+    assert not log_sym.exists()
+    assert not list(decoy_rec.iterdir())
+    fallback_bks = list(sbin_sym.glob(".ametheus-install.bk.*"))
+    assert len(fallback_bks) == 1
+    assert "old-v1-trusted" in fallback_bks[0].read_text(encoding="utf-8")
+    assert stat_mod.S_IMODE(os.lstat(fallback_bks[0]).st_mode) == 0o400
+    _assert_neighbors_untouched(sbin_sym, etc_sym)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux bash signal traps (INT/TERM/EXIT) and O_NOFOLLOW")
+def test_linux_bootstrap_signal_injection_and_trap_idempotency(tmp_path):
+    """
+    Signal-injection tests for INT and TERM proving:
+    - INT and TERM run cleanup/rollback and terminate non-zero (130 / 143) without returning
+      to the installation sequence,
+    - ZERO installer execution (`--with-sudoers`) and ZERO subsequent activation occur after INT or TERM,
+    - Rollback + cleanup remain idempotent when INT/TERM handler is followed by the EXIT trap
+      (never deleting restored live files on re-entry and never deleting unverified backups).
+    """
+    import signal
+    import stat as stat_mod
+    import subprocess
+    import time
+
+    backend_root = Path(__file__).resolve().parents[1]
+    real_man_bytes = (backend_root / "deploy" / "manifests" / "cleanup-helper.sha256.json").read_bytes()
+    uid = str(os.getuid())
+    gid = str(os.getgid())
+
+    def _run_with_signal(
+        case_name: str,
+        *,
+        pause_at: str,
+        sig: signal.Signals,
+        preseed_v1: bool,
+        fail_at: str = "none",
+    ) -> tuple[int, str, Path, Path, Path, Path, Path, Path]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(case_dir, 0o755)
+        exec_log = case_dir / "exec.log"
+        ready_file = case_dir / "pause.ready"
+        trace_file = case_dir / "cleanup.trace"
+        repo_v2 = case_dir / "repo_v2"
+        _, _, sha_v2, sha_m2 = _build_bootstrap_test_repo(
+            repo_v2, marker="release-v2", exec_log=exec_log, real_man_bytes=real_man_bytes
+        )
+
+        dest_sbin = case_dir / "usr_local_sbin"
+        etc_dir = case_dir / "etc_ametheus"
+        dest_sbin.mkdir(mode=0o755)
+        etc_dir.mkdir(mode=0o755)
+        dest_inst = dest_sbin / "ametheus-install-cleanup-helper"
+        dest_man = etc_dir / "cleanup-helper.manifest.json"
+        if preseed_v1:
+            dest_inst.write_text("#!/bin/sh\necho old-v1-trusted\n", encoding="utf-8")
+            os.chmod(dest_inst, 0o755)
+            dest_man.write_text('{"schema_version": 1, "marker": "old-v1-trusted"}\n', encoding="utf-8")
+            os.chmod(dest_man, 0o644)
+
+        (dest_sbin / "unrelated-tool").write_text("#!/bin/sh\necho keep-sbin\n", encoding="utf-8")
+        (etc_dir / "unrelated.conf").write_text("keep=etc\n", encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [
+                "bash",
+                "-c",
+                _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE,
+                "_",
+                str(repo_v2),
+                str(dest_sbin),
+                str(etc_dir),
+                uid,
+                gid,
+                str(case_dir),
+                sha_v2,
+                sha_m2,
+                fail_at,
+                pause_at,
+                str(ready_file),
+                str(trace_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if ready_file.exists() and pause_at in ready_file.read_text(encoding="utf-8"):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.02)
+        assert ready_file.exists(), f"Bootstrap did not reach {pause_at}; poll={proc.poll()} stderr={proc.stderr.read() if proc.stderr else ''}"
+        proc.send_signal(sig)
+        _out, err = proc.communicate(timeout=10.0)
+        return proc.returncode, err, exec_log, dest_sbin, etc_dir, dest_inst, dest_man, trace_file
+
+    expected_rc = {signal.SIGINT: 130, signal.SIGTERM: 143}
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        for preseed in (True, False):
+            tag = "pre" if preseed else "fresh"
+
+            # 1) Signal before Stage 5 (installer activation): NO activation and ZERO installer execution
+            rc1, err1, log1, sbin1, etc1, d_inst1, d_man1, tr1 = _run_with_signal(
+                f"sig_{sig.name}_{tag}_before_act_inst",
+                pause_at="before_act_inst",
+                sig=sig,
+                preseed_v1=preseed,
+            )
+            assert rc1 == expected_rc[sig], f"Expected {expected_rc[sig]}, got {rc1}; stderr={err1}"
+            assert not log1.exists() or log1.read_text(encoding="utf-8") == ""
+            assert tr1.read_text(encoding="utf-8").splitlines() == ["CLEANUP_RUN"]
+            if preseed:
+                assert "old-v1-trusted" in d_inst1.read_text(encoding="utf-8")
+                assert "old-v1-trusted" in d_man1.read_text(encoding="utf-8")
+            else:
+                assert not os.path.lexists(str(d_inst1))
+                assert not os.path.lexists(str(d_man1))
+            assert not any(p.name.startswith(".") for p in sbin1.iterdir())
+            assert not any(p.name.startswith(".") for p in etc1.iterdir())
+            assert (sbin1 / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho keep-sbin\n"
+            assert (etc1 / "unrelated.conf").read_text(encoding="utf-8") == "keep=etc\n"
+
+            # 2) Signal after Stage 5 and BEFORE Stage 6 (manifest activation):
+            #    DEST_INST must roll back (NOT wiped by EXIT), DEST_MAN NEVER activated, ZERO installer exec
+            rc2, err2, log2, sbin2, etc2, d_inst2, d_man2, tr2 = _run_with_signal(
+                f"sig_{sig.name}_{tag}_before_act_man",
+                pause_at="before_act_man",
+                sig=sig,
+                preseed_v1=preseed,
+            )
+            assert rc2 == expected_rc[sig], f"Expected {expected_rc[sig]}, got {rc2}; stderr={err2}"
+            assert not log2.exists() or log2.read_text(encoding="utf-8") == ""
+            assert tr2.read_text(encoding="utf-8").splitlines() == ["CLEANUP_RUN"]
+            if preseed:
+                assert "old-v1-trusted" in d_inst2.read_text(encoding="utf-8")
+                assert "old-v1-trusted" in d_man2.read_text(encoding="utf-8")
+            else:
+                assert not os.path.lexists(str(d_inst2))
+                assert not os.path.lexists(str(d_man2))
+            assert not any(p.name.startswith(".") for p in sbin2.iterdir())
+            assert not any(p.name.startswith(".") for p in etc2.iterdir())
+
+            # 3) Signal after Stage 6 and BEFORE Stage 7 / execution (`before_verify`, `before_exec`):
+            #    Both targets rolled back cleanly (NOT deleted by EXIT trap) and ZERO installer exec
+            for pt in ("before_verify", "before_exec"):
+                rc3, err3, log3, sbin3, etc3, d_inst3, d_man3, tr3 = _run_with_signal(
+                    f"sig_{sig.name}_{tag}_{pt}",
+                    pause_at=pt,
+                    sig=sig,
+                    preseed_v1=preseed,
+                )
+                assert rc3 == expected_rc[sig], f"Expected {expected_rc[sig]}, got {rc3}; stderr={err3}"
+                assert not log3.exists() or log3.read_text(encoding="utf-8") == ""
+                assert tr3.read_text(encoding="utf-8").splitlines() == ["CLEANUP_RUN"]
+                if preseed:
+                    assert "old-v1-trusted" in d_inst3.read_text(encoding="utf-8")
+                    assert "old-v1-trusted" in d_man3.read_text(encoding="utf-8")
+                else:
+                    assert not os.path.lexists(str(d_inst3))
+                    assert not os.path.lexists(str(d_man3))
+                assert not any(p.name.startswith(".") for p in sbin3.iterdir())
+                assert not any(p.name.startswith(".") for p in etc3.iterdir())
+
+            # 4) Signal after BOOTSTRAP_COMMITTED=1 right before "${DEST_INST}" --with-sudoers:
+            #    Trap MUST exit non-zero and MUST NEVER return to execute "${DEST_INST}"
+            rc4, err4, log4, sbin4, etc4, _, _, tr4 = _run_with_signal(
+                f"sig_{sig.name}_{tag}_after_commit",
+                pause_at="after_commit_before_exec",
+                sig=sig,
+                preseed_v1=preseed,
+            )
+            assert rc4 == expected_rc[sig], f"Expected {expected_rc[sig]}, got {rc4}; stderr={err4}"
+            assert not log4.exists() or log4.read_text(encoding="utf-8") == ""
+            assert tr4.read_text(encoding="utf-8").splitlines() == ["CLEANUP_RUN"]
+            assert not any(p.name.startswith(".") for p in sbin4.iterdir())
+            assert not any(p.name.startswith(".") for p in etc4.iterdir())
+
+    # 5) Combined SIGTERM + failed manifest restoration: idempotent across TERM -> EXIT,
+    #    BK_MAN survives in root-owned non-writable recovery dir, DEST_INST stays restored, exits 143, ZERO exec
+    rc_f, err_f, log_f, sbin_f, etc_f, d_inst_f, _, tr_f = _run_with_signal(
+        "sigterm_with_restore_man_fail",
+        pause_at="before_verify",
+        sig=signal.SIGTERM,
+        preseed_v1=True,
+        fail_at="restore_man_fail",
+    )
+    assert rc_f == 143, f"Expected 143, got {rc_f}; stderr={err_f}"
+    assert not log_f.exists() or log_f.read_text(encoding="utf-8") == ""
+    assert tr_f.read_text(encoding="utf-8").splitlines() == ["CLEANUP_RUN"]
+    assert "old-v1-trusted" in d_inst_f.read_text(encoding="utf-8")
+    rec_f = etc_f / "ametheus-recovery"
+    man_bks_f = list(rec_f.rglob("cleanup-helper.manifest.json.bak*"))
+    assert len(man_bks_f) == 1
+    assert "old-v1-trusted" in man_bks_f[0].read_text(encoding="utf-8")
+    assert stat_mod.S_IMODE(os.lstat(man_bks_f[0]).st_mode) == 0o400
+    assert (sbin_f / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho keep-sbin\n"
+    assert (etc_f / "unrelated.conf").read_text(encoding="utf-8") == "keep=etc\n"
+
+
+def _extract_py_preserve_code() -> str:
+    marker = "<<'PY_PRESERVE'\n"
+    start = _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE.index(marker) + len(marker)
+    end = _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE.index("\nPY_PRESERVE", start)
+    return _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE[start:end]
+
+
+def test_recovery_verification_rejects_wrong_gid_and_outside_incident_dir(tmp_path, monkeypatch):
+    """
+    Verify both installer helper recovery functions and bootstrap `preserve_backup_to_recovery`:
+    - Recovery directory creation rejects pre-existing wrong-GID recovery_root,
+    - Post-preservation verification rejects wrong-GID recovery files and wrong-GID/wrong-mode library trees,
+    - Preservation flag stays False when verification fails so original backup is never deleted,
+    - Embedded PY_PRESERVE enforces GID check on verified file, rejects existing incident dirs outside
+      recovery root, and rejects symlink/inode substitution.
+    """
+    import hashlib
+    import io
+    import stat as stat_mod
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+
+    # 1) Installer `_ensure_recovery_incident_dir` rejects recovery_root with incorrect GID
+    rec_sbx = tmp_path / "inst_gid_check"
+    rec_root = rec_sbx / "ametheus-recovery"
+    rec_root.mkdir(parents=True)
+
+    def _stat_wrong_rec_gid(p: str) -> os.stat_result:
+        if Path(p) == rec_root:
+            return _fake_stat_result(stat_mod.S_IFDIR | 0o700, uid=0, gid=9999)
+        if str(p).startswith(str(rec_sbx)):
+            return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0, gid=0)
+        return os.lstat(p)
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_rec_gid:
+        inst._ensure_recovery_incident_dir(
+            rec_root,
+            ancestor_stop_at=rec_sbx,
+            expected_owner_uid=0,
+            owner_gid=0,
+            enforce_posix=True,
+            stat_fn=_stat_wrong_rec_gid,
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_rec_gid.value.reason_code == "RECOVERY_OWNER_MISMATCH"
+
+    # 2) Installer `_verify_restored_directory_tree` rejects recovery lib file with incorrect GID
+    tree_sbx = tmp_path / "tree_gid_check"
+    tree_inc = tree_sbx / "rollback-123"
+    tree_dst = tree_inc / "ametheus-cleanup-backup"
+    (tree_dst / "app" / "workers").mkdir(parents=True)
+    target_py = tree_dst / "app" / "workers" / "attachment_cleanup_helper.py"
+    target_bytes = b"# trusted v1 helper\n"
+    target_py.write_bytes(target_bytes)
+    target_sha = hashlib.sha256(target_bytes).hexdigest()
+
+    def _stat_wrong_file_gid(p: str) -> os.stat_result:
+        rp = Path(p)
+        if rp == target_py:
+            return _fake_stat_result(stat_mod.S_IFREG | 0o400, uid=0, gid=9999)
+        if rp in (tree_dst, tree_dst / "app", tree_dst / "app" / "workers"):
+            return _fake_stat_result(stat_mod.S_IFDIR | 0o700, uid=0, gid=0)
+        return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0, gid=0)
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_tree_gid:
+        inst._verify_restored_directory_tree(
+            tree_dst,
+            parent_dir=tree_inc,
+            expected_dirs={"": (0, 0, 0o755), "app": (0, 0, 0o755), "app/workers": (0, 0, 0o755)},
+            expected_files={"app/workers/attachment_cleanup_helper.py": (0, 0, 0o644, target_sha)},
+            expected_owner_uid=0,
+            enforce_posix=True,
+            stat_fn=_stat_wrong_file_gid,
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+            error_prefix="RECOVERY_LIB",
+            expected_readonly_meta=(0, 0, 0o700, 0o400),
+        )
+    assert exc_tree_gid.value.reason_code == "RECOVERY_LIB_FILE_META_MISMATCH"
+
+    # 3) Installer `install_from_verified_blobs`: failed recovery verification MUST keep backup_bin undeleted
+    rb_sbx = tmp_path / "inst_preserve_verify_fail"
+    pfx = rb_sbx / "usr_local"
+    sbin = pfx / "sbin"
+    lib = pfx / "lib"
+    sud = rb_sbx / "sudoers_d"
+    for d in (rb_sbx, pfx, sbin, lib, sud):
+        d.mkdir(parents=True, exist_ok=True)
+    orig_replace = os.replace
+    monkeypatch.setattr(inst, "_validate_sudoers_file", lambda _v, _s: None)
+    v1_blobs = {
+        "deploy/bin/ametheus-cleanup-test-attachment": (backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment").read_bytes() + b"\n# v1\n",
+        "app/workers/__init__.py": (backend_root / "app" / "workers" / "__init__.py").read_bytes(),
+        "app/workers/attachment_scanner_worker.py": (backend_root / "app" / "workers" / "attachment_scanner_worker.py").read_bytes(),
+        "app/workers/attachment_cleanup_helper.py": (backend_root / "app" / "workers" / "attachment_cleanup_helper.py").read_bytes() + b"\n# v1\n",
+        "deploy/sudoers/ametheus-attachment-cleanup.sudoers": (backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers").read_bytes(),
+    }
+    v2_blobs = dict(v1_blobs)
+    v2_blobs["deploy/bin/ametheus-cleanup-test-attachment"] += b"\n# v2\n"
+    inst.install_from_verified_blobs(
+        v1_blobs,
+        install_prefix=pfx,
+        sudoers_dir=sud,
+        include_sudoers=True,
+        expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+        prefix_stop_at=rb_sbx,
+        sudoers_stop_at=rb_sbx,
+        verify_visudo_binary=False,
+        enforce_posix=False,
+    )
+    dest_bin = sbin / "ametheus-cleanup-test-attachment"
+
+    def _fail_bin_rb(src: str, dst: str) -> None:
+        if Path(dst) == dest_bin and ".ametheus-cleanup-bin-rb." in Path(src).name:
+            raise OSError(errno.EIO, "Simulated restore EIO")
+        orig_replace(src, dst)
+
+    orig_verify_reg = inst._verify_restored_regular_file
+
+    def _fail_recovery_bin_verify(target_path: Path, **kw):
+        if kw.get("error_prefix") == "RECOVERY_BIN":
+            raise inst.InstallerSecurityError("RECOVERY_BIN_META_MISMATCH", "Simulated GID mismatch on recovery file")
+        return orig_verify_reg(target_path, **kw)
+
+    monkeypatch.setattr(inst.os, "replace", _fail_bin_rb)
+    monkeypatch.setattr(inst, "_verify_restored_regular_file", _fail_recovery_bin_verify)
+    cnt_visudo = {"n": 0}
+
+    def _fail_2nd_visudo(_v: Path, _s: Path) -> None:
+        cnt_visudo["n"] += 1
+        if cnt_visudo["n"] >= 2:
+            raise inst.InstallerSecurityError("SUDOERS_VALIDATION_FAILED", "post-activation failure")
+
+    monkeypatch.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo)
+    with pytest.raises(inst.InstallerSecurityError) as exc_no_del:
+        inst.install_from_verified_blobs(
+            v2_blobs,
+            install_prefix=pfx,
+            sudoers_dir=sud,
+            include_sudoers=True,
+            expected_owner_uid=os.getuid() if os.name == "posix" else 0,
+            prefix_stop_at=rb_sbx,
+            sudoers_stop_at=rb_sbx,
+            verify_visudo_binary=False,
+            enforce_posix=False,
+        )
+    assert exc_no_del.value.reason_code == "ROLLBACK_FAILED"
+    assert "RECOVERY_BIN_META_MISMATCH" in exc_no_del.value.detail
+    stage_bks = list(lib.glob(".ametheus-cleanup-stage.*/ametheus-cleanup-test-attachment.backup"))
+    assert len(stage_bks) == 1
+    assert "v1" in stage_bks[0].read_text(encoding="utf-8")
+    assert not list((lib / "ametheus-cleanup-recovery").rglob("ametheus-cleanup-test-attachment.backup"))
+
+    # 4) Exercise PY_PRESERVE directly with simulated POSIX primitives:
+    #    verifies GID enforcement on recovery file + rejects incident dirs outside recovery_root
+    py_code = _extract_py_preserve_code()
+    compile(py_code, "<PY_PRESERVE>", "exec")
+
+    py_sbx = tmp_path / "py_preserve_unit"
+    etc_d = py_sbx / "etc"
+    rec_d = etc_d / "ametheus-recovery"
+    rec_d.mkdir(parents=True)
+    outside_d = etc_d / "outside-incident"
+    outside_d.mkdir(parents=True)
+    bk_src = py_sbx / "bk.bin"
+    bk_bytes = b"trusted-backup-payload"
+    bk_src.write_bytes(bk_bytes)
+    bk_sha = hashlib.sha256(bk_bytes).hexdigest()
+
+    def _run_py_preserve_unit(
+        *,
+        existing_inc: str,
+        mismatch_rec_file_gid: bool = False,
+        mismatch_rec_dir_gid: bool = False,
+    ) -> str:
+        fake_fds: dict[int, tuple[Path, bool]] = {}
+        next_fd = {"v": 100}
+
+        def _reg(path: Path, is_dir: bool) -> int:
+            fd = next_fd["v"]
+            next_fd["v"] += 1
+            fake_fds[fd] = (path, is_dir)
+            return fd
+
+        def _open(path_str: str, flags: int, mode: int = 0o777, *, dir_fd: Optional[int] = None) -> int:
+            if dir_fd is not None:
+                base_p, _ = fake_fds[dir_fd]
+                target = base_p / path_str
+            else:
+                target = Path(path_str)
+            if flags & os.O_CREAT:
+                if target.exists():
+                    raise FileExistsError(target)
+                target.write_bytes(b"")
+                return _reg(target, False)
+            if not target.exists():
+                raise FileNotFoundError(target)
+            return _reg(target, target.is_dir())
+
+        def _stat_for(p: Path) -> os.stat_result:
+            if p == rec_d:
+                return _fake_stat_result(stat_mod.S_IFDIR | 0o700, uid=0, gid=9999 if mismatch_rec_dir_gid else 0)
+            if p.is_dir():
+                st_mode = 0o700 if (p == rec_d or p.parent == rec_d) else 0o755
+                return _fake_stat_result(stat_mod.S_IFDIR | st_mode, uid=0, gid=0)
+            if p.parent.parent == rec_d:
+                return _fake_stat_result(stat_mod.S_IFREG | 0o400, uid=0, gid=9999 if mismatch_rec_file_gid else 0)
+            return _fake_stat_result(stat_mod.S_IFREG | 0o600, uid=0, gid=0)
+
+        def _fstat(fd: int) -> os.stat_result:
+            p, _ = fake_fds[fd]
+            return _stat_for(p)
+
+        def _lstat(p_str: str) -> os.stat_result:
+            return _stat_for(Path(p_str))
+
+        def _mkdir(path_str: str, mode: int = 0o700, *, dir_fd: Optional[int] = None) -> None:
+            base_p, _ = fake_fds[dir_fd] if dir_fd is not None else (Path("."), True)
+            (base_p / path_str).mkdir(exist_ok=False)
+
+        def _unlink(path_str: str, *, dir_fd: Optional[int] = None) -> None:
+            base_p, _ = fake_fds[dir_fd] if dir_fd is not None else (Path("."), True)
+            (base_p / path_str).unlink(missing_ok=True)
+
+        fake_os = type("FakeOs", (), {
+            "O_RDONLY": os.O_RDONLY,
+            "O_WRONLY": os.O_WRONLY,
+            "O_CREAT": os.O_CREAT,
+            "O_EXCL": os.O_EXCL,
+            "O_DIRECTORY": getattr(os, "O_DIRECTORY", 0),
+            "O_NOFOLLOW": getattr(os, "O_NOFOLLOW", 0),
+            "geteuid": staticmethod(lambda: 0),
+            "open": staticmethod(_open),
+            "close": staticmethod(lambda fd: fake_fds.pop(fd, None)),
+            "dup": staticmethod(lambda fd: _reg(*fake_fds[fd])),
+            "fstat": staticmethod(_fstat),
+            "lstat": staticmethod(_lstat),
+            "mkdir": staticmethod(_mkdir),
+            "unlink": staticmethod(_unlink),
+            "fsync": staticmethod(lambda _fd: None),
+            "fchown": staticmethod(lambda _fd, _u, _g: None),
+            "fchmod": staticmethod(lambda _fd, _m: None),
+            "read": staticmethod(lambda fd, n: b"" if fd < 0 else _read_chunk(fd, n)),
+            "write": staticmethod(lambda fd, mv: _write_chunk(fd, mv)),
+        })()
+        read_offsets: dict[int, int] = {}
+
+        def _read_chunk(fd: int, n: int) -> bytes:
+            p, _ = fake_fds[fd]
+            data = p.read_bytes()
+            pos = read_offsets.get(fd, 0)
+            chunk = data[pos : pos + n]
+            read_offsets[fd] = pos + len(chunk)
+            return chunk
+
+        def _write_chunk(fd: int, mv: memoryview) -> int:
+            p, _ = fake_fds[fd]
+            with open(p, "ab") as fh:
+                fh.write(bytes(mv))
+            return len(mv)
+
+        out_buf = io.StringIO()
+        fake_sys = type("FakeSys", (), {
+            "argv": ["-", str(bk_src), str(rec_d), existing_inc, "item.bak", bk_sha, "0", "0", str(py_sbx)],
+            "stdout": out_buf,
+        })()
+        ns = {
+            "__name__": "__main__",
+            "print": lambda *a, **k: print(*a, file=out_buf, **k),
+        }
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "os", fake_os)
+            mp.setitem(sys.modules, "sys", fake_sys)
+            exec(py_code, ns)
+        return out_buf.getvalue().strip()
+
+    with pytest.raises(RuntimeError, match="descendant"):
+        _run_py_preserve_unit(existing_inc=str(outside_d))
+
+    with pytest.raises(RuntimeError, match="cannot equal recovery root"):
+        _run_py_preserve_unit(existing_inc=str(rec_d))
+
+    with pytest.raises(RuntimeError, match="untrusted owner/gid"):
+        _run_py_preserve_unit(existing_inc="", mismatch_rec_dir_gid=True)
+
+    with pytest.raises(RuntimeError, match="recovery file metadata verification failed"):
+        _run_py_preserve_unit(existing_inc="", mismatch_rec_file_gid=True)
+
+    ok_out = _run_py_preserve_unit(existing_inc="")
+    _, created_file = ok_out.split("|", 1)
+    assert Path(created_file).read_bytes() == bk_bytes
+    assert bk_src.exists() and bk_src.read_bytes() == bk_bytes
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux O_NOFOLLOW, O_DIRECTORY, real symlinks, and POSIX UID/GID")
+def test_linux_bootstrap_recovery_gid_and_incident_descendant_security(tmp_path):
+    """
+    Real Linux subprocess verification for `preserve_backup_to_recovery()`:
+    - Rejects incorrect GID on recovery directory, incident directory, and preserved recovery file,
+    - Rejects RECOVERY_INCIDENT_DIR outside RECOVERY_DIR or equal to RECOVERY_DIR or via '..',
+    - Rejects symlink planted anywhere in the recovery/incident directory chain,
+    - Leaves original backup intact and hardened (0o400) whenever preservation fails.
+    """
+    import hashlib
+    import stat as stat_mod
+    import subprocess
+
+    uid = str(os.getuid())
+    gid = str(os.getgid())
+    bad_gid = str(os.getgid() + 1)
+    fn_start = _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE.index("preserve_backup_to_recovery() {")
+    fn_end = _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE.index("\ncleanup() {", fn_start)
+    preserve_fn_src = _LINUX_BOOTSTRAP_SCRIPT_TEMPLATE[fn_start:fn_end]
+
+    def _invoke_preserve(
+        case_name: str,
+        *,
+        expected_gid: str = gid,
+        preset_incident_dir: str = "",
+        create_recovery_dir: bool = False,
+        symlink_recovery_to: Optional[Path] = None,
+        symlink_nested_incident: bool = False,
+    ) -> tuple[subprocess.CompletedProcess, Path, Path, Path]:
+        case_dir = tmp_path / case_name
+        etc_dir = case_dir / "etc_ametheus"
+        dest_sbin = case_dir / "usr_local_sbin"
+        rec_dir = etc_dir / "ametheus-recovery"
+        for d in (case_dir, etc_dir, dest_sbin):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o755)
+        if symlink_recovery_to is not None:
+            os.symlink(symlink_recovery_to, rec_dir)
+        elif create_recovery_dir:
+            rec_dir.mkdir(mode=0o700)
+        if symlink_nested_incident:
+            rec_dir.mkdir(exist_ok=True)
+            os.chmod(rec_dir, 0o700)
+            decoy_inc = case_dir / "decoy_inc"
+            decoy_inc.mkdir(mode=0o700)
+            os.symlink(decoy_inc, rec_dir / "nested-sym")
+
+        bk_file = dest_sbin / ".ametheus-install.bk.1234"
+        bk_payload = b"#!/bin/sh\necho old-v1-trusted\n"
+        bk_file.write_bytes(bk_payload)
+        os.chmod(bk_file, 0o400)
+        bk_sha = hashlib.sha256(bk_payload).hexdigest()
+
+        bash_driver = (
+            "set -euo pipefail\n"
+            f'RECOVERY_DIR="{rec_dir}"\n'
+            f'RECOVERY_INCIDENT_DIR="{preset_incident_dir}"\n'
+            f'EXPECTED_UID="{uid}"\n'
+            f'EXPECTED_GID="{expected_gid}"\n'
+            f'CHAIN_STOP_AT="{case_dir}"\n'
+            f'BK_INST="{bk_file}"\n'
+            'BK_MAN=""\n'
+            f"{preserve_fn_src}\n"
+            f'preserve_backup_to_recovery "{bk_file}" "ametheus-install-cleanup-helper.bak" "{bk_sha}"\n'
+        )
+        proc = subprocess.run(["bash", "-c", bash_driver], capture_output=True, text=True, check=False)
+        return proc, rec_dir, bk_file, etc_dir
+
+    # 1) Wrong GID on existing recovery root -> fails & original backup survives in place (0o400)
+    proc_bad_gid, rec_1, bk_1, _ = _invoke_preserve("bad_gid_rec", expected_gid=bad_gid, create_recovery_dir=True)
+    assert proc_bad_gid.returncode != 0
+    assert bk_1.exists() and stat_mod.S_IMODE(os.lstat(bk_1).st_mode) == 0o400
+    assert not list(rec_1.rglob("*.bak*"))
+
+    # 2) Wrong GID on file/new dir verification -> fails & original backup survives
+    proc_bad_file_gid, rec_2, bk_2, _ = _invoke_preserve("bad_gid_new", expected_gid=bad_gid, create_recovery_dir=False)
+    assert proc_bad_file_gid.returncode != 0
+    assert bk_2.exists() and stat_mod.S_IMODE(os.lstat(bk_2).st_mode) == 0o400
+    assert not rec_2.exists() or not list(rec_2.rglob("*.bak*"))
+
+    # 3) Incident dir outside recovery_root (sibling under etc, '..', or equal to rec_root) -> rejected
+    case_out = tmp_path / "outside_inc_case"
+    outside_inc = case_out / "etc_ametheus" / "outside-incident"
+    outside_inc.mkdir(parents=True)
+    os.chmod(outside_inc, 0o700)
+    proc_out, rec_3, bk_3, _ = _invoke_preserve(
+        "outside_inc_case", create_recovery_dir=True, preset_incident_dir=str(outside_inc)
+    )
+    assert proc_out.returncode != 0
+    assert bk_3.exists() and stat_mod.S_IMODE(os.lstat(bk_3).st_mode) == 0o400
+    assert not list(outside_inc.iterdir())
+    assert not list(rec_3.rglob("*.bak*"))
+
+    proc_eq, _, bk_eq, _ = _invoke_preserve(
+        "eq_rec_case",
+        create_recovery_dir=True,
+        preset_incident_dir=str(tmp_path / "eq_rec_case" / "etc_ametheus" / "ametheus-recovery"),
+    )
+    assert proc_eq.returncode != 0
+    assert bk_eq.exists()
+
+    proc_dotdot, _, bk_dd, _ = _invoke_preserve(
+        "dotdot_case",
+        create_recovery_dir=True,
+        preset_incident_dir=str(tmp_path / "dotdot_case" / "etc_ametheus" / "ametheus-recovery" / ".." / "etc_ametheus"),
+    )
+    assert proc_dotdot.returncode != 0
+    assert bk_dd.exists()
+
+    # 4) Symlinked nested incident dir -> rejected by O_NOFOLLOW
+    proc_sym, _, bk_sym, _ = _invoke_preserve(
+        "sym_nested_case",
+        symlink_nested_incident=True,
+        preset_incident_dir=str(tmp_path / "sym_nested_case" / "etc_ametheus" / "ametheus-recovery" / "nested-sym"),
+    )
+    assert proc_sym.returncode != 0
+    assert bk_sym.exists()
+    assert not list((tmp_path / "sym_nested_case" / "decoy_inc").iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux dir_fd, O_NOFOLLOW, O_NONBLOCK, real symlinks, and mkfifo")
+def test_linux_recovery_incident_dir_and_harden_descriptor_anchoring(tmp_path, monkeypatch):
+    """
+    Regression tests for descriptor-anchored `_ensure_recovery_incident_dir` and
+    `_harden_in_place_backup` in `deploy/bin/ametheus-install-cleanup-helper`:
+    - Symlinked or group-writable recovery ancestor is rejected BEFORE mkdir/chmod/chown runs,
+    - Pre-existing symlink at recovery_root is rejected without touching decoy target,
+    - Post-open inode substitution race on recovery_root or incident_dir is rejected,
+    - `_harden_in_place_backup` never follows symlinked targets, nested symlinks, or symlinked ancestors,
+    - `_harden_in_place_backup` skips FIFOs via O_NONBLOCK without hanging while hardening real files/dirs,
+    - Post-write inode substitution during `install_from_verified_blobs` recovery keeps original stage backup.
+    """
+    import stat as stat_mod
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+    uid = os.getuid()
+    gid = os.getgid()
+
+    # 1) Symlinked ancestor of recovery_root rejected BEFORE mkdir/chmod/chown
+    sbx_anc = tmp_path / "anc_symlink"
+    decoy_anc = tmp_path / "decoy_anc_target"
+    sbx_anc.mkdir(mode=0o755)
+    decoy_anc.mkdir(mode=0o755)
+    sym_lib = sbx_anc / "lib"
+    os.symlink(decoy_anc, sym_lib)
+    with pytest.raises(inst.InstallerSecurityError) as exc_anc:
+        inst._ensure_recovery_incident_dir(
+            sym_lib / "ametheus-cleanup-recovery",
+            ancestor_stop_at=sbx_anc,
+            expected_owner_uid=uid,
+            owner_gid=gid,
+            enforce_posix=True,
+            stat_fn=os.lstat,
+            access_fn=os.access,
+            geteuid_fn=os.geteuid,
+        )
+    assert exc_anc.value.reason_code == "RECOVERY_SYMLINK_REJECTED"
+    assert not list(decoy_anc.iterdir())
+
+    # 2) Group-writable ancestor directory rejected BEFORE recovery_root mkdir
+    sbx_perm = tmp_path / "anc_writable"
+    bad_lib = sbx_perm / "lib"
+    sbx_perm.mkdir(mode=0o755)
+    bad_lib.mkdir(mode=0o775)
+    os.chmod(bad_lib, 0o775)
+    rec_under_bad = bad_lib / "ametheus-cleanup-recovery"
+    with pytest.raises(inst.InstallerSecurityError) as exc_perm:
+        inst._ensure_recovery_incident_dir(
+            rec_under_bad,
+            ancestor_stop_at=sbx_perm,
+            expected_owner_uid=uid,
+            owner_gid=gid,
+            enforce_posix=True,
+            stat_fn=os.lstat,
+            access_fn=os.access,
+            geteuid_fn=os.geteuid,
+        )
+    assert exc_perm.value.reason_code == "RECOVERY_TAMPERED_PERMISSIONS"
+    assert not rec_under_bad.exists()
+
+    # 3) Pre-existing symlink at recovery_root rejected without touching decoy target
+    sbx_rec_sym = tmp_path / "rec_symlink"
+    decoy_rec = tmp_path / "decoy_rec_dir"
+    (sbx_rec_sym / "lib").mkdir(parents=True)
+    os.chmod(sbx_rec_sym, 0o755)
+    os.chmod(sbx_rec_sym / "lib", 0o755)
+    decoy_rec.mkdir(mode=0o755)
+    os.symlink(decoy_rec, sbx_rec_sym / "lib" / "ametheus-cleanup-recovery")
+    with pytest.raises(inst.InstallerSecurityError) as exc_rec_sym:
+        inst._ensure_recovery_incident_dir(
+            sbx_rec_sym / "lib" / "ametheus-cleanup-recovery",
+            ancestor_stop_at=sbx_rec_sym,
+            expected_owner_uid=uid,
+            owner_gid=gid,
+            enforce_posix=True,
+            stat_fn=os.lstat,
+            access_fn=os.access,
+            geteuid_fn=os.geteuid,
+        )
+    assert exc_rec_sym.value.reason_code == "RECOVERY_SYMLINK_REJECTED"
+    assert stat_mod.S_IMODE(os.lstat(decoy_rec).st_mode) == 0o755
+
+    # 4) Inode-swap race on recovery_root and on newly allocated incident_dir rejected by _same_inode_no_symlink
+    sbx_race = tmp_path / "rec_race"
+    (sbx_race / "lib" / "ametheus-cleanup-recovery").mkdir(parents=True)
+    os.chmod(sbx_race, 0o755)
+    os.chmod(sbx_race / "lib", 0o755)
+    os.chmod(sbx_race / "lib" / "ametheus-cleanup-recovery", 0o700)
+    orig_lstat = os.lstat
+
+    def _spoof_rec_ino(p: str) -> os.stat_result:
+        st = orig_lstat(p)
+        if Path(p) == sbx_race / "lib" / "ametheus-cleanup-recovery":
+            return os.stat_result((st.st_mode, st.st_ino + 99999, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(inst.os, "lstat", _spoof_rec_ino)
+        with pytest.raises(inst.InstallerSecurityError) as exc_race_rec:
+            inst._ensure_recovery_incident_dir(
+                sbx_race / "lib" / "ametheus-cleanup-recovery",
+                ancestor_stop_at=sbx_race,
+                expected_owner_uid=uid,
+                owner_gid=gid,
+                enforce_posix=True,
+                stat_fn=orig_lstat,
+                access_fn=os.access,
+                geteuid_fn=os.geteuid,
+            )
+        assert exc_race_rec.value.reason_code == "RECOVERY_SYMLINK_REJECTED"
+
+    def _spoof_inc_ino(p: str) -> os.stat_result:
+        st = orig_lstat(p)
+        if Path(p).parent == sbx_race / "lib" / "ametheus-cleanup-recovery" and Path(p).name.startswith("rollback-"):
+            return os.stat_result((st.st_mode, st.st_ino + 99999, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(inst.os, "lstat", _spoof_inc_ino)
+        with pytest.raises(inst.InstallerSecurityError) as exc_race_inc:
+            inst._ensure_recovery_incident_dir(
+                sbx_race / "lib" / "ametheus-cleanup-recovery",
+                ancestor_stop_at=sbx_race,
+                expected_owner_uid=uid,
+                owner_gid=gid,
+                enforce_posix=True,
+                stat_fn=orig_lstat,
+                access_fn=os.access,
+                geteuid_fn=os.geteuid,
+            )
+        assert exc_race_inc.value.reason_code == "RECOVERY_INCIDENT_INVALID_TYPE"
+
+    # 5) _harden_in_place_backup: symlink immunity, ancestor symlink immunity, inode-swap immunity, and FIFO O_NONBLOCK
+    sbx_harden = tmp_path / "harden_tests"
+    sbx_harden.mkdir(mode=0o755)
+    decoy_file = tmp_path / "decoy_harden_file"
+    decoy_file.write_text("do-not-chmod", encoding="utf-8")
+    os.chmod(decoy_file, 0o644)
+
+    # 5a) Direct symlink target
+    sym_bk = sbx_harden / "direct_sym.bak"
+    os.symlink(decoy_file, sym_bk)
+    inst._harden_in_place_backup(sym_bk, expected_owner_uid=uid, owner_gid=gid, ancestor_stop_at=sbx_harden)
+    assert stat_mod.S_IMODE(os.lstat(decoy_file).st_mode) == 0o644
+
+    # 5b) Symlinked ancestor directory
+    real_sub = tmp_path / "real_sub_target"
+    real_sub.mkdir(mode=0o755)
+    real_sub_file = real_sub / "target.bak"
+    real_sub_file.write_text("untouched", encoding="utf-8")
+    os.chmod(real_sub_file, 0o644)
+    sym_parent = sbx_harden / "sym_parent"
+    os.symlink(real_sub, sym_parent)
+    inst._harden_in_place_backup(sym_parent / "target.bak", expected_owner_uid=uid, owner_gid=gid, ancestor_stop_at=sbx_harden)
+    assert stat_mod.S_IMODE(os.lstat(real_sub_file).st_mode) == 0o644
+
+    # 5c) Directory tree containing real files + nested subdir + nested symlink + FIFO
+    bk_tree = sbx_harden / "bk_tree"
+    bk_sub = bk_tree / "nested"
+    bk_sub.mkdir(parents=True)
+    os.chmod(bk_tree, 0o755)
+    os.chmod(bk_sub, 0o755)
+    f_top = bk_tree / "top.py"
+    f_nested = bk_sub / "inner.py"
+    f_top.write_text("top", encoding="utf-8")
+    f_nested.write_text("inner", encoding="utf-8")
+    os.chmod(f_top, 0o644)
+    os.chmod(f_nested, 0o644)
+    os.symlink(decoy_file, bk_sub / "evil_link")
+    os.mkfifo(bk_sub / "evil_fifo")
+
+    inst._harden_in_place_backup(bk_tree, expected_owner_uid=uid, owner_gid=gid, ancestor_stop_at=sbx_harden)
+    assert stat_mod.S_IMODE(os.lstat(bk_tree).st_mode) == 0o700
+    assert stat_mod.S_IMODE(os.lstat(bk_sub).st_mode) == 0o700
+    assert stat_mod.S_IMODE(os.lstat(f_top).st_mode) == 0o400
+    assert stat_mod.S_IMODE(os.lstat(f_nested).st_mode) == 0o400
+    assert stat_mod.S_IMODE(os.lstat(decoy_file).st_mode) == 0o644
+
+    # 5d) Inode-swap race during _harden_in_place_backup leaves real file untouched
+    race_file = sbx_harden / "race_target.bak"
+    race_file.write_text("race", encoding="utf-8")
+    os.chmod(race_file, 0o644)
+
+    def _spoof_harden_ino(p: str) -> os.stat_result:
+        st = orig_lstat(p)
+        if Path(p) == race_file:
+            return os.stat_result((st.st_mode, st.st_ino + 77777, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(inst.os, "lstat", _spoof_harden_ino)
+        inst._harden_in_place_backup(race_file, expected_owner_uid=uid, owner_gid=gid, ancestor_stop_at=sbx_harden)
+    assert stat_mod.S_IMODE(os.lstat(race_file).st_mode) == 0o644
+
+    # 6) Post-write inode substitution during install_from_verified_blobs recovery verification
+    #    rejects recovery copy, unlinks it safely via inc_fd, and preserves hardened stage backup!
+    sbx_e2e = tmp_path / "e2e_recovery_inode_race"
+    pfx = sbx_e2e / "usr_local"
+    sbin = pfx / "sbin"
+    lib = pfx / "lib"
+    sud = sbx_e2e / "sudoers_d"
+    for d in (sbx_e2e, pfx, sbin, lib, sud):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o755)
+    os.chmod(sud, 0o750)
+
+    v1_blobs = {
+        "deploy/bin/ametheus-cleanup-test-attachment": (backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment").read_bytes() + b"\n# v1\n",
+        "app/workers/__init__.py": (backend_root / "app" / "workers" / "__init__.py").read_bytes(),
+        "app/workers/attachment_scanner_worker.py": (backend_root / "app" / "workers" / "attachment_scanner_worker.py").read_bytes(),
+        "app/workers/attachment_cleanup_helper.py": (backend_root / "app" / "workers" / "attachment_cleanup_helper.py").read_bytes() + b"\n# v1\n",
+        "deploy/sudoers/ametheus-attachment-cleanup.sudoers": (backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers").read_bytes(),
+    }
+    v2_blobs = dict(v1_blobs)
+    v2_blobs["deploy/bin/ametheus-cleanup-test-attachment"] += b"\n# v2\n"
+
+    orig_replace = os.replace
+    with monkeypatch.context() as mp:
+        mp.setattr(inst, "_validate_sudoers_file", lambda _v, _s: None)
+        inst.install_from_verified_blobs(
+            v1_blobs,
+            install_prefix=pfx,
+            sudoers_dir=sud,
+            include_sudoers=True,
+            expected_owner_uid=uid,
+            prefix_stop_at=sbx_e2e,
+            sudoers_stop_at=sbx_e2e,
+            verify_visudo_binary=False,
+            enforce_posix=True,
+        )
+
+    dest_bin = sbin / "ametheus-cleanup-test-attachment"
+
+    def _fail_bin_rb(src: str, dst: str) -> None:
+        if Path(dst) == dest_bin and ".ametheus-cleanup-bin-rb." in Path(src).name:
+            raise OSError(errno.EIO, "Simulated restore EIO")
+        orig_replace(src, dst)
+
+    cnt_visudo = {"n": 0}
+
+    def _fail_2nd_visudo(_v: Path, _s: Path) -> None:
+        cnt_visudo["n"] += 1
+        if cnt_visudo["n"] >= 2:
+            raise inst.InstallerSecurityError("SUDOERS_VALIDATION_FAILED", "post-activation failure")
+
+    def _spoof_rec_file_ino(p: str) -> os.stat_result:
+        st = orig_lstat(p)
+        if Path(p).name == "ametheus-cleanup-test-attachment.backup" and "ametheus-cleanup-recovery" in str(p):
+            return os.stat_result((st.st_mode, st.st_ino + 55555, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+        return st
+
+    with monkeypatch.context() as mp:
+        mp.setattr(inst.os, "replace", _fail_bin_rb)
+        mp.setattr(inst, "_validate_sudoers_file", _fail_2nd_visudo)
+        mp.setattr(inst.os, "lstat", _spoof_rec_file_ino)
+        with pytest.raises(inst.InstallerSecurityError) as exc_e2e:
+            inst.install_from_verified_blobs(
+                v2_blobs,
+                install_prefix=pfx,
+                sudoers_dir=sud,
+                include_sudoers=True,
+                expected_owner_uid=uid,
+                prefix_stop_at=sbx_e2e,
+                sudoers_stop_at=sbx_e2e,
+                verify_visudo_binary=False,
+                enforce_posix=True,
+            )
+    assert exc_e2e.value.reason_code == "ROLLBACK_FAILED"
+    assert "RECOVERY_BIN_SYMLINK_REJECTED" in exc_e2e.value.detail
+    assert not list((lib / "ametheus-cleanup-recovery").rglob("ametheus-cleanup-test-attachment.backup"))
+    surviving_bks = list(lib.glob(".ametheus-cleanup-stage.*/ametheus-cleanup-test-attachment.backup"))
+    assert len(surviving_bks) == 1
+    assert "# v1" in surviving_bks[0].read_text(encoding="utf-8")
+    assert stat_mod.S_IMODE(os.lstat(surviving_bks[0]).st_mode) == 0o400
+
+
+@pytest.mark.asyncio
+async def test_verification_attachment_download_requires_super_admin_and_checks_both_flags(mock_db, tmp_path):
+    """
+    `get_support_attachment` must deny verification attachment downloads for PLAYER, ORGANIZER,
+    and ADMIN (even if `uploaded_by` matches, and when either `is_verification_test` OR
+    `verification_marker` is present), allowing only SUPER_ADMIN while keeping ordinary ticket
+    attachments accessible to staff/owners.
+    """
+    from app.services.attachment_storage import get_attachment_dirs, move_attachment_atomic, safe_attachment_path
+
+    player = User(id="dl_pl_1", email="pl@example.com", username="dl_pl", role="PLAYER")
+    organizer = User(id="dl_org_1", email="org@example.com", username="dl_org", role="ORGANIZER")
+    admin = User(id="dl_adm_1", email="adm@example.com", username="dl_adm", role="ADMIN")
+    super_admin = User(id="dl_sa_1", email="sa@ametheus.gg", username="dl_sa", role="SUPER_ADMIN")
+    other_player = User(id="dl_pl_2", email="pl2@example.com", username="dl_pl2", role="PLAYER")
+
+    dirs = get_attachment_dirs(ensure_exists=True)
+    dirs.clean.mkdir(parents=True, exist_ok=True)
+
+    async def _seed_clean_attachment(
+        *,
+        is_verification_test: bool,
+        verification_marker: str | None,
+        uploaded_by: str,
+    ) -> str:
+        att = await ingest_attachment_bytes_to_quarantine(
+            mock_db,
+            raw_bytes_or_chunks=MINIMAL_PNG,
+            original_filename="auth_check.png",
+            uploaded_by=uploaded_by,
+        )
+        aid = att["id"]
+        move_attachment_atomic(
+            safe_attachment_path(dirs.quarantine, aid),
+            safe_attachment_path(dirs.clean, aid),
+        )
+        await mock_db.support_attachments.update_one(
+            {"_id": aid},
+            {
+                "$set": {
+                    "scan_status": "clean",
+                    "is_verification_test": is_verification_test,
+                    "verification_marker": verification_marker,
+                }
+            },
+        )
+        return aid
+
+    # 1) Both flags set; uploaded_by set to organizer to verify uploader ownership never bypasses RBAC
+    both_id = await _seed_clean_attachment(
+        is_verification_test=True,
+        verification_marker=VERIFICATION_MARKER_VALUE,
+        uploaded_by=organizer.id,
+    )
+    # 2) Only is_verification_test flag set (verification_marker cleared)
+    flag_only_id = await _seed_clean_attachment(
+        is_verification_test=True,
+        verification_marker=None,
+        uploaded_by=admin.id,
+    )
+    # 3) Only verification_marker set (is_verification_test False)
+    marker_only_id = await _seed_clean_attachment(
+        is_verification_test=False,
+        verification_marker=VERIFICATION_MARKER_VALUE,
+        uploaded_by=player.id,
+    )
+    # 4) Ordinary support attachment control (both flags falsy)
+    normal_id = await _seed_clean_attachment(
+        is_verification_test=False,
+        verification_marker=None,
+        uploaded_by=player.id,
+    )
+
+    active_user = {"u": super_admin}
+    app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_current_user] = lambda: active_user["u"]
+
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            for vid in (both_id, flag_only_id, marker_only_id):
+                for denied_user in (player, organizer, admin):
+                    active_user["u"] = denied_user
+                    resp = await ac.get(f"/api/v1/support/attachments/{vid}")
+                    assert resp.status_code == 403, f"Expected 403 for role={denied_user.role} on {vid}, got {resp.status_code}"
+
+                active_user["u"] = super_admin
+                ok_resp = await ac.get(f"/api/v1/support/attachments/{vid}")
+                assert ok_resp.status_code == 200
+                assert ok_resp.content == MINIMAL_PNG
+
+            # Control: ordinary attachment works for owner + staff, denied for unrelated player
+            for allowed_user in (player, organizer, admin, super_admin):
+                active_user["u"] = allowed_user
+                ok_norm = await ac.get(f"/api/v1/support/attachments/{normal_id}")
+                assert ok_norm.status_code == 200
+                assert ok_norm.content == MINIMAL_PNG
+
+            active_user["u"] = other_player
+            denied_norm = await ac.get(f"/api/v1/support/attachments/{normal_id}")
+            assert denied_norm.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux mkfifo, O_NOFOLLOW, and O_NONBLOCK")
+def test_linux_installer_fifo_fails_closed_without_hanging(tmp_path):
+    """
+    Regression test for `_read_regular_file_once_nofollow` O_NONBLOCK fix in
+    `deploy/bin/ametheus-install-cleanup-helper`: named FIFOs inside `--source-dir`,
+    manifest path, or destination trees fail closed immediately without blocking.
+    """
+    import hashlib
+    import shutil
+    import subprocess
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+    installer_script = backend_root / "deploy" / "bin" / "ametheus-install-cleanup-helper"
+
+    # 1) Direct FIFO inside --source-dir read via _read_regular_file_once_nofollow fails immediately
+    src_dir = tmp_path / "src_fifo"
+    (src_dir / "deploy" / "bin").mkdir(parents=True)
+    (src_dir / "deploy" / "sudoers").mkdir(parents=True)
+    (src_dir / "app" / "workers").mkdir(parents=True)
+    for rel in (
+        "deploy/bin/ametheus-cleanup-test-attachment",
+        "deploy/sudoers/ametheus-attachment-cleanup.sudoers",
+        "app/workers/__init__.py",
+        "app/workers/attachment_scanner_worker.py",
+    ):
+        (src_dir / rel).write_bytes((backend_root / rel).read_bytes())
+
+    fifo_source = src_dir / "app" / "workers" / "attachment_cleanup_helper.py"
+    os.mkfifo(fifo_source)
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_direct:
+        inst._read_regular_file_once_nofollow(
+            src_dir,
+            "app/workers/attachment_cleanup_helper.py",
+            max_bytes=inst.MAX_SOURCE_FILE_BYTES,
+        )
+    assert exc_direct.value.reason_code == "SOURCE_NOT_REGULAR_FILE"
+
+    # 2) Subprocess execution against isolated root-layout sandbox does NOT hang (completes < 5s)
+    man_file = tmp_path / "manifest.json"
+    man_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "files": {
+                rel: hashlib.sha256((backend_root / rel).read_bytes()).hexdigest()
+                for rel in inst.ALL_MANIFEST_FILES
+            },
+        }
+    ).encode("utf-8")
+    man_file.write_bytes(man_bytes)
+    man_sha = hashlib.sha256(man_bytes).hexdigest()
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_sources:
+        inst.read_and_verify_sources(
+            src_dir,
+            json.loads(man_bytes.decode("utf-8"))["files"],
+            include_sudoers=True,
+        )
+    assert exc_sources.value.reason_code == "SOURCE_NOT_REGULAR_FILE"
+
+    # Also prove manifest FIFO fails closed without hanging
+    fifo_manifest = tmp_path / "fifo_manifest.json"
+    os.mkfifo(fifo_manifest)
+    with pytest.raises(inst.InstallerSecurityError) as exc_man_fifo:
+        inst.load_and_verify_manifest(
+            fifo_manifest,
+            source_dir=src_dir,
+            expected_manifest_sha256=man_sha,
+            enforce_posix=True,
+        )
+    assert exc_man_fifo.value.reason_code == "SOURCE_NOT_REGULAR_FILE"
+
+    # Real isolated `-IBS` python subprocess invocation reading FIFO via installer entrypoint completes cleanly (< 5s)
+    sbin_dir = tmp_path / "sbin"
+    sbin_dir.mkdir(mode=0o755)
+    inst_copy = sbin_dir / "ametheus-install-cleanup-helper"
+    inst_copy.write_bytes(installer_script.read_bytes())
+    os.chmod(sbin_dir, 0o755)
+    os.chmod(inst_copy, 0o755)
+    os.chmod(tmp_path, 0o755)
+
+    runner_py = (
+        f"import importlib.machinery, importlib.util, pathlib, json; "
+        f"p = pathlib.Path({str(inst_copy)!r}); "
+        f"loader = importlib.machinery.SourceFileLoader('inst_fifo', str(p)); "
+        f"spec = importlib.util.spec_from_loader('inst_fifo', loader); "
+        f"mod = importlib.util.module_from_spec(spec); loader.exec_module(mod); "
+        f"code, res = mod.run_installer_entrypoint("
+        f"['--source-dir', {str(src_dir)!r}, '--manifest', {str(man_file)!r}, "
+        f"'--expected-manifest-sha256', {man_sha!r}, '--json'], "
+        f"installer_path=p, installer_stop_at=pathlib.Path({str(tmp_path)!r}), "
+        f"expected_owner_uid={os.getuid()}, "
+        f"enforce_posix=True, geteuid_fn=lambda: {os.getuid()}, modules_override={{}}); "
+        f"print(json.dumps({{'code': code, 'res': res}}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-IBS", "-c", runner_py],
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    assert proc.returncode == 0
+    sub_out = json.loads(proc.stdout.strip())
+    assert sub_out["code"] == 1
+    assert sub_out["res"]["reason_code"] == "SOURCE_NOT_REGULAR_FILE"
+
+    # 3) FIFO inside destination tree read by _snapshot_directory_tree fails closed immediately
+    dest_root = tmp_path / "dest_tree"
+    dest_root.mkdir(mode=0o755)
+    os.mkfifo(dest_root / "pipe_entry")
+    p_fd = os.open(str(tmp_path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with pytest.raises(inst.InstallerSecurityError) as exc_dest_fifo:
+            inst._snapshot_directory_tree(
+                dest_root,
+                parent_dir=tmp_path,
+                parent_dir_fd=p_fd,
+                expected_owner_uid=os.getuid(),
+                enforce_posix=False,
+                stat_fn=os.lstat,
+                access_fn=os.access,
+                geteuid_fn=os.geteuid,
+                error_prefix="DEST",
+            )
+        assert exc_dest_fifo.value.reason_code == "DEST_NOT_REGULAR_FILE"
+    finally:
+        os.close(p_fd)
+        shutil.rmtree(src_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_hardlinks_rejected_across_all_four_regular_file_helpers(mock_db, tmp_path):
+    """
+    Enforces `st_nlink == 1` against intra-UID hard links across all four regular-file
+    verification/unlink helpers:
+    1) Installer (`deploy/bin/ametheus-install-cleanup-helper`)
+    2) Cleanup helper (`app/workers/attachment_cleanup_helper.py`)
+    3) Scanner worker (`app/workers/attachment_scanner_worker.py`)
+    4) Attachment storage (`app/services/attachment_storage.py` + `get_support_attachment`)
+    """
+    import hashlib
+    from app.services.attachment_storage import get_attachment_dirs, open_verified_regular_file
+    from app.workers.attachment_scanner_worker import (
+        HardLinkError,
+        InodeMismatchError,
+        ScanRequest,
+        SpecialFileError,
+        _open_dir_fd_ctx,
+        _open_regular_file_ro,
+        check_regular_file,
+        process_scan_request,
+        read_verified_receipt_at_fd,
+        unlinkat_inode_verified,
+        write_receipt_atomic,
+        build_receipt_payload,
+    )
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+
+    # 1) Installer rejects intra-UID hard-linked source, manifest, and dest/restored files
+    victim_src = tmp_path / "protected_victim_src.txt"
+    victim_src.write_bytes((backend_root / "app" / "workers" / "attachment_cleanup_helper.py").read_bytes())
+
+    src_dir = tmp_path / "installer_src"
+    (src_dir / "deploy" / "bin").mkdir(parents=True)
+    (src_dir / "deploy" / "sudoers").mkdir(parents=True)
+    (src_dir / "app" / "workers").mkdir(parents=True)
+    for rel in (
+        "deploy/bin/ametheus-cleanup-test-attachment",
+        "deploy/sudoers/ametheus-attachment-cleanup.sudoers",
+        "app/workers/__init__.py",
+        "app/workers/attachment_scanner_worker.py",
+    ):
+        (src_dir / rel).write_bytes((backend_root / rel).read_bytes())
+
+    hl_src = src_dir / "app" / "workers" / "attachment_cleanup_helper.py"
+    os.link(victim_src, hl_src)
+    assert os.lstat(hl_src).st_nlink == 2
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_inst_src:
+        inst._read_regular_file_once_nofollow(
+            src_dir,
+            "app/workers/attachment_cleanup_helper.py",
+            max_bytes=inst.MAX_SOURCE_FILE_BYTES,
+        )
+    assert exc_inst_src.value.reason_code == "SOURCE_HARDLINK_REJECTED"
+
+    manifest_map = {
+        rel: hashlib.sha256((backend_root / rel).read_bytes()).hexdigest()
+        for rel in inst.ALL_MANIFEST_FILES
+    }
+    manifest_map["app/workers/attachment_cleanup_helper.py"] = hashlib.sha256(victim_src.read_bytes()).hexdigest()
+    with pytest.raises(inst.InstallerSecurityError) as exc_inst_all:
+        inst.read_and_verify_sources(src_dir, manifest_map, include_sudoers=True)
+    assert exc_inst_all.value.reason_code == "SOURCE_HARDLINK_REJECTED"
+
+    # Hard-linked manifest also rejected
+    man_orig = tmp_path / "man_orig.json"
+    man_bytes = json.dumps({"schema_version": 1, "files": manifest_map}).encode("utf-8")
+    man_orig.write_bytes(man_bytes)
+    man_hl = tmp_path / "man_hl.json"
+    os.link(man_orig, man_hl)
+    assert os.lstat(man_hl).st_nlink == 2
+    with pytest.raises(inst.InstallerSecurityError) as exc_man_hl:
+        inst.load_and_verify_manifest(
+            man_hl,
+            source_dir=src_dir,
+            expected_manifest_sha256=hashlib.sha256(man_bytes).hexdigest(),
+            enforce_posix=False,
+        )
+    assert exc_man_hl.value.reason_code == "MANIFEST_HARDLINK_REJECTED"
+
+    # Hard-linked file in snapshot & verify_restored rejected
+    snap_dir = tmp_path / "snap_hl"
+    snap_dir.mkdir()
+    os.link(victim_src, snap_dir / "linked.py")
+    parent_dfd = os.open(str(tmp_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)) if inst._supports_posix_dir_fd() else None
+    try:
+        with pytest.raises(inst.InstallerSecurityError) as exc_snap_hl:
+            inst._snapshot_directory_tree(
+                snap_dir,
+                parent_dir=tmp_path,
+                parent_dir_fd=parent_dfd,
+                expected_owner_uid=os.getuid() if hasattr(os, "getuid") else 0,
+                enforce_posix=False,
+                stat_fn=os.lstat,
+                access_fn=os.access,
+                geteuid_fn=getattr(os, "geteuid", lambda: 0),
+                error_prefix="DEST",
+            )
+        assert exc_snap_hl.value.reason_code == "DEST_HARDLINK_REJECTED"
+    finally:
+        if parent_dfd is not None:
+            os.close(parent_dfd)
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_rest_hl:
+        inst._verify_restored_regular_file(
+            snap_dir / "linked.py",
+            parent_dir=snap_dir,
+            expected_meta=(0, 0, 0o644),
+            expected_sha256=hashlib.sha256(victim_src.read_bytes()).hexdigest(),
+            expected_owner_uid=os.getuid() if hasattr(os, "getuid") else 0,
+            enforce_posix=False,
+            stat_fn=os.lstat,
+            access_fn=os.access,
+            geteuid_fn=getattr(os, "geteuid", lambda: 0),
+            error_prefix="RECOVERY",
+        )
+    assert exc_rest_hl.value.reason_code == "RECOVERY_HARDLINK_REJECTED"
+    assert victim_src.exists()
+
+    # 2) Cleanup helper rejects intra-UID hard links in clean/, blocked/, tmp/receipts/, tmp/staging/
+    cfg = _worker_cfg(tmp_path)
+    protected = tmp_path / "outside_important_file.bin"
+    protected.write_bytes(b"MUST_NOT_UNLINK_OR_SCAN")
+
+    clean_hl_uid = str(uuid.uuid4())
+    os.link(protected, cfg.clean_dir / clean_hl_uid)
+    assert os.lstat(cfg.clean_dir / clean_hl_uid).st_nlink == 2
+    with pytest.raises(CleanupSecurityError) as exc_cl_hl:
+        run_root_cleanup(cfg, attachment_id=clean_hl_uid, scope="clean")
+    assert exc_cl_hl.value.reason_code == "HARDLINK_REJECTED"
+    assert (cfg.clean_dir / clean_hl_uid).exists()
+    assert protected.exists() and protected.read_bytes() == b"MUST_NOT_UNLINK_OR_SCAN"
+
+    blk_hl_uid = str(uuid.uuid4())
+    os.link(protected, cfg.blocked_dir / blk_hl_uid)
+    with pytest.raises(CleanupSecurityError) as exc_blk_hl:
+        run_root_cleanup(cfg, attachment_id=blk_hl_uid, scope="blocked")
+    assert exc_blk_hl.value.reason_code == "HARDLINK_REJECTED"
+    assert (cfg.blocked_dir / blk_hl_uid).exists()
+
+    rcpt_hl_uid = str(uuid.uuid4())
+    req_hl_uid = str(uuid.uuid4())
+    good_rcpt = write_receipt_atomic(
+        cfg,
+        build_receipt_payload(
+            attachment_id=rcpt_hl_uid,
+            request_id=req_hl_uid,
+            sha256="a" * 64,
+            size_bytes=len(MINIMAL_PNG),
+            verdict="clean",
+            scanner_image=PINNED_TEST_IMAGE,
+            reason_code="CLEAN",
+        ),
+    )
+    os.link(good_rcpt, cfg.tmp_dir / "receipt_alias.json")
+    assert os.lstat(good_rcpt).st_nlink == 2
+    with pytest.raises(CleanupSecurityError) as exc_rcpt_hl:
+        run_root_cleanup(cfg, attachment_id=rcpt_hl_uid, scope="worker-artifacts")
+    assert exc_rcpt_hl.value.reason_code == "HARDLINK_REJECTED"
+    assert good_rcpt.exists()
+
+    stg_hl_uid = str(uuid.uuid4())
+    stg_req = str(uuid.uuid4())
+    stg_req_dir = cfg.staging_dir / stg_req
+    stg_req_dir.mkdir(parents=True)
+    os.link(protected, stg_req_dir / "payload")
+    with pytest.raises(CleanupSecurityError) as exc_stg_hl:
+        run_root_cleanup(cfg, attachment_id=stg_hl_uid, scope="worker-artifacts", request_id=stg_req)
+    assert exc_stg_hl.value.reason_code == "HARDLINK_REJECTED"
+    assert (stg_req_dir / "payload").exists()
+
+    # 3) Scanner worker rejects intra-UID hard links in quarantine, check_regular_file, _open_regular_file_ro, receipt, lock, unlinkat
+    q_hl_uid = str(uuid.uuid4())
+    os.link(protected, cfg.quarantine_dir / q_hl_uid)
+    res_q_hl = await process_scan_request(
+        cfg,
+        ScanRequest(
+            1,
+            str(uuid.uuid4()),
+            q_hl_uid,
+            hashlib.sha256(b"MUST_NOT_UNLINK_OR_SCAN").hexdigest(),
+            len(b"MUST_NOT_UNLINK_OR_SCAN"),
+        ),
+    )
+    assert res_q_hl["verdict"] == "error"
+    assert res_q_hl["retryable"] is False
+    assert res_q_hl["reason_code"] == "QUARANTINE_HARDLINK_REJECTED"
+    assert not (cfg.clean_dir / q_hl_uid).exists()
+    assert (cfg.quarantine_dir / q_hl_uid).exists()
+
+    assert check_regular_file(cfg.quarantine_dir / q_hl_uid) is not None
+    with _open_dir_fd_ctx(cfg.quarantine_dir) as qdfd:
+        with pytest.raises(HardLinkError):
+            _open_regular_file_ro(cfg.quarantine_dir, q_hl_uid, dir_fd=qdfd)
+        # HardLinkError is also a SpecialFileError for backwards compatibility
+        with pytest.raises(SpecialFileError):
+            _open_regular_file_ro(cfg.quarantine_dir, q_hl_uid, dir_fd=qdfd)
+
+        st_hl = os.lstat(str(cfg.quarantine_dir / q_hl_uid))
+        with pytest.raises(InodeMismatchError):
+            unlinkat_inode_verified(
+                cfg.quarantine_dir,
+                q_hl_uid,
+                expected_dev_ino=(int(st_hl.st_dev), int(st_hl.st_ino)),
+                dir_fd=qdfd,
+            )
+        assert (cfg.quarantine_dir / q_hl_uid).exists()
+
+    with _open_dir_fd_ctx(cfg.receipts_dir) as rdfd:
+        with pytest.raises(StorageLayoutError) as exc_w_rcpt:
+            read_verified_receipt_at_fd(cfg.receipts_dir, rdfd, attachment_id=rcpt_hl_uid)
+        assert exc_w_rcpt.value.reason_code == "HARDLINK_REJECTED"
+
+    lock_hl_uid = str(uuid.uuid4())
+    os.link(protected, cfg.locks_dir / f"{lock_hl_uid}.lock")
+    with pytest.raises(StorageLayoutError) as exc_lock_hl:
+        async with acquire_attachment_lock(cfg, lock_hl_uid):
+            pass
+    assert exc_lock_hl.value.reason_code == "LOCK_HARDLINK_REJECTED"
+
+    # 4) Attachment storage (`open_verified_regular_file` + download endpoint + `unlink_verified_quarantine_file`)
+    dirs = get_attachment_dirs()
+    with pytest.raises(PermissionError, match="hard-linked"):
+        open_verified_regular_file(cfg.clean_dir / clean_hl_uid)
+
+    # Also verify get_support_attachment fails closed (HTTP 403) when clean/{id} is hardlinked
+    sa = User(id="sa-hl-1", email="sa@ametheus.gg", username="sa_hl", role="SUPER_ADMIN")
+    payload_bytes = b"MUST_NOT_UNLINK_OR_SCAN"
+    await mock_db.support_attachments.insert_one(
+        {
+            "_id": clean_hl_uid,
+            "id": clean_hl_uid,
+            "filename": "linked.txt",
+            "original_filename": "linked.txt",
+            "detected_mime": "text/plain",
+            "size": len(payload_bytes),
+            "size_bytes": len(payload_bytes),
+            "sha256": hashlib.sha256(payload_bytes).hexdigest(),
+            "scan_status": "clean",
+            "is_verification_test": True,
+            "verification_marker": VERIFICATION_MARKER_VALUE,
+        }
+    )
+    app.dependency_overrides[get_db] = lambda: mock_db
+    app.dependency_overrides[get_current_user] = lambda: sa
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            dl_hl_resp = await ac.get(f"/api/v1/support/attachments/{clean_hl_uid}")
+            assert dl_hl_resp.status_code == 403
+    finally:
+        app.dependency_overrides.clear()
+
+    with pytest.raises(PermissionError, match="hard-linked"):
+        unlink_verified_quarantine_file(dirs.quarantine, q_hl_uid)
+    assert (dirs.quarantine / q_hl_uid).exists()
+    assert protected.exists()
 
 

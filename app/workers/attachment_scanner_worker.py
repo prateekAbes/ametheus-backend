@@ -254,6 +254,10 @@ class SpecialFileError(OSError):
     """Raised when an attachment entry is a special file (FIFO, socket, device, directory)."""
 
 
+class HardLinkError(SpecialFileError):
+    """Raised when a file has unexpected extra hard links (st_nlink != 1)."""
+
+
 class StorageLayoutError(OSError):
     """Raised when a storage or lock directory fails security/ownership verification."""
 
@@ -847,6 +851,8 @@ def _open_regular_file_ro(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise SpecialFileError("Non-regular / special file rejected.")
+        if int(st.st_nlink) != 1:
+            raise HardLinkError(f"Hard-linked file rejected (st_nlink={st.st_nlink}).")
         return fd, st
     except Exception:
         with contextlib.suppress(OSError):
@@ -880,7 +886,7 @@ def compute_sha256_and_size(path: Path) -> tuple[str, int]:
 
 
 def check_regular_file(path: Path) -> Optional[str]:
-    """Fail-closed `lstat` check: reject symlinks, FIFOs, sockets, devices, directories."""
+    """Fail-closed `lstat` check: reject symlinks, FIFOs, sockets, devices, directories, hard links."""
     try:
         st = os.lstat(str(path))
     except FileNotFoundError:
@@ -892,6 +898,8 @@ def check_regular_file(path: Path) -> Optional[str]:
         return "Symbolic link rejected."
     if not stat.S_ISREG(st.st_mode):
         return "Non-regular file rejected."
+    if int(st.st_nlink) != 1:
+        return f"Hard-linked file rejected (st_nlink={st.st_nlink})."
     return None
 
 
@@ -990,6 +998,10 @@ def unlinkat_inode_verified(
     if not stat.S_ISREG(st.st_mode):
         raise InodeMismatchError(
             f"Refusing unlink of non-regular file in {dir_path / name}"
+        )
+    if int(st.st_nlink) != 1:
+        raise InodeMismatchError(
+            f"Refusing unlink of hard-linked file in {dir_path / name} (st_nlink={st.st_nlink})"
         )
     actual_dev_ino = (int(st.st_dev), int(st.st_ino))
     if actual_dev_ino != expected_dev_ino:
@@ -1178,9 +1190,19 @@ def read_verified_receipt_at_fd(
             "SPECIAL_FILE_REJECTED",
             f"Refusing non-regular receipt tmp/receipts/{receipt_name}",
         )
+    if int(lstat_entry.st_nlink) != 1:
+        raise StorageLayoutError(
+            "HARDLINK_REJECTED",
+            f"Refusing hard-linked receipt tmp/receipts/{receipt_name} (st_nlink={lstat_entry.st_nlink})",
+        )
 
     try:
         fd, st = _open_regular_file_ro(receipts_dir, receipt_name, dir_fd=receipts_dfd)
+    except HardLinkError as exc:
+        raise StorageLayoutError(
+            "HARDLINK_REJECTED",
+            f"Refusing hard-linked receipt tmp/receipts/{receipt_name}: {exc}",
+        ) from exc
     except SpecialFileError as exc:
         raise StorageLayoutError(
             "SPECIAL_FILE_REJECTED",
@@ -1448,6 +1470,11 @@ def _open_verified_lock_fd(
                 raise StorageLayoutError("LOCK_SYMLINK_REJECTED", f"Refusing symlinked lock file: {lock_name}")
             if not stat.S_ISREG(l_st.st_mode):
                 raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", f"Refusing non-regular lock file: {lock_name}")
+            if int(l_st.st_nlink) != 1:
+                raise StorageLayoutError(
+                    "LOCK_HARDLINK_REJECTED",
+                    f"Refusing hard-linked lock file (st_nlink={l_st.st_nlink}): {lock_name}",
+                )
             if eff_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
                 actual_uid = _stat_uid_value(l_st, stat_uid_override_fn)
                 if actual_uid != int(eff_uid):
@@ -1479,6 +1506,11 @@ def _open_verified_lock_fd(
             st_fd = os.fstat(fd)
             if not stat.S_ISREG(st_fd.st_mode):
                 raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", "Opened lock descriptor is not a regular file.")
+            if int(st_fd.st_nlink) != 1:
+                raise StorageLayoutError(
+                    "LOCK_HARDLINK_REJECTED",
+                    f"Opened lock descriptor is hard-linked (st_nlink={st_fd.st_nlink}).",
+                )
             if eff_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
                 actual_uid = _stat_uid_value(st_fd, stat_uid_override_fn)
                 if actual_uid != int(eff_uid):
@@ -1537,6 +1569,11 @@ def _verify_locked_fd_identity(
         st_live = _stat_no_follow(locks_dir, f"{uid}.lock", dir_fd=locks_dfd)
         if not stat.S_ISREG(st_live.st_mode):
             raise StorageLayoutError("LOCK_SPECIAL_FILE_REJECTED", "Lock file became non-regular after locking.")
+        if int(st_live.st_nlink) != 1:
+            raise StorageLayoutError(
+                "LOCK_HARDLINK_REJECTED",
+                f"Lock file became hard-linked after locking (st_nlink={st_live.st_nlink}).",
+            )
         if (int(st_live.st_dev), int(st_live.st_ino)) != expected_dev_ino:
             raise StorageLayoutError(
                 "LOCK_INODE_MISMATCH",
@@ -1773,7 +1810,11 @@ def recover_worker_state(
             except OSError:
                 continue
 
-            if stat.S_ISLNK(st_entry.st_mode) or not stat.S_ISREG(st_entry.st_mode):
+            if (
+                stat.S_ISLNK(st_entry.st_mode)
+                or not stat.S_ISREG(st_entry.st_mode)
+                or int(st_entry.st_nlink) != 1
+            ):
                 with contextlib.suppress(OSError):
                     if stat.S_ISDIR(st_entry.st_mode) and not stat.S_ISLNK(st_entry.st_mode):
                         _cleanup_dir_fd_target = entry
@@ -1982,6 +2023,14 @@ async def process_scan_request(
                             config.quarantine_dir,
                             req.attachment_id,
                             dir_fd=qdfd,
+                        )
+                    except HardLinkError as exc:
+                        return _format_response(
+                            req,
+                            verdict="error",
+                            retryable=False,
+                            reason_code="QUARANTINE_HARDLINK_REJECTED",
+                            detail=f"Quarantine hard-linked file rejected ({exc}).",
                         )
                     except SpecialFileError as exc:
                         return _format_response(

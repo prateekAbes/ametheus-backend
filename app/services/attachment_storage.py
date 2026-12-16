@@ -106,6 +106,8 @@ def open_verified_regular_file(file_path: Path) -> tuple[int, str, int]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise FileNotFoundError("Target file descriptor is not a regular file.")
+        if int(st.st_nlink) != 1:
+            raise PermissionError(f"Refusing hard-linked regular file (st_nlink={st.st_nlink}).")
         hasher = hashlib.sha256()
         total = 0
         while True:
@@ -629,6 +631,10 @@ def unlink_verified_quarantine_file(
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise PermissionError(f"Refusing non-regular file in quarantine/{uid}")
+            if int(st.st_nlink) != 1:
+                raise PermissionError(
+                    f"Refusing hard-linked file in quarantine/{uid} (st_nlink={st.st_nlink})"
+                )
             if eff_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
                 actual_uid = stat_uid_override_fn(st) if stat_uid_override_fn else int(st.st_uid)
                 if int(actual_uid) != int(eff_uid):
@@ -644,12 +650,20 @@ def unlink_verified_quarantine_file(
 
         if dir_fd is not None and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd:
             st_now = os.stat(uid, dir_fd=dir_fd, follow_symlinks=False)
-            if not stat.S_ISREG(st_now.st_mode) or (int(st_now.st_dev), int(st_now.st_ino)) != expected_dev_ino:
+            if (
+                not stat.S_ISREG(st_now.st_mode)
+                or int(st_now.st_nlink) != 1
+                or (int(st_now.st_dev), int(st_now.st_ino)) != expected_dev_ino
+            ):
                 raise PermissionError(f"Inode/type mismatch prior to unlink in quarantine/{uid}")
             os.unlink(uid, dir_fd=dir_fd)
         else:
             st_now = os.lstat(str(quarantine_dir / uid))
-            if not stat.S_ISREG(st_now.st_mode) or (int(st_now.st_dev), int(st_now.st_ino)) != expected_dev_ino:
+            if (
+                not stat.S_ISREG(st_now.st_mode)
+                or int(st_now.st_nlink) != 1
+                or (int(st_now.st_dev), int(st_now.st_ino)) != expected_dev_ino
+            ):
                 raise PermissionError(f"Inode/type mismatch prior to unlink in quarantine/{uid}")
             (quarantine_dir / uid).unlink(missing_ok=True)
         fsync_directory(quarantine_dir)

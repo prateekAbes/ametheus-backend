@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from app.workers.attachment_scanner_worker import (
+    HardLinkError,
     InodeMismatchError,
     ProtocolValidationError,
     SpecialFileError,
@@ -142,9 +143,19 @@ def safe_unlink_verified_file_at_dfd(
             "SPECIAL_FILE_REJECTED",
             f"Refusing non-regular entry in {dir_name}/{filename}.",
         )
+    if int(lstat_entry.st_nlink) != 1:
+        raise CleanupSecurityError(
+            "HARDLINK_REJECTED",
+            f"Refusing hard-linked entry in {dir_name}/{filename} (st_nlink={lstat_entry.st_nlink}).",
+        )
 
     try:
         fd, st = _open_regular_file_ro(dir_path, filename, dir_fd=dir_dfd)
+    except HardLinkError as exc:
+        raise CleanupSecurityError(
+            "HARDLINK_REJECTED",
+            f"Refusing hard-linked entry in {dir_name}/{filename}: {exc}",
+        ) from exc
     except SpecialFileError as exc:
         raise CleanupSecurityError(
             "SPECIAL_FILE_REJECTED",
@@ -168,6 +179,11 @@ def safe_unlink_verified_file_at_dfd(
     try:
         if not stat.S_ISREG(st.st_mode):
             raise CleanupSecurityError("SPECIAL_FILE_REJECTED", f"Descriptor is not regular file: {dir_name}/{filename}")
+        if int(st.st_nlink) != 1:
+            raise CleanupSecurityError(
+                "HARDLINK_REJECTED",
+                f"Refusing hard-linked descriptor in {dir_name}/{filename} (st_nlink={st.st_nlink}).",
+            )
         _check_ownership(st, expected_uid, f"{dir_name}/{filename}", stat_uid_override_fn=stat_uid_override_fn)
 
         if not _supports_dir_fd():

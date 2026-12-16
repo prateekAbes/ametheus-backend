@@ -30,11 +30,14 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 TRUSTED_INSTALLER_PATH = Path("/usr/local/sbin/ametheus-install-cleanup-helper")
@@ -68,6 +71,18 @@ class InstallerSecurityError(RuntimeError):
         self.reason_code = reason_code
         self.detail = detail
         super().__init__(f"{reason_code}: {detail}")
+
+
+class _InstallerSignalError(BaseException):
+    """Internal signal interruption raised to trigger fail-closed rollback and non-zero exit."""
+
+    def __init__(self, signum: int) -> None:
+        self.signum = int(signum)
+        try:
+            sig_name = signal.Signals(self.signum).name
+        except ValueError:
+            sig_name = str(self.signum)
+        super().__init__(f"Interrupted by signal {sig_name} ({self.signum})")
 
 
 def _is_posix() -> bool:
@@ -293,10 +308,11 @@ def _read_regular_file_once_nofollow(
     max_bytes: int,
     missing_code: str = "SOURCE_MISSING",
     symlink_code: str = "SOURCE_SYMLINK_REJECTED",
+    hardlink_code: str = "SOURCE_HARDLINK_REJECTED",
 ) -> bytes:
     """
-    Open `root_dir / rel_path` ONCE via O_RDONLY | O_NOFOLLOW across every path segment,
-    verify S_ISREG + size limit on the open FD, and return exact raw bytes.
+    Open `root_dir / rel_path` ONCE via O_RDONLY | O_NOFOLLOW | O_NONBLOCK across every path segment,
+    verify S_ISREG, st_nlink == 1, and size limit on the open FD, and return exact raw bytes.
     """
     if not rel_path or "\\" in rel_path or rel_path.startswith("/"):
         raise InstallerSecurityError("SOURCE_PATH_INVALID", f"Invalid relative source path: {rel_path}")
@@ -321,7 +337,12 @@ def _read_regular_file_once_nofollow(
 
             target_name = parts[-1]
             cur_path = cur_path / target_name
-            rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            rflags = (
+                os.O_RDONLY
+                | getattr(os, "O_BINARY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
             try:
                 ffd = os.open(target_name, rflags, dir_fd=parent_fd)
             except OSError as exc:
@@ -343,7 +364,7 @@ def _read_regular_file_once_nofollow(
                     raise InstallerSecurityError(symlink_code, f"Refusing symlinked path: {cur_path}")
                 if idx < len(parts) - 1 and not stat.S_ISDIR(st_seg.st_mode):
                     raise InstallerSecurityError("SOURCE_NOT_DIRECTORY", f"Not a directory: {cur_path}")
-            rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
             ffd = os.open(str(cur_path), rflags)
             open_fds.append(ffd)
 
@@ -352,6 +373,11 @@ def _read_regular_file_once_nofollow(
             raise InstallerSecurityError(symlink_code, f"Refusing symlink FD: {cur_path}")
         if not stat.S_ISREG(st_file.st_mode):
             raise InstallerSecurityError("SOURCE_NOT_REGULAR_FILE", f"Source entry is not a regular file: {cur_path}")
+        if int(st_file.st_nlink) != 1:
+            raise InstallerSecurityError(
+                hardlink_code,
+                f"Refusing hard-linked regular file (st_nlink={st_file.st_nlink}): {cur_path}",
+            )
         if st_file.st_size > max_bytes:
             raise InstallerSecurityError(
                 "SOURCE_TOO_LARGE",
@@ -449,6 +475,7 @@ def load_and_verify_manifest(
             max_bytes=MAX_MANIFEST_BYTES,
             missing_code="MANIFEST_MISSING",
             symlink_code="MANIFEST_SYMLINK_REJECTED",
+            hardlink_code="MANIFEST_HARDLINK_REJECTED",
         )
     else:
         raw_bytes = _read_regular_file_once_nofollow(
@@ -457,6 +484,7 @@ def load_and_verify_manifest(
             max_bytes=MAX_MANIFEST_BYTES,
             missing_code="MANIFEST_MISSING",
             symlink_code="MANIFEST_SYMLINK_REJECTED",
+            hardlink_code="MANIFEST_HARDLINK_REJECTED",
         )
     actual_manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
@@ -593,20 +621,37 @@ def _write_staged_file_exact(
     mode: int,
     owner_uid: int,
     owner_gid: int,
-) -> None:
+    dir_fd: Optional[int] = None,
+    return_dev_ino: bool = False,
+) -> Optional[tuple[int, int]]:
     """Create a brand-new regular file without following symlinks, write exact bytes, chown/chmod/fsync."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(dest_path), flags, mode)
+    if dir_fd is not None and os.name != "nt" and os.open in os.supports_dir_fd:
+        fd = os.open(dest_path.name, flags, mode, dir_fd=dir_fd)
+    else:
+        fd = os.open(str(dest_path), flags, mode)
     try:
         _write_fd_exact(fd, data, mode=mode, owner_uid=owner_uid, owner_gid=owner_gid)
-    finally:
-        os.close(fd)
+        st_written = os.fstat(fd)
+        dev_ino = (int(st_written.st_dev), int(st_written.st_ino))
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            if dir_fd is not None and os.name != "nt" and os.unlink in os.supports_dir_fd:
+                os.unlink(dest_path.name, dir_fd=dir_fd)
+            else:
+                dest_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    return dev_ino if return_dev_ino else None
 
 
 def _fsync_dir(dir_path: Path) -> None:
     if not _is_posix() or not hasattr(os, "fsync"):
         return
-    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dfd = os.open(str(dir_path), flags)
     try:
         os.fsync(dfd)
     finally:
@@ -732,6 +777,1038 @@ def _reject_existing_symlink(path: Path) -> None:
         raise InstallerSecurityError("DEST_SYMLINK_REJECTED", f"Refusing to overwrite symlink: {path}")
 
 
+def _same_inode_no_symlink(fd: int, path: Path) -> bool:
+    st_fd = os.fstat(fd)
+    st_p = os.lstat(str(path))
+    return not stat.S_ISLNK(st_p.st_mode) and (st_fd.st_dev, st_fd.st_ino) == (st_p.st_dev, st_p.st_ino)
+
+
+def _supports_posix_dir_fd() -> bool:
+    return (
+        os.name != "nt"
+        and os.open in os.supports_dir_fd
+        and os.mkdir in os.supports_dir_fd
+        and hasattr(os, "O_NOFOLLOW")
+    )
+
+
+def _open_verified_dir_chain_fd(
+    target_dir: Path,
+    *,
+    expected_owner_uid: int,
+    ancestor_stop_at: Optional[Path],
+    enforce_posix: Optional[bool],
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+    error_prefix: str = "RECOVERY",
+    check_meta: bool = True,
+) -> int:
+    """Traverse `ancestor_stop_at -> target_dir` using `O_DIRECTORY | O_NOFOLLOW` FDs."""
+    if not target_dir.is_absolute() or ".." in target_dir.parts:
+        raise InstallerSecurityError(
+            f"{error_prefix}_PATH_INVALID",
+            f"Trusted path must be canonical and absolute: {target_dir}",
+        )
+    stop_root = ancestor_stop_at if ancestor_stop_at is not None else Path(target_dir.anchor)
+    if not stop_root.is_absolute() or ".." in stop_root.parts:
+        raise InstallerSecurityError(
+            f"{error_prefix}_PATH_INVALID",
+            f"Trusted stop boundary must be canonical and absolute: {stop_root}",
+        )
+    try:
+        rel = target_dir.relative_to(stop_root)
+    except ValueError as exc:
+        raise InstallerSecurityError(
+            f"{error_prefix}_PATH_INVALID",
+            f"Path {target_dir} lies outside boundary {stop_root}",
+        ) from exc
+
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    use_real_fstat = stat_fn is os.lstat
+
+    def _validate_open_dir(fd: int, node: Path) -> None:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISDIR(st_fd.st_mode):
+            raise InstallerSecurityError(
+                f"{error_prefix}_NOT_DIRECTORY",
+                f"Trusted boundary directory is not a directory: {node}",
+            )
+        if not _same_inode_no_symlink(fd, node):
+            raise InstallerSecurityError(
+                f"{error_prefix}_SYMLINK_REJECTED",
+                f"Symlink or path substitution rejected on trusted boundary path: {node}",
+            )
+        if not check_meta:
+            return
+        try:
+            st_check = stat_fn(str(node))
+        except FileNotFoundError as exc:
+            raise InstallerSecurityError(
+                f"{error_prefix}_PATH_MISSING",
+                f"Required trusted path does not exist: {node}",
+            ) from exc
+        if stat.S_ISLNK(st_check.st_mode):
+            raise InstallerSecurityError(
+                f"{error_prefix}_SYMLINK_REJECTED",
+                f"Symlink rejected on trusted boundary path: {node}",
+            )
+        if not stat.S_ISDIR(st_check.st_mode):
+            raise InstallerSecurityError(
+                f"{error_prefix}_NOT_DIRECTORY",
+                f"Trusted boundary directory is not a directory: {node}",
+            )
+        if posix_checks:
+            for st_obj in ((st_check, st_fd) if use_real_fstat else (st_check,)):
+                if int(st_obj.st_uid) != int(expected_owner_uid):
+                    raise InstallerSecurityError(
+                        f"{error_prefix}_TAMPERED_OWNER",
+                        f"Untrusted owner UID {st_obj.st_uid} (expected {expected_owner_uid}) on {node}",
+                    )
+                if (st_obj.st_mode & 0o022) != 0:
+                    raise InstallerSecurityError(
+                        f"{error_prefix}_TAMPERED_PERMISSIONS",
+                        f"Group/world writable mode {oct(stat.S_IMODE(st_obj.st_mode))} rejected on {node}",
+                    )
+            if int(geteuid_fn()) != int(expected_owner_uid):
+                with contextlib.suppress(OSError):
+                    if access_fn(str(node), os.W_OK):
+                        raise InstallerSecurityError(
+                            f"{error_prefix}_WRITABLE_BY_CALLER",
+                            f"Trusted boundary path is writable by non-root user: {node}",
+                        )
+
+    def _open_hop(parent_fd: Optional[int], seg: str, node: Path) -> int:
+        try:
+            if parent_fd is None:
+                return os.open(str(node), dir_flags)
+            return os.open(seg, dir_flags, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InstallerSecurityError(
+                    f"{error_prefix}_SYMLINK_REJECTED",
+                    f"Symlink rejected on trusted boundary path: {node}",
+                ) from exc
+            if exc.errno == errno.ENOENT:
+                raise InstallerSecurityError(
+                    f"{error_prefix}_PATH_MISSING",
+                    f"Required trusted path does not exist: {node}",
+                ) from exc
+            if exc.errno == errno.ENOTDIR:
+                st_err = None
+                with contextlib.suppress(OSError):
+                    st_err = os.lstat(seg, dir_fd=parent_fd) if parent_fd is not None else os.lstat(str(node))
+                if st_err is not None and stat.S_ISLNK(st_err.st_mode):
+                    raise InstallerSecurityError(
+                        f"{error_prefix}_SYMLINK_REJECTED",
+                        f"Symlink rejected on trusted boundary path: {node}",
+                    ) from exc
+                raise InstallerSecurityError(
+                    f"{error_prefix}_NOT_DIRECTORY",
+                    f"Trusted boundary directory is not a directory: {node}",
+                ) from exc
+            raise InstallerSecurityError(
+                f"{error_prefix}_PATH_STAT_FAILED",
+                f"Cannot open trusted path {node}: {exc}",
+            ) from exc
+
+    cur_path = stop_root
+    cur_fd = _open_hop(None, str(stop_root), cur_path)
+    try:
+        _validate_open_dir(cur_fd, cur_path)
+        for part in rel.parts:
+            nxt_path = cur_path / part
+            nxt_fd = _open_hop(cur_fd, part, nxt_path)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+            cur_path = nxt_path
+            _validate_open_dir(cur_fd, cur_path)
+        return cur_fd
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(cur_fd)
+        raise
+
+
+def _rmtree_anchored_fd(parent_fd: int, dir_name: str) -> None:
+    """Remove a directory tree anchored on `parent_fd` without following symlinks."""
+    if not _supports_posix_dir_fd() or os.scandir not in os.supports_fd or os.unlink not in os.supports_dir_fd:
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = os.open(dir_name, dir_flags, dir_fd=parent_fd)
+    try:
+        with os.scandir(cur_fd) as it:
+            entries = list(it)
+        for entry in entries:
+            if entry.is_dir(follow_symlinks=False):
+                _rmtree_anchored_fd(cur_fd, entry.name)
+            else:
+                os.unlink(entry.name, dir_fd=cur_fd)
+    finally:
+        os.close(cur_fd)
+    os.rmdir(dir_name, dir_fd=parent_fd)
+
+
+def _snapshot_directory_tree(
+    root_dir: Path,
+    *,
+    parent_dir: Path,
+    parent_dir_fd: Optional[int] = None,
+    expected_owner_uid: int,
+    enforce_posix: Optional[bool],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+    geteuid_fn: Callable[[], int],
+    error_prefix: str = "DEST",
+) -> tuple[dict[str, tuple[int, int, int]], dict[str, tuple[int, int, int, str]]]:
+    """Capture symlink-free directory and file metadata + SHA-256 digests under `root_dir`."""
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    if parent_dir_fd is not None and _supports_posix_dir_fd() and os.scandir in os.supports_fd:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        file_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        use_real_fstat = stat_fn is os.lstat
+
+        def _open_sub_fd(p_fd: int, name: str, disp: Path) -> int:
+            try:
+                return os.open(name, dir_flags, dir_fd=p_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Symlink rejected: {disp}") from exc
+                if exc.errno == errno.ENOENT:
+                    raise InstallerSecurityError(f"{error_prefix}_PATH_MISSING", f"Missing directory: {disp}") from exc
+                if exc.errno == errno.ENOTDIR:
+                    raise InstallerSecurityError(f"{error_prefix}_NOT_DIRECTORY", f"Not directory: {disp}") from exc
+                raise InstallerSecurityError(f"{error_prefix}_PATH_STAT_FAILED", f"Cannot open {disp}: {exc}") from exc
+
+        root_fd = _open_sub_fd(parent_dir_fd, root_dir.name, root_dir)
+        dirs_meta: dict[str, tuple[int, int, int]] = {}
+        files_meta: dict[str, tuple[int, int, int, str]] = {}
+        try:
+            st_rf = os.fstat(root_fd)
+            if not stat.S_ISDIR(st_rf.st_mode) or not _same_inode_no_symlink(root_fd, root_dir):
+                raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Symlink/substitution rejected: {root_dir}")
+            st_r = stat_fn(str(root_dir))
+            if posix_checks:
+                for st_obj in ((st_r, st_rf) if use_real_fstat else (st_r,)):
+                    if int(st_obj.st_uid) != int(expected_owner_uid):
+                        raise InstallerSecurityError(f"{error_prefix}_TAMPERED_OWNER", f"Untrusted owner on {root_dir}")
+                    if (st_obj.st_mode & 0o022) != 0:
+                        raise InstallerSecurityError(f"{error_prefix}_TAMPERED_PERMISSIONS", f"Writable mode on {root_dir}")
+            dirs_meta[""] = (int(st_r.st_uid), int(st_r.st_gid), int(stat.S_IMODE(st_r.st_mode)))
+
+            def _walk_fd(cur_fd: int, cur_path: Path, rel_prefix: str) -> None:
+                with os.scandir(cur_fd) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+                for entry in entries:
+                    child_path = cur_path / entry.name
+                    child_rel = f"{rel_prefix}/{entry.name}" if rel_prefix else entry.name
+                    if entry.is_symlink():
+                        raise InstallerSecurityError(
+                            f"{error_prefix}_SYMLINK_REJECTED",
+                            f"Symlink rejected inside directory tree: {child_path}",
+                        )
+                    if entry.is_dir(follow_symlinks=False):
+                        sub_fd = _open_sub_fd(cur_fd, entry.name, child_path)
+                        try:
+                            st_df = os.fstat(sub_fd)
+                            if not stat.S_ISDIR(st_df.st_mode) or not _same_inode_no_symlink(sub_fd, child_path):
+                                raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Symlink/substitution rejected: {child_path}")
+                            st_d = stat_fn(str(child_path))
+                            if posix_checks:
+                                for st_obj in ((st_d, st_df) if use_real_fstat else (st_d,)):
+                                    if int(st_obj.st_uid) != int(expected_owner_uid) or (st_obj.st_mode & 0o022) != 0:
+                                        raise InstallerSecurityError(
+                                            f"{error_prefix}_TAMPERED_PERMISSIONS",
+                                            f"Untrusted owner/mode on directory {child_path}",
+                                        )
+                            dirs_meta[child_rel] = (int(st_d.st_uid), int(st_d.st_gid), int(stat.S_IMODE(st_d.st_mode)))
+                            _walk_fd(sub_fd, child_path, child_rel)
+                        finally:
+                            os.close(sub_fd)
+                    else:
+                        try:
+                            ffd = os.open(entry.name, file_flags, dir_fd=cur_fd)
+                        except OSError as exc:
+                            if exc.errno == errno.ELOOP:
+                                raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Symlink rejected: {child_path}") from exc
+                            raise InstallerSecurityError(f"{error_prefix}_PATH_STAT_FAILED", f"Cannot open {child_path}: {exc}") from exc
+                        try:
+                            st_ff = os.fstat(ffd)
+                            if not stat.S_ISREG(st_ff.st_mode):
+                                raise InstallerSecurityError(
+                                    f"{error_prefix}_NOT_REGULAR_FILE",
+                                    f"Non-regular file rejected inside directory tree: {child_path}",
+                                )
+                            if int(st_ff.st_nlink) != 1:
+                                raise InstallerSecurityError(
+                                    f"{error_prefix}_HARDLINK_REJECTED",
+                                    f"Hard-linked file rejected inside directory tree (st_nlink={st_ff.st_nlink}): {child_path}",
+                                )
+                            if not _same_inode_no_symlink(ffd, child_path):
+                                raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Symlink/substitution rejected: {child_path}")
+                            st_f = stat_fn(str(child_path))
+                            if posix_checks:
+                                for st_obj in ((st_f, st_ff) if use_real_fstat else (st_f,)):
+                                    if int(st_obj.st_uid) != int(expected_owner_uid) or (st_obj.st_mode & 0o022) != 0:
+                                        raise InstallerSecurityError(
+                                            f"{error_prefix}_TAMPERED_PERMISSIONS",
+                                            f"Untrusted owner/mode on file {child_path}",
+                                        )
+                            if st_ff.st_size > MAX_SOURCE_FILE_BYTES:
+                                raise InstallerSecurityError("SOURCE_TOO_LARGE", f"File exceeds max size: {child_path}")
+                            h = hashlib.sha256()
+                            tot = 0
+                            while True:
+                                chunk = os.read(ffd, 65536)
+                                if not chunk:
+                                    break
+                                tot += len(chunk)
+                                if tot > MAX_SOURCE_FILE_BYTES:
+                                    raise InstallerSecurityError("SOURCE_TOO_LARGE", f"File stream exceeded max size: {child_path}")
+                                h.update(chunk)
+                            files_meta[child_rel] = (
+                                int(st_f.st_uid),
+                                int(st_f.st_gid),
+                                int(stat.S_IMODE(st_f.st_mode)),
+                                h.hexdigest(),
+                            )
+                        finally:
+                            os.close(ffd)
+
+            _walk_fd(root_fd, root_dir, "")
+            return dirs_meta, files_meta
+        finally:
+            os.close(root_fd)
+
+    verify_path_chain_root_only(
+        root_dir,
+        expect_dir=True,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=parent_dir,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix=error_prefix,
+    )
+    st_root = stat_fn(str(root_dir))
+    dirs_meta = {
+        "": (int(st_root.st_uid), int(st_root.st_gid), int(stat.S_IMODE(st_root.st_mode)))
+    }
+    files_meta = {}
+
+    for cur_root, dirnames, filenames in os.walk(str(root_dir), topdown=True, followlinks=False):
+        cur_path = Path(cur_root)
+        rel_dir = cur_path.relative_to(root_dir)
+        for dname in sorted(dirnames):
+            dpath = cur_path / dname
+            st_d = stat_fn(str(dpath))
+            if stat.S_ISLNK(st_d.st_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_SYMLINK_REJECTED",
+                    f"Symlink rejected inside directory tree: {dpath}",
+                )
+            if not stat.S_ISDIR(st_d.st_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_NOT_DIRECTORY",
+                    f"Expected directory inside tree: {dpath}",
+                )
+            if posix_checks and (
+                int(st_d.st_uid) != int(expected_owner_uid) or (st_d.st_mode & 0o022) != 0
+            ):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_TAMPERED_PERMISSIONS",
+                    f"Untrusted owner/mode on directory {dpath}",
+                )
+            drel = (rel_dir / dname).as_posix()
+            dirs_meta[drel] = (int(st_d.st_uid), int(st_d.st_gid), int(stat.S_IMODE(st_d.st_mode)))
+
+        for fname in sorted(filenames):
+            fpath = cur_path / fname
+            st_f = stat_fn(str(fpath))
+            if stat.S_ISLNK(st_f.st_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_SYMLINK_REJECTED",
+                    f"Symlink rejected inside directory tree: {fpath}",
+                )
+            if not stat.S_ISREG(st_f.st_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_NOT_REGULAR_FILE",
+                    f"Non-regular file rejected inside directory tree: {fpath}",
+                )
+            if int(st_f.st_nlink) != 1:
+                raise InstallerSecurityError(
+                    f"{error_prefix}_HARDLINK_REJECTED",
+                    f"Hard-linked file rejected inside directory tree (st_nlink={st_f.st_nlink}): {fpath}",
+                )
+            if posix_checks and (
+                int(st_f.st_uid) != int(expected_owner_uid) or (st_f.st_mode & 0o022) != 0
+            ):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_TAMPERED_PERMISSIONS",
+                    f"Untrusted owner/mode on file {fpath}",
+                )
+            frel = (rel_dir / fname).as_posix()
+            raw = _read_regular_file_once_nofollow(
+                root_dir,
+                frel,
+                max_bytes=MAX_SOURCE_FILE_BYTES,
+                missing_code=f"{error_prefix}_PATH_MISSING",
+                symlink_code=f"{error_prefix}_SYMLINK_REJECTED",
+                hardlink_code=f"{error_prefix}_HARDLINK_REJECTED",
+            )
+            files_meta[frel] = (
+                int(st_f.st_uid),
+                int(st_f.st_gid),
+                int(stat.S_IMODE(st_f.st_mode)),
+                hashlib.sha256(raw).hexdigest(),
+            )
+    return dirs_meta, files_meta
+
+
+def _verify_restored_regular_file(
+    target_path: Path,
+    *,
+    parent_dir: Path,
+    parent_dir_fd: Optional[int] = None,
+    expected_dev_ino: Optional[tuple[int, int]] = None,
+    expected_meta: tuple[int, int, int],
+    expected_sha256: str,
+    expected_owner_uid: int,
+    enforce_posix: Optional[bool],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+    geteuid_fn: Callable[[], int],
+    error_prefix: str,
+) -> None:
+    """Independently verify restored regular file path chain, metadata, and SHA-256 digest."""
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    if parent_dir_fd is not None and _supports_posix_dir_fd():
+        use_real_fstat = stat_fn is os.lstat
+        rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            ffd = os.open(target_path.name, rflags, dir_fd=parent_dir_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Refusing symlinked file: {target_path}") from exc
+            if exc.errno == errno.ENOENT:
+                raise InstallerSecurityError(f"{error_prefix}_MISSING", f"Missing required file: {target_path}") from exc
+            raise InstallerSecurityError(f"{error_prefix}_OPEN_FAILED", f"Cannot open {target_path}: {exc}") from exc
+        try:
+            st_ff = os.fstat(ffd)
+            if not stat.S_ISREG(st_ff.st_mode):
+                raise InstallerSecurityError(f"{error_prefix}_NOT_REGULAR_FILE", f"Not regular file: {target_path}")
+            if int(st_ff.st_nlink) != 1:
+                raise InstallerSecurityError(
+                    f"{error_prefix}_HARDLINK_REJECTED",
+                    f"Refusing hard-linked file (st_nlink={st_ff.st_nlink}): {target_path}",
+                )
+            if not _same_inode_no_symlink(ffd, target_path):
+                raise InstallerSecurityError(f"{error_prefix}_SYMLINK_REJECTED", f"Symlink/inode mismatch on {target_path}")
+            if expected_dev_ino is not None and (int(st_ff.st_dev), int(st_ff.st_ino)) != expected_dev_ino:
+                raise InstallerSecurityError(f"{error_prefix}_INODE_MISMATCH", f"Unexpected inode substitution on {target_path}")
+            st_live = stat_fn(str(target_path))
+            if posix_checks:
+                for st_obj in ((st_live, st_ff) if use_real_fstat else (st_live,)):
+                    actual_meta = (int(st_obj.st_uid), int(st_obj.st_gid), int(stat.S_IMODE(st_obj.st_mode)))
+                    if actual_meta != expected_meta:
+                        raise InstallerSecurityError(
+                            f"{error_prefix}_META_MISMATCH",
+                            f"Restored metadata mismatch on {target_path}: actual={actual_meta} expected={expected_meta}",
+                        )
+            if st_ff.st_size > MAX_SOURCE_FILE_BYTES:
+                raise InstallerSecurityError(f"{error_prefix}_TOO_LARGE", f"File exceeds max bytes: {target_path}")
+            h = hashlib.sha256()
+            tot = 0
+            while True:
+                chunk = os.read(ffd, 65536)
+                if not chunk:
+                    break
+                tot += len(chunk)
+                if tot > MAX_SOURCE_FILE_BYTES:
+                    raise InstallerSecurityError(f"{error_prefix}_TOO_LARGE", f"File exceeded max bytes: {target_path}")
+                h.update(chunk)
+            actual_sha256 = h.hexdigest()
+            if not hmac.compare_digest(actual_sha256, expected_sha256):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_HASH_MISMATCH",
+                    f"Restored SHA-256 mismatch on {target_path}: actual={actual_sha256} expected={expected_sha256}",
+                )
+        finally:
+            os.close(ffd)
+        return
+
+    verify_path_chain_root_only(
+        target_path,
+        expect_dir=False,
+        require_executable=False,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=parent_dir,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix=error_prefix,
+    )
+    st_live = stat_fn(str(target_path))
+    if posix_checks:
+        actual_meta = (int(st_live.st_uid), int(st_live.st_gid), int(stat.S_IMODE(st_live.st_mode)))
+        if actual_meta != expected_meta:
+            raise InstallerSecurityError(
+                f"{error_prefix}_META_MISMATCH",
+                f"Restored metadata mismatch on {target_path}: actual={actual_meta} expected={expected_meta}",
+            )
+    restored_bytes = _read_regular_file_once_nofollow(
+        parent_dir,
+        target_path.name,
+        max_bytes=MAX_SOURCE_FILE_BYTES,
+        missing_code=f"{error_prefix}_MISSING",
+        symlink_code=f"{error_prefix}_SYMLINK_REJECTED",
+        hardlink_code=f"{error_prefix}_HARDLINK_REJECTED",
+    )
+    actual_sha256 = hashlib.sha256(restored_bytes).hexdigest()
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
+        raise InstallerSecurityError(
+            f"{error_prefix}_HASH_MISMATCH",
+            f"Restored SHA-256 mismatch on {target_path}: actual={actual_sha256} expected={expected_sha256}",
+        )
+
+
+def _clone_directory_tree_nofollow(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    parent_dir_fd: Optional[int] = None,
+    expected_owner_uid: int,
+    owner_gid: int,
+    dirs_meta: Mapping[str, tuple[int, int, int]],
+    files_meta: Mapping[str, tuple[int, int, int, str]],
+    readonly_backup: bool = False,
+) -> None:
+    """Clone verified backup directory tree via O_NOFOLLOW without consuming `src_root`."""
+    root_uid, root_gid, root_mode = dirs_meta.get("", (expected_owner_uid, owner_gid, 0o755))
+    file_readonly_mode = 0o400 if _is_posix() else 0o600
+    if parent_dir_fd is not None and _supports_posix_dir_fd():
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        r_mode = 0o700 if readonly_backup else root_mode
+        os.mkdir(dst_root.name, r_mode, dir_fd=parent_dir_fd)
+        dst_fd = os.open(dst_root.name, dir_flags, dir_fd=parent_dir_fd)
+        open_dir_fds: dict[str, int] = {"": dst_fd}
+        try:
+            if not stat.S_ISDIR(os.fstat(dst_fd).st_mode) or not _same_inode_no_symlink(dst_fd, dst_root):
+                raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Symlink/substitution rejected on {dst_root}")
+            if hasattr(os, "fchmod"):
+                os.fchmod(dst_fd, r_mode)
+            if _default_geteuid() == 0 and hasattr(os, "fchown"):
+                os.fchown(dst_fd, expected_owner_uid if readonly_backup else root_uid, owner_gid if readonly_backup else root_gid)
+
+            for rel_dir in sorted(k for k in dirs_meta.keys() if k):
+                d_uid, d_gid, d_mode = dirs_meta[rel_dir]
+                rel_p = Path(rel_dir)
+                parent_rel = "" if rel_p.parent == Path(".") else rel_p.parent.as_posix()
+                p_fd = open_dir_fds[parent_rel]
+                sub_mode = 0o700 if readonly_backup else d_mode
+                os.mkdir(rel_p.name, sub_mode, dir_fd=p_fd)
+                sub_fd = os.open(rel_p.name, dir_flags, dir_fd=p_fd)
+                open_dir_fds[rel_dir] = sub_fd
+                target_dir = dst_root / rel_dir
+                if not stat.S_ISDIR(os.fstat(sub_fd).st_mode) or not _same_inode_no_symlink(sub_fd, target_dir):
+                    raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Symlink/substitution rejected on {target_dir}")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(sub_fd, sub_mode)
+                if _default_geteuid() == 0 and hasattr(os, "fchown"):
+                    os.fchown(sub_fd, expected_owner_uid if readonly_backup else d_uid, owner_gid if readonly_backup else d_gid)
+
+            for rel_file in sorted(files_meta.keys()):
+                f_uid, f_gid, f_mode, exp_sha = files_meta[rel_file]
+                raw = _read_regular_file_once_nofollow(
+                    src_root,
+                    rel_file,
+                    max_bytes=MAX_SOURCE_FILE_BYTES,
+                    missing_code="BACKUP_PATH_MISSING",
+                    symlink_code="BACKUP_SYMLINK_REJECTED",
+                )
+                if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), exp_sha):
+                    raise InstallerSecurityError(
+                        "BACKUP_INTEGRITY_MISMATCH",
+                        f"Backup file SHA-256 mismatch for {src_root / rel_file}",
+                    )
+                rel_fp = Path(rel_file)
+                f_parent_rel = "" if rel_fp.parent == Path(".") else rel_fp.parent.as_posix()
+                _write_staged_file_exact(
+                    dst_root / rel_file,
+                    raw,
+                    mode=file_readonly_mode if readonly_backup else f_mode,
+                    owner_uid=expected_owner_uid if readonly_backup else f_uid,
+                    owner_gid=owner_gid if readonly_backup else f_gid,
+                    dir_fd=open_dir_fds[f_parent_rel],
+                )
+            for fd_to_sync in reversed(list(open_dir_fds.values())):
+                os.fsync(fd_to_sync)
+        finally:
+            for fd_to_close in reversed(list(open_dir_fds.values())):
+                with contextlib.suppress(OSError):
+                    os.close(fd_to_close)
+        return
+
+    dst_root.mkdir(mode=0o700 if readonly_backup else root_mode)
+    if _is_posix():
+        os.chmod(dst_root, 0o700 if readonly_backup else root_mode)
+        if _default_geteuid() == 0:
+            os.chown(dst_root, expected_owner_uid if readonly_backup else root_uid, owner_gid if readonly_backup else root_gid)
+
+    for rel_dir in sorted(k for k in dirs_meta.keys() if k):
+        d_uid, d_gid, d_mode = dirs_meta[rel_dir]
+        target_dir = dst_root / rel_dir
+        target_dir.mkdir(mode=0o700 if readonly_backup else d_mode)
+        if _is_posix():
+            os.chmod(target_dir, 0o700 if readonly_backup else d_mode)
+            if _default_geteuid() == 0:
+                os.chown(target_dir, expected_owner_uid if readonly_backup else d_uid, owner_gid if readonly_backup else d_gid)
+
+    for rel_file in sorted(files_meta.keys()):
+        f_uid, f_gid, f_mode, exp_sha = files_meta[rel_file]
+        raw = _read_regular_file_once_nofollow(
+            src_root,
+            rel_file,
+            max_bytes=MAX_SOURCE_FILE_BYTES,
+            missing_code="BACKUP_PATH_MISSING",
+            symlink_code="BACKUP_SYMLINK_REJECTED",
+        )
+        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), exp_sha):
+            raise InstallerSecurityError(
+                "BACKUP_INTEGRITY_MISMATCH",
+                f"Backup file SHA-256 mismatch for {src_root / rel_file}",
+            )
+        _write_staged_file_exact(
+            dst_root / rel_file,
+            raw,
+            mode=file_readonly_mode if readonly_backup else f_mode,
+            owner_uid=expected_owner_uid if readonly_backup else f_uid,
+            owner_gid=owner_gid if readonly_backup else f_gid,
+        )
+    _fsync_dir(dst_root)
+
+
+def _verify_restored_directory_tree(
+    dest_root: Path,
+    *,
+    parent_dir: Path,
+    parent_dir_fd: Optional[int] = None,
+    expected_dirs: Mapping[str, tuple[int, int, int]],
+    expected_files: Mapping[str, tuple[int, int, int, str]],
+    expected_owner_uid: int,
+    enforce_posix: Optional[bool],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+    geteuid_fn: Callable[[], int],
+    error_prefix: str,
+    expected_readonly_meta: Optional[tuple[int, int, int, int]] = None,
+) -> None:
+    """Independently verify every directory, file, owner/group/mode, and SHA-256 inside restored `dest_root`."""
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    actual_dirs, actual_files = _snapshot_directory_tree(
+        dest_root,
+        parent_dir=parent_dir,
+        parent_dir_fd=parent_dir_fd,
+        expected_owner_uid=expected_owner_uid,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix=error_prefix,
+    )
+    if set(actual_dirs.keys()) != set(expected_dirs.keys()):
+        raise InstallerSecurityError(
+            f"{error_prefix}_DIRS_MISMATCH",
+            f"Restored directories mismatch on {dest_root}",
+        )
+    if set(actual_files.keys()) != set(expected_files.keys()):
+        raise InstallerSecurityError(
+            f"{error_prefix}_FILES_MISMATCH",
+            f"Restored files mismatch on {dest_root}",
+        )
+    if posix_checks:
+        if expected_readonly_meta is not None:
+            ro_uid, ro_gid, ro_dir_mode, _ = expected_readonly_meta
+            exp_dir_tuple = (ro_uid, ro_gid, ro_dir_mode)
+            for rel_d in expected_dirs:
+                if actual_dirs[rel_d] != exp_dir_tuple:
+                    raise InstallerSecurityError(
+                        f"{error_prefix}_DIR_META_MISMATCH",
+                        f"Recovery directory metadata mismatch for {dest_root / rel_d}: actual={actual_dirs[rel_d]} expected={exp_dir_tuple}",
+                    )
+        else:
+            for rel_d, exp_d_meta in expected_dirs.items():
+                if actual_dirs[rel_d] != exp_d_meta:
+                    raise InstallerSecurityError(
+                        f"{error_prefix}_DIR_META_MISMATCH",
+                        f"Restored directory metadata mismatch for {dest_root / rel_d}",
+                    )
+    for rel_f, exp_f_meta in expected_files.items():
+        act_uid, act_gid, act_mode, act_sha = actual_files[rel_f]
+        exp_uid, exp_gid, exp_mode, exp_sha = exp_f_meta
+        if posix_checks:
+            if expected_readonly_meta is not None:
+                ro_uid, ro_gid, _, ro_file_mode = expected_readonly_meta
+                if (act_uid, act_gid, act_mode) != (ro_uid, ro_gid, ro_file_mode):
+                    raise InstallerSecurityError(
+                        f"{error_prefix}_FILE_META_MISMATCH",
+                        f"Recovery file metadata mismatch for {dest_root / rel_f}: actual={(act_uid, act_gid, act_mode)} expected={(ro_uid, ro_gid, ro_file_mode)}",
+                    )
+            elif (act_uid, act_gid, act_mode) != (exp_uid, exp_gid, exp_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_FILE_META_MISMATCH",
+                    f"Restored file metadata mismatch for {dest_root / rel_f}",
+                )
+        if not hmac.compare_digest(act_sha, exp_sha):
+            raise InstallerSecurityError(
+                f"{error_prefix}_HASH_MISMATCH",
+                f"Restored SHA-256 mismatch for {dest_root / rel_f}",
+            )
+
+
+def _open_recovery_incident_dir(
+    recovery_root: Path,
+    *,
+    ancestor_stop_at: Optional[Path],
+    expected_owner_uid: int,
+    owner_gid: int,
+    enforce_posix: Optional[bool],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+    geteuid_fn: Callable[[], int],
+) -> tuple[Path, Optional[int], Optional[int]]:
+    """
+    Create or validate root-owned, non-writable recovery directory and unique incident folder.
+    Uses `dir_fd` anchoring with `O_DIRECTORY | O_NOFOLLOW` and `(st_dev, st_ino)` checks on POSIX.
+    """
+    if not recovery_root.is_absolute() or ".." in recovery_root.parts:
+        raise InstallerSecurityError(
+            "RECOVERY_PATH_INVALID",
+            f"Recovery directory must be canonical and absolute: {recovery_root}",
+        )
+    stop_root = ancestor_stop_at if ancestor_stop_at is not None else Path(recovery_root.anchor)
+    if recovery_root == stop_root:
+        raise InstallerSecurityError(
+            "RECOVERY_PATH_INVALID",
+            f"Recovery directory cannot equal boundary root: {recovery_root}",
+        )
+
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    if _supports_posix_dir_fd():
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        use_real_fstat = stat_fn is os.lstat
+        parent_fd = _open_verified_dir_chain_fd(
+            recovery_root.parent,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=stop_root,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+            error_prefix="RECOVERY",
+            check_meta=True,
+        )
+        rec_fd = -1
+        inc_fd = -1
+        created_root = False
+        try:
+            try:
+                rec_fd = os.open(recovery_root.name, dir_flags, dir_fd=parent_fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(recovery_root.name, 0o700, dir_fd=parent_fd)
+                    created_root = True
+                except FileExistsError:
+                    pass
+                rec_fd = os.open(recovery_root.name, dir_flags, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Refusing symlinked recovery dir: {recovery_root}") from exc
+                if exc.errno == errno.ENOTDIR:
+                    st_err = None
+                    with contextlib.suppress(OSError):
+                        st_err = os.lstat(recovery_root.name, dir_fd=parent_fd)
+                    if st_err is not None and stat.S_ISLNK(st_err.st_mode):
+                        raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Refusing symlinked recovery dir: {recovery_root}") from exc
+                    raise InstallerSecurityError("RECOVERY_NOT_DIRECTORY", f"Recovery path is not a directory: {recovery_root}") from exc
+                raise
+
+            if created_root:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(rec_fd, 0o700)
+                if _default_geteuid() == 0 and hasattr(os, "fchown"):
+                    os.fchown(rec_fd, expected_owner_uid, owner_gid)
+
+            st_rec_fd = os.fstat(rec_fd)
+            if not stat.S_ISDIR(st_rec_fd.st_mode):
+                raise InstallerSecurityError("RECOVERY_NOT_DIRECTORY", f"Recovery path is not a directory: {recovery_root}")
+            if not _same_inode_no_symlink(rec_fd, recovery_root):
+                raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Symlink/substitution rejected on recovery dir: {recovery_root}")
+
+            if posix_checks:
+                st_rec_chk = stat_fn(str(recovery_root))
+                for st_obj in ((st_rec_chk, st_rec_fd) if use_real_fstat else (st_rec_chk,)):
+                    if int(st_obj.st_uid) != int(expected_owner_uid) or int(st_obj.st_gid) != int(owner_gid):
+                        raise InstallerSecurityError(
+                            "RECOVERY_OWNER_MISMATCH",
+                            f"Recovery directory ownership mismatch on {recovery_root}: uid={st_obj.st_uid} gid={st_obj.st_gid}",
+                        )
+                    if (stat.S_IMODE(st_obj.st_mode) & 0o077) != 0:
+                        raise InstallerSecurityError(
+                            "RECOVERY_PERMISSIONS_INVALID",
+                            f"Recovery directory must not grant group/world access: {recovery_root}",
+                        )
+                if int(geteuid_fn()) != int(expected_owner_uid):
+                    with contextlib.suppress(OSError):
+                        if access_fn(str(recovery_root), os.W_OK):
+                            raise InstallerSecurityError(
+                                "RECOVERY_WRITABLE_BY_CALLER",
+                                f"Recovery directory is writable by non-root caller: {recovery_root}",
+                            )
+
+            incident_dir: Optional[Path] = None
+            for _ in range(16):
+                cand_name = f"rollback-{secrets.token_hex(6)}"
+                try:
+                    os.mkdir(cand_name, 0o700, dir_fd=rec_fd)
+                    inc_fd = os.open(cand_name, dir_flags, dir_fd=rec_fd)
+                    incident_dir = recovery_root / cand_name
+                    break
+                except FileExistsError:
+                    continue
+            if inc_fd < 0 or incident_dir is None:
+                raise InstallerSecurityError("RECOVERY_INCIDENT_CREATE_FAILED", f"Could not allocate unique incident dir in {recovery_root}")
+
+            if hasattr(os, "fchmod"):
+                os.fchmod(inc_fd, 0o700)
+            if _default_geteuid() == 0 and hasattr(os, "fchown"):
+                os.fchown(inc_fd, expected_owner_uid, owner_gid)
+
+            if incident_dir.parent != recovery_root or ".." in incident_dir.parts:
+                raise InstallerSecurityError(
+                    "RECOVERY_INCIDENT_OUTSIDE_ROOT",
+                    f"Incident directory {incident_dir} is outside verified recovery root {recovery_root}",
+                )
+            st_inc_fd = os.fstat(inc_fd)
+            if not stat.S_ISDIR(st_inc_fd.st_mode) or not _same_inode_no_symlink(inc_fd, incident_dir):
+                raise InstallerSecurityError(
+                    "RECOVERY_INCIDENT_INVALID_TYPE",
+                    f"Incident path is not a regular directory: {incident_dir}",
+                )
+            if posix_checks:
+                st_inc_chk = stat_fn(str(incident_dir))
+                for st_obj in ((st_inc_chk, st_inc_fd) if use_real_fstat else (st_inc_chk,)):
+                    if int(st_obj.st_uid) != int(expected_owner_uid) or int(st_obj.st_gid) != int(owner_gid):
+                        raise InstallerSecurityError(
+                            "RECOVERY_INCIDENT_OWNER_MISMATCH",
+                            f"Incident directory ownership mismatch on {incident_dir}: uid={st_obj.st_uid} gid={st_obj.st_gid}",
+                        )
+                    if (stat.S_IMODE(st_obj.st_mode) & 0o077) != 0:
+                        raise InstallerSecurityError(
+                            "RECOVERY_INCIDENT_PERMISSIONS_INVALID",
+                            f"Incident directory permissions too broad: {incident_dir}",
+                        )
+
+            os.fsync(rec_fd)
+            return incident_dir, rec_fd, inc_fd
+        except OSError as exc:
+            if inc_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(inc_fd)
+            if rec_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(rec_fd)
+            if exc.errno == errno.ELOOP:
+                raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Symlink rejected in recovery path: {recovery_root}") from exc
+            if exc.errno == errno.ENOTDIR:
+                st_err = None
+                with contextlib.suppress(OSError):
+                    st_err = os.lstat(recovery_root.name, dir_fd=parent_fd)
+                if st_err is not None and stat.S_ISLNK(st_err.st_mode):
+                    raise InstallerSecurityError("RECOVERY_SYMLINK_REJECTED", f"Symlink rejected in recovery path: {recovery_root}") from exc
+                raise InstallerSecurityError("RECOVERY_NOT_DIRECTORY", f"Recovery path is not a directory: {recovery_root}") from exc
+            raise InstallerSecurityError("RECOVERY_SETUP_FAILED", f"Failed setting up recovery directory {recovery_root}: {exc}") from exc
+        except Exception:
+            if inc_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(inc_fd)
+            if rec_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(rec_fd)
+            raise
+        finally:
+            os.close(parent_fd)
+
+    # Windows / non-dir_fd fallback: verify ancestor parent chain BEFORE creating recovery_root.
+    verify_path_chain_root_only(
+        recovery_root.parent,
+        expect_dir=True,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=stop_root,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix="RECOVERY",
+    )
+    _reject_existing_symlink(recovery_root)
+    if not os.path.lexists(str(recovery_root)):
+        recovery_root.mkdir(mode=0o700)
+    verify_path_chain_root_only(
+        recovery_root,
+        expect_dir=True,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=stop_root,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix="RECOVERY",
+    )
+    if posix_checks:
+        st_rec = stat_fn(str(recovery_root))
+        if int(st_rec.st_uid) != int(expected_owner_uid) or int(st_rec.st_gid) != int(owner_gid):
+            raise InstallerSecurityError(
+                "RECOVERY_OWNER_MISMATCH",
+                f"Recovery directory ownership mismatch on {recovery_root}: uid={st_rec.st_uid} gid={st_rec.st_gid}",
+            )
+        if (stat.S_IMODE(st_rec.st_mode) & 0o077) != 0:
+            raise InstallerSecurityError(
+                "RECOVERY_PERMISSIONS_INVALID",
+                f"Recovery directory must not grant group/world access: {recovery_root}",
+            )
+    incident_dir = Path(tempfile.mkdtemp(prefix="rollback-", dir=str(recovery_root)))
+    if posix_checks:
+        if incident_dir.parent != recovery_root or ".." in incident_dir.parts:
+            raise InstallerSecurityError(
+                "RECOVERY_INCIDENT_OUTSIDE_ROOT",
+                f"Incident directory {incident_dir} is outside verified recovery root {recovery_root}",
+            )
+        st_inc = stat_fn(str(incident_dir))
+        if stat.S_ISLNK(st_inc.st_mode) or not stat.S_ISDIR(st_inc.st_mode):
+            raise InstallerSecurityError("RECOVERY_INCIDENT_INVALID_TYPE", f"Incident path is not a regular directory: {incident_dir}")
+        if int(st_inc.st_uid) != int(expected_owner_uid) or int(st_inc.st_gid) != int(owner_gid):
+            raise InstallerSecurityError(
+                "RECOVERY_INCIDENT_OWNER_MISMATCH",
+                f"Incident directory ownership mismatch on {incident_dir}: uid={st_inc.st_uid} gid={st_inc.st_gid}",
+            )
+        if (stat.S_IMODE(st_inc.st_mode) & 0o077) != 0:
+            raise InstallerSecurityError("RECOVERY_INCIDENT_PERMISSIONS_INVALID", f"Incident directory permissions too broad: {incident_dir}")
+    _fsync_dir(recovery_root)
+    return incident_dir, None, None
+
+
+def _ensure_recovery_incident_dir(
+    recovery_root: Path,
+    *,
+    ancestor_stop_at: Optional[Path],
+    expected_owner_uid: int,
+    owner_gid: int,
+    enforce_posix: Optional[bool],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+    geteuid_fn: Callable[[], int],
+) -> Path:
+    """Create or validate root-owned, non-writable recovery directory and unique incident folder."""
+    incident_dir, rec_fd, inc_fd = _open_recovery_incident_dir(
+        recovery_root,
+        ancestor_stop_at=ancestor_stop_at,
+        expected_owner_uid=expected_owner_uid,
+        owner_gid=owner_gid,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+    )
+    if inc_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(inc_fd)
+    if rec_fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(rec_fd)
+    return incident_dir
+
+
+def _harden_in_place_backup(
+    path: Path,
+    *,
+    expected_owner_uid: int,
+    owner_gid: int,
+    ancestor_stop_at: Optional[Path] = None,
+    enforce_posix: Optional[bool] = None,
+) -> None:
+    """
+    Best-effort restriction of an in-place backup anchored by `dir_fd` + `O_NOFOLLOW`.
+    Never follows symlinks anywhere in `path` or its ancestors and never blocks on FIFOs.
+    """
+    if not _is_posix():
+        return
+    if not path.is_absolute() or ".." in path.parts:
+        return
+    if not _supports_posix_dir_fd() or os.scandir not in os.supports_fd:
+        return
+
+    nofollow_flag = getattr(os, "O_NOFOLLOW", 0)
+    nonblock_flag = getattr(os, "O_NONBLOCK", 0)
+
+    def _apply_fd_perms(fd: int, mode: int) -> None:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        if _default_geteuid() == 0 and hasattr(os, "fchown"):
+            os.fchown(fd, expected_owner_uid, owner_gid)
+
+    def _harden_dir_fd(cur_fd: int, cur_path: Path) -> None:
+        st_cur = os.fstat(cur_fd)
+        if not stat.S_ISDIR(st_cur.st_mode) or not _same_inode_no_symlink(cur_fd, cur_path):
+            return
+        _apply_fd_perms(cur_fd, 0o700)
+        with os.scandir(cur_fd) as it:
+            entries = list(it)
+        for entry in entries:
+            if entry.is_symlink():
+                continue
+            child_path = cur_path / entry.name
+            with contextlib.suppress(OSError):
+                child_fd = os.open(entry.name, os.O_RDONLY | nofollow_flag | nonblock_flag, dir_fd=cur_fd)
+                try:
+                    if not _same_inode_no_symlink(child_fd, child_path):
+                        continue
+                    st_c = os.fstat(child_fd)
+                    if stat.S_ISREG(st_c.st_mode) and int(st_c.st_nlink) == 1:
+                        _apply_fd_perms(child_fd, 0o400)
+                    elif stat.S_ISDIR(st_c.st_mode):
+                        _harden_dir_fd(child_fd, child_path)
+                finally:
+                    os.close(child_fd)
+
+    with contextlib.suppress(OSError, InstallerSecurityError):
+        parent_fd = _open_verified_dir_chain_fd(
+            path.parent,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=ancestor_stop_at,
+            enforce_posix=enforce_posix,
+            error_prefix="BACKUP_HARDEN",
+            check_meta=(ancestor_stop_at is not None),
+        )
+        try:
+            top_fd = os.open(path.name, os.O_RDONLY | nofollow_flag | nonblock_flag, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
+        try:
+            if not _same_inode_no_symlink(top_fd, path):
+                return
+            st_top = os.fstat(top_fd)
+            if stat.S_ISREG(st_top.st_mode) and int(st_top.st_nlink) == 1:
+                _apply_fd_perms(top_fd, 0o400)
+            elif stat.S_ISDIR(st_top.st_mode):
+                _harden_dir_fd(top_fd, path)
+        finally:
+            os.close(top_fd)
+
+
 def install_from_verified_blobs(
     verified_blobs: Mapping[str, bytes],
     *,
@@ -744,6 +1821,7 @@ def install_from_verified_blobs(
     sudoers_stop_at: Optional[Path] = None,
     visudo_bin: Path = TRUSTED_VISUDO_BIN,
     verify_visudo_binary: bool = True,
+    recovery_dir: Optional[Path] = None,
     enforce_posix: Optional[bool] = None,
     stat_fn: Callable[[str], os.stat_result] = os.lstat,
     access_fn: Callable[[str, int], bool] = os.access,
@@ -752,13 +1830,15 @@ def install_from_verified_blobs(
     """
     Stage verified in-memory blobs into private root-owned staging directories,
     validate staged artifacts & sudoers BEFORE touching live paths, back up existing
-    installations, swap atomically, and roll back cleanly on any failure.
+    installations, swap atomically, roll back cleanly on any failure or signal,
+    and preserve unverified/failed recovery backups in a root-owned non-writable location.
     """
     dest_sbin = install_prefix / "sbin"
     dest_lib_parent = install_prefix / "lib"
     dest_bin = dest_sbin / "ametheus-cleanup-test-attachment"
     dest_lib = dest_lib_parent / "ametheus-cleanup"
     dest_sudoers = sudoers_dir / sudoers_name
+    recovery_root = recovery_dir if recovery_dir is not None else (dest_lib_parent / "ametheus-cleanup-recovery")
 
     # Validate existing destination directory trees before modifying anything.
     verify_path_chain_root_only(
@@ -823,14 +1903,59 @@ def install_from_verified_blobs(
 
     stage_bin: Optional[Path] = None
     stage_sudoers: Optional[Path] = None
+    rb_bin: Optional[Path] = None
+    rb_sud: Optional[Path] = None
+    rb_lib: Optional[Path] = None
+
+    old_bin_bytes: Optional[bytes] = None
+    old_bin_meta: Optional[tuple[int, int, int]] = None
+    old_bin_sha256: Optional[str] = None
+    old_sudoers_bytes: Optional[bytes] = None
+    old_sudoers_meta: Optional[tuple[int, int, int]] = None
+    old_sudoers_sha256: Optional[str] = None
+    old_lib_dirs_meta: dict[str, tuple[int, int, int]] = {}
+    old_lib_files_meta: dict[str, tuple[int, int, int, str]] = {}
 
     had_old_lib = False
     lib_backed_up = False
     lib_activated = False
     had_old_bin = False
+    bin_backed_up = False
     bin_activated = False
     had_old_sudoers = False
+    sudoers_backed_up = False
     sudoers_activated = False
+
+    install_succeeded = False
+    rollback_done = False
+    lib_backup_safe_to_delete = True
+    bin_backup_safe_to_delete = True
+    sudoers_backup_safe_to_delete = True
+    lib_backup_preserved_verified = False
+    bin_backup_preserved_verified = False
+    sudoers_backup_preserved_verified = False
+
+    in_critical_cleanup = False
+    deferred_signal: Optional[int] = None
+    prev_sig_handlers: dict[int, Any] = {}
+    is_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _signal_handler(signum: int, _frame: Any) -> None:
+        nonlocal deferred_signal
+        deferred_signal = int(signum)
+        if in_critical_cleanup:
+            return
+        raise _InstallerSignalError(int(signum))
+
+    if is_main_thread:
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig_obj = getattr(signal, sig_name, None)
+            if sig_obj is not None:
+                try:
+                    prev_sig_handlers[int(sig_obj)] = signal.getsignal(sig_obj)
+                    signal.signal(sig_obj, _signal_handler)
+                except (OSError, ValueError):
+                    pass
 
     try:
         # 1. Populate complete staged library tree inside private 0700 stage_work_dir
@@ -915,19 +2040,19 @@ def install_from_verified_blobs(
             )
             _validate_sudoers_file(visudo_bin, stage_sudoers)
 
-        # 3. Back up existing valid installation (still unmodified until swaps begin)
-        if os.path.lexists(str(dest_lib)):
-            verify_path_chain_root_only(
+        # 3. Verify and capture ALL existing targets BEFORE mutating any live path
+        old_lib_verified = os.path.lexists(str(dest_lib))
+        if old_lib_verified:
+            old_lib_dirs_meta, old_lib_files_meta = _snapshot_directory_tree(
                 dest_lib,
-                expect_dir=True,
+                parent_dir=dest_lib_parent,
                 expected_owner_uid=expected_owner_uid,
-                ancestor_stop_at=dest_lib_parent,
                 enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
                 error_prefix="DEST",
             )
-            had_old_lib = True
-            os.replace(str(dest_lib), str(backup_lib))
-            lib_backed_up = True
 
         if os.path.lexists(str(dest_bin)):
             verify_path_chain_root_only(
@@ -936,14 +2061,80 @@ def install_from_verified_blobs(
                 expected_owner_uid=expected_owner_uid,
                 ancestor_stop_at=dest_sbin,
                 enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
                 error_prefix="DEST",
             )
+            st_old_bin = stat_fn(str(dest_bin))
+            old_bin_bytes = _read_regular_file_once_nofollow(
+                dest_sbin,
+                dest_bin.name,
+                max_bytes=MAX_SOURCE_FILE_BYTES,
+                missing_code="DEST_PATH_MISSING",
+                symlink_code="DEST_SYMLINK_REJECTED",
+                hardlink_code="DEST_HARDLINK_REJECTED",
+            )
+            old_bin_meta = (
+                int(st_old_bin.st_uid),
+                int(st_old_bin.st_gid),
+                int(stat.S_IMODE(st_old_bin.st_mode)),
+            )
+            old_bin_sha256 = hashlib.sha256(old_bin_bytes).hexdigest()
             had_old_bin = True
-            shutil.copy2(str(dest_bin), str(backup_bin))
+            bin_backup_safe_to_delete = False
+            _write_staged_file_exact(
+                backup_bin,
+                old_bin_bytes,
+                mode=0o400 if _is_posix() else 0o600,
+                owner_uid=expected_owner_uid,
+                owner_gid=owner_gid,
+            )
+            bin_backed_up = True
 
         if include_sudoers and os.path.lexists(str(dest_sudoers)):
+            verify_path_chain_root_only(
+                dest_sudoers,
+                expect_dir=False,
+                expected_owner_uid=expected_owner_uid,
+                ancestor_stop_at=sudoers_dir,
+                enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
+                error_prefix="DEST",
+            )
+            st_old_sudoers = stat_fn(str(dest_sudoers))
+            old_sudoers_bytes = _read_regular_file_once_nofollow(
+                sudoers_dir,
+                dest_sudoers.name,
+                max_bytes=MAX_SOURCE_FILE_BYTES,
+                missing_code="DEST_PATH_MISSING",
+                symlink_code="DEST_SYMLINK_REJECTED",
+                hardlink_code="DEST_HARDLINK_REJECTED",
+            )
+            old_sudoers_meta = (
+                int(st_old_sudoers.st_uid),
+                int(st_old_sudoers.st_gid),
+                int(stat.S_IMODE(st_old_sudoers.st_mode)),
+            )
+            old_sudoers_sha256 = hashlib.sha256(old_sudoers_bytes).hexdigest()
             had_old_sudoers = True
-            shutil.copy2(str(dest_sudoers), str(backup_sudoers))
+            sudoers_backup_safe_to_delete = False
+            _write_staged_file_exact(
+                backup_sudoers,
+                old_sudoers_bytes,
+                mode=0o400 if _is_posix() else 0o600,
+                owner_uid=expected_owner_uid,
+                owner_gid=owner_gid,
+            )
+            sudoers_backed_up = True
+
+        if old_lib_verified:
+            had_old_lib = True
+            lib_backup_safe_to_delete = False
+            os.replace(str(dest_lib), str(backup_lib))
+            lib_backed_up = True
 
         # 4. Atomic activations
         os.replace(str(stage_lib), str(dest_lib))
@@ -951,6 +2142,7 @@ def install_from_verified_blobs(
         _fsync_dir(dest_lib_parent)
 
         os.replace(str(stage_bin), str(dest_bin))
+        stage_bin = None
         bin_activated = True
         _fsync_dir(dest_sbin)
         verify_path_chain_root_only(
@@ -960,16 +2152,51 @@ def install_from_verified_blobs(
             expected_owner_uid=expected_owner_uid,
             ancestor_stop_at=dest_sbin,
             enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
             error_prefix="ACTIVATED_BIN",
         )
+        if _is_posix() if enforce_posix is None else bool(enforce_posix):
+            st_live_bin = stat_fn(str(dest_bin))
+            if stat.S_IMODE(st_live_bin.st_mode) != 0o755:
+                raise InstallerSecurityError(
+                    "ACTIVATED_BIN_TAMPERED_PERMISSIONS",
+                    f"Expected mode 0o755 on {dest_bin}, got {oct(stat.S_IMODE(st_live_bin.st_mode))}",
+                )
 
         if include_sudoers and stage_sudoers is not None:
             os.replace(str(stage_sudoers), str(dest_sudoers))
+            stage_sudoers = None
             sudoers_activated = True
             _fsync_dir(sudoers_dir)
-            if _is_posix():
-                os.chmod(dest_sudoers, 0o440)
+            verify_path_chain_root_only(
+                dest_sudoers,
+                expect_dir=False,
+                require_executable=False,
+                expected_owner_uid=expected_owner_uid,
+                ancestor_stop_at=sudoers_dir,
+                enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
+                error_prefix="ACTIVATED_SUDOERS",
+            )
+            if _is_posix() if enforce_posix is None else bool(enforce_posix):
+                st_live_sudoers = stat_fn(str(dest_sudoers))
+                if stat.S_IMODE(st_live_sudoers.st_mode) != 0o440:
+                    raise InstallerSecurityError(
+                        "ACTIVATED_SUDOERS_TAMPERED_PERMISSIONS",
+                        f"Expected mode 0o440 on {dest_sudoers}, got {oct(stat.S_IMODE(st_live_sudoers.st_mode))}",
+                    )
             _validate_sudoers_file(visudo_bin, dest_sudoers)
+
+        install_succeeded = True
+        lib_backup_safe_to_delete = True
+        bin_backup_safe_to_delete = True
+        sudoers_backup_safe_to_delete = True
+        if deferred_signal is not None:
+            raise _InstallerSignalError(deferred_signal)
 
         return {
             "status": "ok",
@@ -978,45 +2205,508 @@ def install_from_verified_blobs(
             "dest_sudoers": str(dest_sudoers) if include_sudoers else None,
             "verified_files": sorted(verified_blobs.keys()),
         }
-    except Exception:
-        # Roll back live state atomically if any step fails during activation or post-check
-        with contextlib.suppress(Exception):
+    except BaseException as primary_exc:
+        in_critical_cleanup = True
+        install_succeeded = False
+        rollback_errors: list[str] = []
+
+        if not rollback_done:
+            rollback_done = True
+
+            # 1) Sudoers rollback + independent verification
             if sudoers_activated:
-                if had_old_sudoers and backup_sudoers.exists():
-                    os.replace(str(backup_sudoers), str(dest_sudoers))
-                    if _is_posix():
-                        os.chmod(dest_sudoers, 0o440)
-                else:
-                    dest_sudoers.unlink(missing_ok=True)
-                _fsync_dir(sudoers_dir)
+                try:
+                    if had_old_sudoers and old_sudoers_bytes is not None and old_sudoers_meta is not None and old_sudoers_sha256 is not None:
+                        rb_sud = _create_and_write_mkstemp(
+                            sudoers_dir,
+                            ".ametheus-sudoers-rb.",
+                            old_sudoers_bytes,
+                            mode=old_sudoers_meta[2],
+                            owner_uid=old_sudoers_meta[0],
+                            owner_gid=old_sudoers_meta[1],
+                        )
+                        os.replace(str(rb_sud), str(dest_sudoers))
+                        rb_sud = None
+                        _fsync_dir(sudoers_dir)
+                        _verify_restored_regular_file(
+                            dest_sudoers,
+                            parent_dir=sudoers_dir,
+                            expected_meta=old_sudoers_meta,
+                            expected_sha256=old_sudoers_sha256,
+                            expected_owner_uid=expected_owner_uid,
+                            enforce_posix=enforce_posix,
+                            stat_fn=stat_fn,
+                            access_fn=access_fn,
+                            geteuid_fn=geteuid_fn,
+                            error_prefix="ROLLBACK_SUDOERS",
+                        )
+                        sudoers_backup_safe_to_delete = True
+                    else:
+                        dest_sudoers.unlink(missing_ok=True)
+                        _fsync_dir(sudoers_dir)
+                        if os.path.lexists(str(dest_sudoers)):
+                            raise InstallerSecurityError(
+                                "ROLLBACK_SUDOERS_STILL_EXISTS",
+                                f"Partial sudoers file remained after unlink: {dest_sudoers}",
+                            )
+                        sudoers_backup_safe_to_delete = True
+                except Exception as rb_exc:
+                    sudoers_backup_safe_to_delete = False
+                    rollback_errors.append(f"sudoers: {rb_exc}")
+            elif had_old_sudoers and old_sudoers_meta is not None and old_sudoers_sha256 is not None:
+                try:
+                    _verify_restored_regular_file(
+                        dest_sudoers,
+                        parent_dir=sudoers_dir,
+                        expected_meta=old_sudoers_meta,
+                        expected_sha256=old_sudoers_sha256,
+                        expected_owner_uid=expected_owner_uid,
+                        enforce_posix=enforce_posix,
+                        stat_fn=stat_fn,
+                        access_fn=access_fn,
+                        geteuid_fn=geteuid_fn,
+                        error_prefix="ROLLBACK_SUDOERS",
+                    )
+                    sudoers_backup_safe_to_delete = True
+                except Exception as rb_exc:
+                    sudoers_backup_safe_to_delete = False
+                    rollback_errors.append(f"sudoers: {rb_exc}")
 
+            # 2) Binary rollback + independent verification
             if bin_activated:
-                if had_old_bin and backup_bin.exists():
-                    os.replace(str(backup_bin), str(dest_bin))
-                    if _is_posix():
-                        os.chmod(dest_bin, 0o755)
-                else:
-                    dest_bin.unlink(missing_ok=True)
-                _fsync_dir(dest_sbin)
+                try:
+                    if had_old_bin and old_bin_bytes is not None and old_bin_meta is not None and old_bin_sha256 is not None:
+                        rb_bin = _create_and_write_mkstemp(
+                            dest_sbin,
+                            ".ametheus-cleanup-bin-rb.",
+                            old_bin_bytes,
+                            mode=old_bin_meta[2],
+                            owner_uid=old_bin_meta[0],
+                            owner_gid=old_bin_meta[1],
+                        )
+                        os.replace(str(rb_bin), str(dest_bin))
+                        rb_bin = None
+                        _fsync_dir(dest_sbin)
+                        _verify_restored_regular_file(
+                            dest_bin,
+                            parent_dir=dest_sbin,
+                            expected_meta=old_bin_meta,
+                            expected_sha256=old_bin_sha256,
+                            expected_owner_uid=expected_owner_uid,
+                            enforce_posix=enforce_posix,
+                            stat_fn=stat_fn,
+                            access_fn=access_fn,
+                            geteuid_fn=geteuid_fn,
+                            error_prefix="ROLLBACK_BIN",
+                        )
+                        bin_backup_safe_to_delete = True
+                    else:
+                        dest_bin.unlink(missing_ok=True)
+                        _fsync_dir(dest_sbin)
+                        if os.path.lexists(str(dest_bin)):
+                            raise InstallerSecurityError(
+                                "ROLLBACK_BIN_STILL_EXISTS",
+                                f"Partial helper binary remained after unlink: {dest_bin}",
+                            )
+                        bin_backup_safe_to_delete = True
+                except Exception as rb_exc:
+                    bin_backup_safe_to_delete = False
+                    rollback_errors.append(f"bin: {rb_exc}")
+            elif had_old_bin and old_bin_meta is not None and old_bin_sha256 is not None:
+                try:
+                    _verify_restored_regular_file(
+                        dest_bin,
+                        parent_dir=dest_sbin,
+                        expected_meta=old_bin_meta,
+                        expected_sha256=old_bin_sha256,
+                        expected_owner_uid=expected_owner_uid,
+                        enforce_posix=enforce_posix,
+                        stat_fn=stat_fn,
+                        access_fn=access_fn,
+                        geteuid_fn=geteuid_fn,
+                        error_prefix="ROLLBACK_BIN",
+                    )
+                    bin_backup_safe_to_delete = True
+                except Exception as rb_exc:
+                    bin_backup_safe_to_delete = False
+                    rollback_errors.append(f"bin: {rb_exc}")
 
-            if lib_activated and os.path.lexists(str(dest_lib)):
-                shutil.rmtree(str(dest_lib), ignore_errors=True)
-            if lib_backed_up and backup_lib.exists() and not os.path.lexists(str(dest_lib)):
-                os.replace(str(backup_lib), str(dest_lib))
-            elif had_old_lib and backup_lib.exists() and not os.path.lexists(str(dest_lib)):
-                os.replace(str(backup_lib), str(dest_lib))
-            _fsync_dir(dest_lib_parent)
+            # 3) Library tree rollback (copy from backup_lib so backup_lib survives until verified!) + independent verification
+            if lib_activated or lib_backed_up or had_old_lib:
+                try:
+                    if had_old_lib:
+                        if lib_backed_up and backup_lib.exists():
+                            rb_lib = stage_work_dir / "ametheus-cleanup-rb"
+                            if os.path.lexists(str(rb_lib)):
+                                shutil.rmtree(str(rb_lib), ignore_errors=False)
+                            _clone_directory_tree_nofollow(
+                                backup_lib,
+                                rb_lib,
+                                expected_owner_uid=expected_owner_uid,
+                                owner_gid=owner_gid,
+                                dirs_meta=old_lib_dirs_meta,
+                                files_meta=old_lib_files_meta,
+                                readonly_backup=False,
+                            )
+                            if lib_activated and os.path.lexists(str(dest_lib)):
+                                shutil.rmtree(str(dest_lib), ignore_errors=False)
+                            if not os.path.lexists(str(dest_lib)):
+                                os.replace(str(rb_lib), str(dest_lib))
+                                rb_lib = None
+                            _fsync_dir(dest_lib_parent)
+                        _verify_restored_directory_tree(
+                            dest_lib,
+                            parent_dir=dest_lib_parent,
+                            expected_dirs=old_lib_dirs_meta,
+                            expected_files=old_lib_files_meta,
+                            expected_owner_uid=expected_owner_uid,
+                            enforce_posix=enforce_posix,
+                            stat_fn=stat_fn,
+                            access_fn=access_fn,
+                            geteuid_fn=geteuid_fn,
+                            error_prefix="ROLLBACK_LIB",
+                        )
+                        lib_backup_safe_to_delete = True
+                    else:
+                        if lib_activated and os.path.lexists(str(dest_lib)):
+                            shutil.rmtree(str(dest_lib), ignore_errors=False)
+                        _fsync_dir(dest_lib_parent)
+                        if os.path.lexists(str(dest_lib)):
+                            raise InstallerSecurityError(
+                                "ROLLBACK_LIB_STILL_EXISTS",
+                                f"Partial helper library remained after cleanup: {dest_lib}",
+                            )
+                        lib_backup_safe_to_delete = True
+                except Exception as rb_exc:
+                    lib_backup_safe_to_delete = False
+                    rollback_errors.append(f"lib: {rb_exc}")
+
+            # 4) Preserve any unverified/failed backups in root-owned non-writable recovery location BEFORE returning/raising!
+            preserved_locations: list[str] = []
+            need_preserve_lib = had_old_lib and lib_backed_up and not lib_backup_safe_to_delete and backup_lib.exists()
+            need_preserve_bin = had_old_bin and not bin_backup_safe_to_delete and (
+                backup_bin.exists() or (rb_bin is not None and rb_bin.exists())
+            )
+            need_preserve_sud = had_old_sudoers and not sudoers_backup_safe_to_delete and (
+                backup_sudoers.exists() or (rb_sud is not None and rb_sud.exists())
+            )
+
+            if need_preserve_lib or need_preserve_bin or need_preserve_sud:
+                incident_dir: Optional[Path] = None
+                rec_fd: Optional[int] = None
+                inc_fd: Optional[int] = None
+                try:
+                    incident_dir, rec_fd, inc_fd = _open_recovery_incident_dir(
+                        recovery_root,
+                        ancestor_stop_at=prefix_stop_at,
+                        expected_owner_uid=expected_owner_uid,
+                        owner_gid=owner_gid,
+                        enforce_posix=enforce_posix,
+                        stat_fn=stat_fn,
+                        access_fn=access_fn,
+                        geteuid_fn=geteuid_fn,
+                    )
+                except Exception as rec_exc:
+                    rollback_errors.append(f"recovery_dir: {rec_exc}")
+
+                if incident_dir is not None:
+                    try:
+                        rec_file_mode = 0o400 if _is_posix() else 0o600
+                        if need_preserve_lib:
+                            rec_lib_dst = incident_dir / "ametheus-cleanup-backup"
+                            try:
+                                _clone_directory_tree_nofollow(
+                                    backup_lib,
+                                    rec_lib_dst,
+                                    parent_dir_fd=inc_fd,
+                                    expected_owner_uid=expected_owner_uid,
+                                    owner_gid=owner_gid,
+                                    dirs_meta=old_lib_dirs_meta,
+                                    files_meta=old_lib_files_meta,
+                                    readonly_backup=True,
+                                )
+                                _verify_restored_directory_tree(
+                                    rec_lib_dst,
+                                    parent_dir=incident_dir,
+                                    parent_dir_fd=inc_fd,
+                                    expected_dirs=old_lib_dirs_meta,
+                                    expected_files=old_lib_files_meta,
+                                    expected_owner_uid=expected_owner_uid,
+                                    enforce_posix=enforce_posix,
+                                    stat_fn=stat_fn,
+                                    access_fn=access_fn,
+                                    geteuid_fn=geteuid_fn,
+                                    error_prefix="RECOVERY_LIB",
+                                    expected_readonly_meta=(expected_owner_uid, owner_gid, 0o700, rec_file_mode),
+                                )
+                                lib_backup_preserved_verified = True
+                                preserved_locations.append(f"lib={rec_lib_dst}")
+                            except Exception as p_exc:
+                                with contextlib.suppress(Exception):
+                                    if inc_fd is not None and _supports_posix_dir_fd():
+                                        _rmtree_anchored_fd(inc_fd, rec_lib_dst.name)
+                                    elif os.path.lexists(str(rec_lib_dst)) and not os.path.islink(str(rec_lib_dst)):
+                                        shutil.rmtree(str(rec_lib_dst), ignore_errors=True)
+                                _harden_in_place_backup(
+                                    backup_lib,
+                                    expected_owner_uid=expected_owner_uid,
+                                    owner_gid=owner_gid,
+                                    ancestor_stop_at=prefix_stop_at,
+                                    enforce_posix=enforce_posix,
+                                )
+                                preserved_locations.append(f"lib={backup_lib}")
+                                rollback_errors.append(f"preserve_lib: {p_exc}")
+
+                        if need_preserve_bin and old_bin_sha256 is not None:
+                            rec_bin_dst = incident_dir / "ametheus-cleanup-test-attachment.backup"
+                            try:
+                                bin_bytes_to_save = (
+                                    old_bin_bytes
+                                    if old_bin_bytes is not None
+                                    else _read_regular_file_once_nofollow(
+                                        stage_work_dir,
+                                        backup_bin.name,
+                                        max_bytes=MAX_SOURCE_FILE_BYTES,
+                                        hardlink_code="RECOVERY_BIN_HARDLINK_REJECTED",
+                                    )
+                                )
+                                rec_bin_dev_ino = _write_staged_file_exact(
+                                    rec_bin_dst,
+                                    bin_bytes_to_save,
+                                    mode=rec_file_mode,
+                                    owner_uid=expected_owner_uid,
+                                    owner_gid=owner_gid,
+                                    dir_fd=inc_fd,
+                                    return_dev_ino=True,
+                                )
+                                _verify_restored_regular_file(
+                                    rec_bin_dst,
+                                    parent_dir=incident_dir,
+                                    parent_dir_fd=inc_fd,
+                                    expected_dev_ino=rec_bin_dev_ino,
+                                    expected_meta=(expected_owner_uid, owner_gid, rec_file_mode),
+                                    expected_sha256=old_bin_sha256,
+                                    expected_owner_uid=expected_owner_uid,
+                                    enforce_posix=enforce_posix,
+                                    stat_fn=stat_fn,
+                                    access_fn=access_fn,
+                                    geteuid_fn=geteuid_fn,
+                                    error_prefix="RECOVERY_BIN",
+                                )
+                                bin_backup_preserved_verified = True
+                                preserved_locations.append(f"bin={rec_bin_dst}")
+                            except Exception as p_exc:
+                                with contextlib.suppress(Exception):
+                                    if inc_fd is not None and _supports_posix_dir_fd() and os.unlink in os.supports_dir_fd:
+                                        os.unlink(rec_bin_dst.name, dir_fd=inc_fd)
+                                    elif os.path.lexists(str(rec_bin_dst)) and not os.path.islink(str(rec_bin_dst)):
+                                        rec_bin_dst.unlink(missing_ok=True)
+                                if backup_bin.exists():
+                                    _harden_in_place_backup(
+                                        backup_bin,
+                                        expected_owner_uid=expected_owner_uid,
+                                        owner_gid=owner_gid,
+                                        ancestor_stop_at=prefix_stop_at,
+                                        enforce_posix=enforce_posix,
+                                    )
+                                    preserved_locations.append(f"bin={backup_bin}")
+                                rollback_errors.append(f"preserve_bin: {p_exc}")
+
+                        if need_preserve_sud and old_sudoers_sha256 is not None:
+                            rec_sud_dst = incident_dir / "ametheus-attachment-cleanup.sudoers.backup"
+                            try:
+                                sud_bytes_to_save = (
+                                    old_sudoers_bytes
+                                    if old_sudoers_bytes is not None
+                                    else _read_regular_file_once_nofollow(
+                                        stage_work_dir,
+                                        backup_sudoers.name,
+                                        max_bytes=MAX_SOURCE_FILE_BYTES,
+                                        hardlink_code="RECOVERY_SUDOERS_HARDLINK_REJECTED",
+                                    )
+                                )
+                                rec_sud_dev_ino = _write_staged_file_exact(
+                                    rec_sud_dst,
+                                    sud_bytes_to_save,
+                                    mode=rec_file_mode,
+                                    owner_uid=expected_owner_uid,
+                                    owner_gid=owner_gid,
+                                    dir_fd=inc_fd,
+                                    return_dev_ino=True,
+                                )
+                                _verify_restored_regular_file(
+                                    rec_sud_dst,
+                                    parent_dir=incident_dir,
+                                    parent_dir_fd=inc_fd,
+                                    expected_dev_ino=rec_sud_dev_ino,
+                                    expected_meta=(expected_owner_uid, owner_gid, rec_file_mode),
+                                    expected_sha256=old_sudoers_sha256,
+                                    expected_owner_uid=expected_owner_uid,
+                                    enforce_posix=enforce_posix,
+                                    stat_fn=stat_fn,
+                                    access_fn=access_fn,
+                                    geteuid_fn=geteuid_fn,
+                                    error_prefix="RECOVERY_SUDOERS",
+                                )
+                                sudoers_backup_preserved_verified = True
+                                preserved_locations.append(f"sudoers={rec_sud_dst}")
+                            except Exception as p_exc:
+                                with contextlib.suppress(Exception):
+                                    if inc_fd is not None and _supports_posix_dir_fd() and os.unlink in os.supports_dir_fd:
+                                        os.unlink(rec_sud_dst.name, dir_fd=inc_fd)
+                                    elif os.path.lexists(str(rec_sud_dst)) and not os.path.islink(str(rec_sud_dst)):
+                                        rec_sud_dst.unlink(missing_ok=True)
+                                if backup_sudoers.exists():
+                                    _harden_in_place_backup(
+                                        backup_sudoers,
+                                        expected_owner_uid=expected_owner_uid,
+                                        owner_gid=owner_gid,
+                                        ancestor_stop_at=prefix_stop_at,
+                                        enforce_posix=enforce_posix,
+                                    )
+                                    preserved_locations.append(f"sudoers={backup_sudoers}")
+                                rollback_errors.append(f"preserve_sudoers: {p_exc}")
+
+                        with contextlib.suppress(Exception):
+                            meta_payload = json.dumps(
+                                {
+                                    "primary_error": str(primary_exc),
+                                    "rollback_errors": rollback_errors,
+                                    "preserved": preserved_locations,
+                                    "dest_bin": str(dest_bin),
+                                    "dest_lib": str(dest_lib),
+                                    "dest_sudoers": str(dest_sudoers) if include_sudoers else None,
+                                    "old_bin_meta": list(old_bin_meta) if old_bin_meta else None,
+                                    "old_bin_sha256": old_bin_sha256,
+                                    "old_sudoers_meta": list(old_sudoers_meta) if old_sudoers_meta else None,
+                                    "old_sudoers_sha256": old_sudoers_sha256,
+                                },
+                                indent=2,
+                                sort_keys=True,
+                            ).encode("utf-8")
+                            _write_staged_file_exact(
+                                incident_dir / "recovery-metadata.json",
+                                meta_payload,
+                                mode=rec_file_mode,
+                                owner_uid=expected_owner_uid,
+                                owner_gid=owner_gid,
+                                dir_fd=inc_fd,
+                            )
+                        if inc_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.fsync(inc_fd)
+                        else:
+                            _fsync_dir(incident_dir)
+                        if rec_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.fsync(rec_fd)
+                    finally:
+                        if inc_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(inc_fd)
+                        if rec_fd is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(rec_fd)
+                else:
+                    if need_preserve_lib:
+                        _harden_in_place_backup(
+                            backup_lib,
+                            expected_owner_uid=expected_owner_uid,
+                            owner_gid=owner_gid,
+                            ancestor_stop_at=prefix_stop_at,
+                            enforce_posix=enforce_posix,
+                        )
+                        preserved_locations.append(f"lib={backup_lib}")
+                    if need_preserve_bin and backup_bin.exists():
+                        _harden_in_place_backup(
+                            backup_bin,
+                            expected_owner_uid=expected_owner_uid,
+                            owner_gid=owner_gid,
+                            ancestor_stop_at=prefix_stop_at,
+                            enforce_posix=enforce_posix,
+                        )
+                        preserved_locations.append(f"bin={backup_bin}")
+                    if need_preserve_sud and backup_sudoers.exists():
+                        _harden_in_place_backup(
+                            backup_sudoers,
+                            expected_owner_uid=expected_owner_uid,
+                            owner_gid=owner_gid,
+                            ancestor_stop_at=prefix_stop_at,
+                            enforce_posix=enforce_posix,
+                        )
+                        preserved_locations.append(f"sudoers={backup_sudoers}")
+
+            if rollback_errors:
+                preserved_note = f"; preserved backups: {', '.join(preserved_locations)}" if preserved_locations else ""
+                raise InstallerSecurityError(
+                    "ROLLBACK_FAILED",
+                    f"Primary error ({primary_exc}); rollback failed: {'; '.join(rollback_errors)}{preserved_note}",
+                ) from primary_exc
         raise
     finally:
-        if stage_bin is not None:
+        in_critical_cleanup = True
+        # Never unlink temp/backup files unless install succeeded, target restoration was verified,
+        # OR a verified copy exists in the recovery location!
+        for leftover in (stage_bin, stage_sudoers):
+            if leftover is not None:
+                with contextlib.suppress(Exception):
+                    leftover.unlink(missing_ok=True)
+
+        if rb_bin is not None:
+            can_unlink_rb_bin = install_succeeded or bin_backup_safe_to_delete or bin_backup_preserved_verified or backup_bin.exists()
+            if can_unlink_rb_bin:
+                with contextlib.suppress(Exception):
+                    rb_bin.unlink(missing_ok=True)
+            else:
+                _harden_in_place_backup(
+                    rb_bin,
+                    expected_owner_uid=expected_owner_uid,
+                    owner_gid=owner_gid,
+                    ancestor_stop_at=prefix_stop_at,
+                    enforce_posix=enforce_posix,
+                )
+
+        if rb_sud is not None:
+            can_unlink_rb_sud = install_succeeded or sudoers_backup_safe_to_delete or sudoers_backup_preserved_verified or backup_sudoers.exists()
+            if can_unlink_rb_sud:
+                with contextlib.suppress(Exception):
+                    rb_sud.unlink(missing_ok=True)
+            else:
+                _harden_in_place_backup(
+                    rb_sud,
+                    expected_owner_uid=expected_owner_uid,
+                    owner_gid=owner_gid,
+                    ancestor_stop_at=sudoers_stop_at,
+                    enforce_posix=enforce_posix,
+                )
+
+        # Clean only disposable staging trees (stage_lib, rb_lib) unconditionally;
+        # ONLY delete backup_* after install/restoration/recovery preservation is verified!
+        for disposable_tree in (stage_lib, rb_lib):
+            if disposable_tree is not None and os.path.lexists(str(disposable_tree)):
+                with contextlib.suppress(Exception):
+                    shutil.rmtree(str(disposable_tree), ignore_errors=False)
+
+        if (not lib_backed_up or install_succeeded or lib_backup_safe_to_delete or lib_backup_preserved_verified) and os.path.lexists(str(backup_lib)):
             with contextlib.suppress(Exception):
-                if stage_bin.exists():
-                    stage_bin.unlink(missing_ok=True)
-        if stage_sudoers is not None:
+                shutil.rmtree(str(backup_lib), ignore_errors=False)
+
+        if (not bin_backed_up or install_succeeded or bin_backup_safe_to_delete or bin_backup_preserved_verified) and os.path.lexists(str(backup_bin)):
             with contextlib.suppress(Exception):
-                if stage_sudoers.exists():
-                    stage_sudoers.unlink(missing_ok=True)
-        shutil.rmtree(str(stage_work_dir), ignore_errors=True)
+                backup_bin.unlink(missing_ok=True)
+
+        if (not sudoers_backed_up or install_succeeded or sudoers_backup_safe_to_delete or sudoers_backup_preserved_verified) and os.path.lexists(str(backup_sudoers)):
+            with contextlib.suppress(Exception):
+                backup_sudoers.unlink(missing_ok=True)
+
+        # Only remove stage_work_dir when empty — guarantees preserved in-place backups cannot be deleted!
+        with contextlib.suppress(OSError):
+            stage_work_dir.rmdir()
+
+        if is_main_thread:
+            for sig_num, old_handler in prev_sig_handlers.items():
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sig_num, old_handler)
 
 
 class _StrictArgumentParser(argparse.ArgumentParser):
@@ -1150,6 +2840,20 @@ def run_installer_entrypoint(
         )
         res["manifest_sha256"] = manifest_sha256
         return 0, res
+    except _InstallerSignalError as exc:
+        return 128 + exc.signum, {
+            "status": "error",
+            "ok": False,
+            "reason_code": "INSTALLER_INTERRUPTED",
+            "detail": str(exc),
+        }
+    except KeyboardInterrupt as exc:
+        return 130, {
+            "status": "error",
+            "ok": False,
+            "reason_code": "INSTALLER_INTERRUPTED",
+            "detail": str(exc) or "Interrupted by SIGINT",
+        }
     except InstallerSecurityError as exc:
         return 1, {"status": "error", "ok": False, "reason_code": exc.reason_code, "detail": exc.detail}
     except Exception as exc:

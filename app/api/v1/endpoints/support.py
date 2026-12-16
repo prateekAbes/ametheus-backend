@@ -699,18 +699,28 @@ async def get_support_attachment(
     if not att_doc:
         raise HTTPException(status_code=404, detail="Support attachment not found")
 
-    role_upper = str(getattr(current_user, "role", "") or "").upper()
-    is_staff = role_upper in ("SUPER_ADMIN", "ORGANIZER", "ADMIN")
-    if not is_staff:
-        uploader = str(att_doc.get("uploaded_by") or "")
-        uid_set = {str(current_user.id or ""), str(current_user.clerk_user_id or "")}
-        allowed = bool(uploader and uploader in uid_set)
-        if not allowed:
-            ticket_match = await db.support_tickets.find_one({"messages.attachments.id": uid})
-            if ticket_match and await _user_owns_ticket(ticket_match, current_user):
-                allowed = True
-        if not allowed:
-            raise HTTPException(status_code=403, detail="Not authorized to access this attachment")
+    role_upper = str(getattr(current_user, "role", "") or "").strip().upper()
+    is_verification_att = bool(att_doc.get("is_verification_test")) or bool(
+        att_doc.get("verification_marker")
+    )
+    if is_verification_att:
+        if role_upper != "SUPER_ADMIN":
+            raise HTTPException(
+                status_code=403,
+                detail="Forbidden: Verification attachment downloads require SUPER_ADMIN privilege",
+            )
+    else:
+        is_staff = role_upper in ("SUPER_ADMIN", "ORGANIZER", "ADMIN")
+        if not is_staff:
+            uploader = str(att_doc.get("uploaded_by") or "")
+            uid_set = {str(current_user.id or ""), str(current_user.clerk_user_id or "")}
+            allowed = bool(uploader and uploader in uid_set)
+            if not allowed:
+                ticket_match = await db.support_tickets.find_one({"messages.attachments.id": uid})
+                if ticket_match and await _user_owns_ticket(ticket_match, current_user):
+                    allowed = True
+            if not allowed:
+                raise HTTPException(status_code=403, detail="Not authorized to access this attachment")
 
     scan_status = str(att_doc.get("scan_status") or "pending_scan")
     if scan_status in ("pending_scan", "scanning"):
