@@ -179,6 +179,7 @@ def normalize_tournament_status(raw: Optional[str]) -> str:
         "coming_soon": "draft",
         "upcoming": "draft",
         "draft": "draft",
+        "scheduled": "scheduled",
         "open": "registration_open",
         "registration_open": "registration_open",
         "closed": "registration_closed",
@@ -186,13 +187,43 @@ def normalize_tournament_status(raw: Optional[str]) -> str:
         "live": "live",
         "ongoing": "live",
         "in_progress": "live",
-        "frozen": "frozen",
+        "paused": "paused",
+        "pause": "paused",
+        "on_hold": "paused",
+        "frozen": "paused",
         "completed": "completed",
         "concluded": "completed",
+        "finished": "completed",
         "cancelled": "cancelled",
         "canceled": "cancelled",
     }
     return mapping.get(val, "draft")
+
+
+def normalize_live_operational_status(
+    raw_engine_status: Optional[str], raw_status: Optional[str] = None
+) -> str:
+    """Strictly normalize Live Tournament status to Scheduled / Live / Paused / Completed (never Registration Open/Closed)."""
+    val = str(raw_engine_status or raw_status or "scheduled").strip().lower().replace(" ", "_")
+    if val in {"live", "ongoing", "in_progress"}:
+        return "live"
+    if val in {"paused", "pause", "on_hold", "frozen"}:
+        return "paused"
+    if val in {"completed", "concluded", "finished"}:
+        return "completed"
+    if val in {"cancelled", "canceled"}:
+        return "cancelled"
+    return "scheduled"
+
+
+def live_status_display_label(norm_status: str) -> str:
+    mapping = {
+        "live": "Live",
+        "paused": "Paused",
+        "completed": "Completed",
+        "cancelled": "Cancelled",
+    }
+    return mapping.get(norm_status, "Scheduled")
 
 
 def normalize_stream_status(raw: Optional[str]) -> str:
@@ -236,11 +267,14 @@ def normalize_broadcast_doc(
 
 
 def require_live_tournament_for_scoring(tourn_doc: Dict[str, Any]) -> None:
-    t_status = normalize_tournament_status(tourn_doc.get("engine_status") or tourn_doc.get("status"))
+    t_status = normalize_live_operational_status(
+        tourn_doc.get("engine_status"), tourn_doc.get("status")
+    )
     if t_status != "live":
+        disp = live_status_display_label(t_status)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Live Desk score updates are locked while tournament status is Scheduled. Set tournament status to Live first.",
+            detail=f"Live Desk score updates are locked while tournament status is {disp}. Set tournament status to Live first.",
         )
 
 
@@ -714,9 +748,12 @@ def _compute_sorted_br_standings(
             entry.get("participant_key")
             or (f"team:{entry['team_id']}" if entry.get("team_id") else f"user:{entry.get('user_id') or idx}")
         )
-        u_id = str(entry.get("user_id") or p_key)
-        t_name = str(entry.get("team_name") or entry.get("username") or p_key)
-        u_name = str(entry.get("username") or entry.get("team_name") or p_key)
+        raw_uid = str(entry.get("user_id") or "")
+        if not raw_uid:
+            raw_uid = p_key[5:] if p_key.startswith("user:") else p_key
+        u_id = raw_uid
+        t_name = str(entry.get("team_name") or entry.get("username") or u_id)
+        u_name = str(entry.get("username") or entry.get("team_name") or u_id)
         roster_members = _normalize_roster_members(
             entry.get("roster_members"),
             u_id,
@@ -3117,6 +3154,189 @@ async def override_match_result(
         }
 
 
+async def _resolve_participant_ratings_map(
+    db: AsyncIOMotorDatabase,
+    tourn_doc: Dict[str, Any],
+    user_ids: List[str],
+) -> Dict[str, int]:
+    """Lookup authoritative platform/game ratings (starting at 500) from db.player_ratings."""
+    clean_uids = list({str(uid).strip() for uid in user_ids if uid})
+    if not clean_uids:
+        return {}
+    raw_gid = str(tourn_doc.get("game_id") or "").strip()
+    raw_game = str(tourn_doc.get("game") or tourn_doc.get("game_name") or "").strip()
+    slug_guess = raw_game.lower().replace(" ", "-") if raw_game else ""
+    docs = await db.player_ratings.find({"user_id": {"$in": clean_uids}}).to_list(length=5000)
+
+    by_user_game: Dict[str, int] = {}
+    by_user_all: Dict[str, int] = {}
+    for d in docs:
+        uid = str(d.get("user_id") or "")
+        if not uid:
+            continue
+        r_val = int(d.get("rating", 500))
+        d_gid = str(d.get("game_id") or "").lower()
+        d_slug = str(d.get("game_slug") or "").lower()
+        if d_gid == "all" or d_slug == "all":
+            by_user_all[uid] = r_val
+        elif (
+            (raw_gid and (d_gid == raw_gid.lower() or d_slug == raw_gid.lower()))
+            or (slug_guess and (d_slug == slug_guess or d_gid == slug_guess))
+        ):
+            by_user_game[uid] = r_val
+
+    resolved: Dict[str, int] = {}
+    for uid in clean_uids:
+        if uid in by_user_game:
+            resolved[uid] = by_user_game[uid]
+        elif uid in by_user_all:
+            resolved[uid] = by_user_all[uid]
+        else:
+            resolved[uid] = 500
+    return resolved
+
+
+def _avg_rating_for_entry(
+    ratings_map: Dict[str, int],
+    *,
+    roster_members: Optional[List[Dict[str, Any]]] = None,
+    roster_user_ids: Optional[List[str]] = None,
+    fallback_user_id: str = "",
+) -> int:
+    uids: List[str] = []
+    for m in roster_members or []:
+        if m.get("user_id"):
+            uids.append(str(m["user_id"]))
+    if not uids:
+        uids = [str(u) for u in (roster_user_ids or []) if u]
+    if not uids and fallback_user_id:
+        uids = [str(fallback_user_id)]
+    if not uids:
+        return 500
+    vals = [ratings_map.get(u, 500) for u in uids]
+    return int(round(sum(vals) / len(vals)))
+
+
+async def _load_all_known_tournament_participants(
+    db: AsyncIOMotorDatabase,
+    tourn_doc: Dict[str, Any],
+    eligible: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Combine confirmed parent registrations with participants already stored in tournament rounds/matches."""
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    pool: List[Dict[str, Any]] = list(eligible if eligible is not None else await load_eligible_participants(db, tourn_doc))
+    seen_keys = {str(p.get("participant_key") or "") for p in pool if p.get("participant_key")}
+
+    existing_rounds = await db.rounds.find({"tournament_id": tid}).to_list(length=200)
+    for r in existing_rounds:
+        for src in (list(r.get("participants") or []) + list(r.get("standings") or [])):
+            pk = str(src.get("participant_key") or "").strip()
+            if not pk or pk in seen_keys:
+                continue
+            seen_keys.add(pk)
+            pool.append({
+                "participant_key": pk,
+                "user_id": str(src.get("user_id") or pk),
+                "team_id": src.get("team_id"),
+                "team_name": str(src.get("team_name") or src.get("username") or pk),
+                "username": str(src.get("username") or src.get("team_name") or pk),
+                "roster_user_ids": list(src.get("roster_user_ids") or [str(src.get("user_id") or pk)]),
+                "roster_members": list(src.get("roster_members") or []),
+                "is_solo": not bool(src.get("team_id")),
+            })
+
+    existing_parts = await db.match_participants.find({"tournament_id": tid}).to_list(length=2000)
+    for mp in existing_parts:
+        pk = f"team:{mp['team_id']}" if mp.get("team_id") else f"user:{mp.get('user_id')}"
+        if pk in seen_keys:
+            continue
+        seen_keys.add(pk)
+        pool.append({
+            "participant_key": pk,
+            "user_id": str(mp.get("user_id") or pk),
+            "team_id": mp.get("team_id"),
+            "team_name": str(mp.get("team_name") or mp.get("username") or pk),
+            "username": str(mp.get("username") or mp.get("team_name") or pk),
+            "roster_user_ids": list(mp.get("roster_user_ids") or [str(mp.get("user_id") or pk)]),
+            "is_solo": not bool(mp.get("team_id")),
+        })
+    return pool
+
+
+def _extract_round_winners_and_qualifiers(
+    rounds: List[Dict[str, Any]],
+    matches_by_round: Dict[str, List[Dict[str, Any]]],
+    fmt: str,
+    eligible_by_key: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Build dynamic ordered list of round winners (Elimination) or qualified contenders (Battle Royale)."""
+    collected: List[Dict[str, Any]] = []
+    for r in sorted(rounds, key=lambda x: int(x.get("round_number") or 0)):
+        canon_rid = str(r.get("round_id") or r.get("id") or "")
+        r_name = str(r.get("name") or f"Round {r.get('round_number', 1)}")
+        r_num = int(r.get("round_number") or 1)
+        if fmt == "battle_royale":
+            st_rows = list(r.get("standings") or [])
+            qual_rows = [row for row in st_rows if row.get("qualified")]
+            if not qual_rows and str(r.get("status") or "").lower() == "completed" and st_rows:
+                # If a Battle Royale round was marked Completed without explicit checkboxes, expose #1 ranked winner
+                qual_rows = st_rows[:1]
+            for row in qual_rows:
+                pk = str(row.get("participant_key") or "")
+                ep = eligible_by_key.get(pk) or {}
+                collected.append({
+                    "participant_key": pk,
+                    "user_id": str(row.get("user_id") or ep.get("user_id") or ""),
+                    "team_id": row.get("team_id") or ep.get("team_id"),
+                    "team_name": str(row.get("team_name") or ep.get("team_name") or row.get("username") or pk),
+                    "username": str(row.get("username") or ep.get("username") or pk),
+                    "roster_user_ids": list(row.get("roster_user_ids") or ep.get("roster_user_ids") or []),
+                    "roster_members": list(row.get("roster_members") or ep.get("roster_members") or []),
+                    "rank": row.get("rank"),
+                    "qualified": bool(row.get("qualified", False)),
+                    "source_round_id": canon_rid,
+                    "source_round_name": r_name,
+                    "source_round_number": r_num,
+                    "source_match_id": None,
+                    "source_match_label": None,
+                })
+        else:
+            r_matches = sorted(
+                matches_by_round.get(canon_rid, []),
+                key=lambda m: int(m.get("match_number") or 0),
+            )
+            for m in r_matches:
+                w_pid = m.get("winner_participant_id")
+                if not w_pid:
+                    continue
+                m_parts = m.get("participants") or []
+                w_doc = next((p for p in m_parts if str(p.get("participant_id")) == str(w_pid)), None)
+                if not w_doc:
+                    continue
+                pk = (
+                    str(w_doc.get("participant_key") or "")
+                    or (f"team:{w_doc['team_id']}" if w_doc.get("team_id") else f"user:{w_doc.get('user_id')}")
+                )
+                ep = eligible_by_key.get(pk) or {}
+                collected.append({
+                    "participant_key": pk,
+                    "user_id": str(w_doc.get("user_id") or ep.get("user_id") or ""),
+                    "team_id": w_doc.get("team_id") or ep.get("team_id"),
+                    "team_name": str(w_doc.get("team_name") or ep.get("team_name") or w_doc.get("username") or pk),
+                    "username": str(w_doc.get("username") or ep.get("username") or pk),
+                    "roster_user_ids": list(w_doc.get("roster_user_ids") or ep.get("roster_user_ids") or []),
+                    "roster_members": list(w_doc.get("roster_members") or ep.get("roster_members") or []),
+                    "rank": 1,
+                    "qualified": True,
+                    "source_round_id": canon_rid,
+                    "source_round_name": r_name,
+                    "source_round_number": r_num,
+                    "source_match_id": str(m.get("match_id") or m.get("id") or ""),
+                    "source_match_label": str(m.get("label") or f"Match {m.get('match_number', 1)}"),
+                })
+    return collected
+
+
 async def get_public_structure(
     db: AsyncIOMotorDatabase, tournament_id: str
 ) -> Dict[str, Any]:
@@ -3125,16 +3345,48 @@ async def get_public_structure(
         raise HTTPException(status_code=404, detail="Tournament not found")
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
     fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
-    t_status = normalize_tournament_status(tourn_doc.get("engine_status") or tourn_doc.get("status"))
+    t_status = normalize_live_operational_status(
+        tourn_doc.get("engine_status"), tourn_doc.get("status")
+    )
 
     stages = await db.stages.find({"tournament_id": tid}).sort("order_index", 1).to_list(length=50)
     rounds = await db.rounds.find({"tournament_id": tid}).sort("round_number", 1).to_list(length=200)
     matches = await db.matches.find({"tournament_id": tid}).sort("match_number", 1).to_list(length=1000)
     participants = await db.match_participants.find({"tournament_id": tid}).to_list(length=5000)
+    rating_awards_docs = await db.tournament_rating_awards.find({"tournament_id": tid}).sort("created_at", 1).to_list(length=2000)
 
     eligible = await load_eligible_participants(db, tourn_doc)
     eligible_by_key = {p["participant_key"]: p for p in eligible}
     ppk, ppz, pt_table = _extract_br_scoring_params(tourn_doc)
+
+    # Collect every user ID referenced so ratings resolve in a single DB query
+    all_uids: List[str] = []
+    for p in eligible:
+        if p.get("user_id"):
+            all_uids.append(str(p["user_id"]))
+        all_uids.extend(str(u) for u in (p.get("roster_user_ids") or []) if u)
+        all_uids.extend(str(m.get("user_id")) for m in (p.get("roster_members") or []) if m.get("user_id"))
+    for r in rounds:
+        for row in (r.get("standings") or []) + (r.get("participants") or []):
+            if row.get("user_id"):
+                all_uids.append(str(row["user_id"]))
+            all_uids.extend(str(u) for u in (row.get("roster_user_ids") or []) if u)
+            all_uids.extend(str(m.get("user_id")) for m in (row.get("roster_members") or []) if m.get("user_id"))
+    for p in participants:
+        if p.get("user_id"):
+            all_uids.append(str(p["user_id"]))
+        all_uids.extend(str(u) for u in (p.get("roster_user_ids") or []) if u)
+
+    ratings_map = await _resolve_participant_ratings_map(db, tourn_doc, all_uids)
+
+    awards_by_round: Dict[str, List[Dict[str, Any]]] = {}
+    awards_by_match: Dict[str, List[Dict[str, Any]]] = {}
+    for aw in rating_awards_docs:
+        aw_c = _clean_doc(aw) or {}
+        if aw_c.get("round_id"):
+            awards_by_round.setdefault(str(aw_c["round_id"]), []).append(aw_c)
+        if aw_c.get("match_id"):
+            awards_by_match.setdefault(str(aw_c["match_id"]), []).append(aw_c)
 
     parts_by_match: Dict[str, List[Dict[str, Any]]] = {}
     for p in participants:
@@ -3155,16 +3407,27 @@ async def get_public_structure(
                     str(cleaned_p.get("username") or ""),
                 )
             )
+        cleaned_p["rating"] = _avg_rating_for_entry(
+            ratings_map,
+            roster_members=cleaned_p.get("roster_members"),
+            roster_user_ids=cleaned_p.get("roster_user_ids"),
+            fallback_user_id=str(cleaned_p.get("user_id") or ""),
+        )
         parts_by_match.setdefault(mid, []).append(cleaned_p)
     for mid in parts_by_match:
         parts_by_match[mid].sort(key=lambda x: str(x.get("slot")))
 
     safe_matches = []
+    matches_by_round: Dict[str, List[Dict[str, Any]]] = {}
     for m in matches:
         sanitized = sanitize_match_for_public(m)
         mid = str(sanitized.get("match_id") or sanitized.get("id"))
         sanitized["participants"] = parts_by_match.get(mid, [])
+        sanitized["rating_awards"] = awards_by_match.get(mid, [])
         safe_matches.append(sanitized)
+        rid_str = str(sanitized.get("round_id") or "")
+        if rid_str:
+            matches_by_round.setdefault(rid_str, []).append(sanitized)
 
     game_name = tourn_doc.get("game") or tourn_doc.get("game_name")
     if not game_name and tourn_doc.get("game_id"):
@@ -3194,19 +3457,65 @@ async def get_public_structure(
     for r in rounds:
         r_clean = _clean_doc(r) or {}
         canon_rid = str(r_clean.get("round_id") or r_clean.get("id") or "")
+        round_aw = awards_by_round.get(canon_rid, [])
+        r_clean["rating_awards"] = round_aw
+        aw_by_player: Dict[str, List[Dict[str, Any]]] = {}
+        for aw in round_aw:
+            aw_by_player.setdefault(str(aw.get("player_id") or ""), []).append(aw)
+
         if fmt == "battle_royale":
             if r_clean.get("standings"):
-                r_clean["standings"] = _compute_sorted_br_standings(
+                sorted_rows = _compute_sorted_br_standings(
                     r_clean.get("standings") or [],
                     points_per_kill=ppk,
                     points_per_zone=ppz,
                     points_table=pt_table,
                 )
+                for row in sorted_rows:
+                    row["rating"] = _avg_rating_for_entry(
+                        ratings_map,
+                        roster_members=row.get("roster_members"),
+                        roster_user_ids=row.get("roster_user_ids"),
+                        fallback_user_id=str(row.get("user_id") or ""),
+                    )
+                    member_uids = {str(m.get("user_id")) for m in (row.get("roster_members") or []) if m.get("user_id")}
+                    if row.get("user_id"):
+                        member_uids.add(str(row["user_id"]))
+                    row_aws = [aw for uid in member_uids for aw in aw_by_player.get(uid, [])]
+                    row["rating_delta"] = sum(int(a.get("delta") or 0) for a in row_aws)
+                    row["rating_award_tags"] = [
+                        f"+{a.get('delta')} {a.get('role_tag') or 'Award'}"
+                        for a in row_aws
+                    ]
+                r_clean["standings"] = sorted_rows
             r_clean["top_fragger"] = _compute_round_top_fragger(r_clean.get("standings") or [])
             r_clean["matches"] = []
+            r_clean["is_completed"] = str(r_clean.get("status") or "").lower() == "completed"
         else:
-            r_clean["matches"] = [m for m in safe_matches if m.get("round_id") == canon_rid]
+            r_matches = matches_by_round.get(canon_rid, [])
+            r_clean["matches"] = r_matches
+            r_clean["is_completed"] = (
+                str(r_clean.get("status") or "").lower() == "completed"
+                or (
+                    len(r_matches) > 0
+                    and all(str(m.get("status") or "").lower() in {"completed", "approved"} for m in r_matches)
+                )
+            )
+        r_clean["winners"] = _extract_round_winners_and_qualifiers(
+            [r_clean], matches_by_round, fmt, eligible_by_key
+        )
         enriched_rounds.append(r_clean)
+
+    previous_round_winners = _extract_round_winners_and_qualifiers(
+        enriched_rounds, matches_by_round, fmt, eligible_by_key
+    )
+    for pw in previous_round_winners:
+        pw["rating"] = _avg_rating_for_entry(
+            ratings_map,
+            roster_members=pw.get("roster_members"),
+            roster_user_ids=pw.get("roster_user_ids"),
+            fallback_user_id=str(pw.get("user_id") or ""),
+        )
 
     return {
         "tournament": {
@@ -3224,6 +3533,7 @@ async def get_public_structure(
             "game_id": tourn_doc.get("game_id"),
             "format": fmt,
             "status": t_status,
+            "display_status": live_status_display_label(t_status),
             "registration_capacity": int(tourn_doc.get("registration_capacity") or tourn_doc.get("max_teams") or 16),
             "team_size": int(tourn_doc.get("team_size") or tourn_doc.get("max_team_size") or 1),
             "registration_deadline": _serialize_dt(tourn_doc.get("registration_deadline")),
@@ -3241,6 +3551,7 @@ async def get_public_structure(
         "stages": [_clean_doc(s) for s in stages],
         "rounds": enriched_rounds,
         "matches": safe_matches,
+        "previous_round_winners": previous_round_winners,
     }
 
 
@@ -3486,8 +3797,18 @@ async def update_format_round(
                     detail="Direct round standings apply to Battle Royale rounds only.",
                 )
             require_live_tournament_for_scoring(tourn_doc)
+            existing_meta = {
+                str(r.get("participant_key")): r
+                for r in (cur_participants + cur_standings)
+                if r.get("participant_key")
+            }
+            merged_rows = []
+            for row in standings:
+                pk = str(row.get("participant_key") or "")
+                base = existing_meta.get(pk, {})
+                merged_rows.append({**base, **row})
             sorted_st = _compute_sorted_br_standings(
-                standings,
+                merged_rows,
                 points_per_kill=ppk,
                 points_per_zone=ppz,
                 points_table=pt_table,
@@ -3894,7 +4215,7 @@ async def create_elimination_match_in_round(
             raise HTTPException(status_code=404, detail="Round not found")
         canon_rid = str(r_doc["round_id"])
         stage_id = str(r_doc.get("stage_id") or (await _ensure_default_stage(db, tid, fmt))["stage_id"])
-        eligible = await load_eligible_participants(db, tourn_doc)
+        eligible = await _load_all_known_tournament_participants(db, tourn_doc)
         now_dt = get_utc_now()
 
         existing_in_round = await db.matches.find({"tournament_id": tid, "round_id": canon_rid}).sort("match_number", 1).to_list(length=500)
@@ -4078,7 +4399,7 @@ async def update_elimination_match_details(
                 {"$set": {"broadcast": bcast, "live_stream_url": validated_url, "updated_at": now_dt}},
             )
 
-        eligible = await load_eligible_participants(db, tourn_doc)
+        eligible = await _load_all_known_tournament_participants(db, tourn_doc)
         if clear_competitor_a:
             await db.match_participants.delete_many({"tournament_id": tid, "match_id": m_id_canon, "slot": "slot_a"})
         elif competitor_a_id is not None:
@@ -4360,13 +4681,17 @@ async def transition_live_tournament_status(
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
     raw_clean = str(status_str or "").strip().lower().replace(" ", "_")
     if raw_clean in {"scheduled", "registration_closed"}:
-        target_eng = "registration_closed"
+        target_eng = "scheduled"
         target_legacy = "REGISTRATION_CLOSED"
         display_status = "Scheduled"
     elif raw_clean in {"live", "ongoing", "in_progress"}:
         target_eng = "live"
         target_legacy = "LIVE"
         display_status = "Live"
+    elif raw_clean in {"paused", "pause", "on_hold"}:
+        target_eng = "paused"
+        target_legacy = "PAUSED"
+        display_status = "Paused"
     elif raw_clean in {"completed", "concluded", "finished"}:
         target_eng = "completed"
         target_legacy = "COMPLETED"
@@ -4374,11 +4699,13 @@ async def transition_live_tournament_status(
     else:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Live tournament status must be one of: Scheduled, Live, Completed.",
+            detail="Live tournament status must be one of: Scheduled, Live, Paused, Completed.",
         )
 
     now_dt = get_utc_now()
-    prev_stat = normalize_tournament_status(tourn_doc.get("engine_status") or tourn_doc.get("status"))
+    prev_stat = normalize_live_operational_status(
+        tourn_doc.get("engine_status"), tourn_doc.get("status")
+    )
     await db.tournaments.update_one(
         {"_id": tourn_doc["_id"]},
         {"$set": {"engine_status": target_eng, "status": target_legacy, "updated_at": now_dt}},

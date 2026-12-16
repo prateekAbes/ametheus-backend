@@ -32,9 +32,11 @@ from app.services.tournament_engine import (
     get_public_structure,
     get_tournament_leaderboards,
     list_tournament_rating_awards,
+    live_status_display_label,
     load_eligible_participants,
     normalize_broadcast_doc,
     normalize_format_string,
+    normalize_live_operational_status,
     normalize_stream_status,
     normalize_tournament_status,
     override_match_result,
@@ -374,7 +376,7 @@ async def _serialize_live_tournament_item(
 ) -> Dict[str, Any]:
     tid = str(t.get("_id", t.get("id")))
     fmt = normalize_format_string(t.get("format") or t.get("match_structure"))
-    t_status = normalize_tournament_status(t.get("engine_status") or t.get("status"))
+    t_status = normalize_live_operational_status(t.get("engine_status"), t.get("status"))
     game_name = t.get("game") or t.get("game_name") or games_map.get(str(t.get("game_id") or "")) or "Esports"
 
     # Determine currently_challenging live match or next active matchup from real MongoDB state
@@ -466,6 +468,7 @@ async def _serialize_live_tournament_item(
         "game_id": t.get("game_id"),
         "format": fmt,
         "status": t_status,
+        "display_status": live_status_display_label(t_status),
         "registration_capacity": cap,
         "max_teams": cap,
         "team_size": t_size,
@@ -807,7 +810,7 @@ async def _extend_parent_to_live_tournament(
         "team_size": team_size,
         "is_solo": is_solo_doc,
         "participation_mode": "SOLO" if is_solo_doc else (parent_doc.get("participation_mode") or "TEAM"),
-        "engine_status": "registration_closed",
+        "engine_status": "scheduled",
         "format_config": validated_cfg,
         "broadcast": merged_bcast,
         "registered_teams_count": len(eligible_participants),
@@ -854,7 +857,8 @@ async def _extend_parent_to_live_tournament(
     cleaned["registered_players_count"] = sum(1 for p in eligible_participants if p.get("is_solo"))
     cleaned["participants"] = eligible_participants
     cleaned["default_lobby_capacity"] = default_br_lobby_capacity(parent_doc, is_solo=is_solo_doc)
-    cleaned["status"] = "registration_closed"
+    cleaned["status"] = "scheduled"
+    cleaned["display_status"] = "Scheduled"
     return cleaned
 
 
@@ -1301,6 +1305,7 @@ async def admin_list_inherited_participants(
         or t_size == 1
         or str(tourn_doc.get("participation_mode") or "").upper() == "SOLO"
     )
+    struct = await get_public_structure(db, tid)
     return {
         "tournament_id": tid,
         "is_solo": is_solo_flag,
@@ -1308,6 +1313,7 @@ async def admin_list_inherited_participants(
         "default_lobby_capacity": default_br_lobby_capacity(tourn_doc, is_solo=is_solo_flag),
         "total_participants": len(participants),
         "participants": participants,
+        "previous_round_winners": struct.get("previous_round_winners") or [],
     }
 
 
