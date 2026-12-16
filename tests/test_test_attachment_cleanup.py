@@ -1302,26 +1302,42 @@ def _fake_stat_result(mode: int, uid: int = 0, gid: int = 0) -> os.stat_result:
 
 
 def test_privileged_helper_defaults_and_executable_tampering_checks(monkeypatch, tmp_path):
+    import types
     import stat as stat_mod
+    import app.services.test_attachment_cleanup as cleanup_service_mod
     from app.core.config import settings
     from app.services.test_attachment_cleanup import (
         DEFAULT_PRIVILEGED_HELPER_PATH,
+        PRIVILEGED_HELPER_PATH,
+        get_privileged_helper_path,
         is_cleanup_sudo_enabled,
         run_privileged_helper_subprocess,
         verify_privileged_helper_executable,
     )
 
+    assert PRIVILEGED_HELPER_PATH == "/usr/local/sbin/ametheus-cleanup-test-attachment"
+    assert DEFAULT_PRIVILEGED_HELPER_PATH == PRIVILEGED_HELPER_PATH
     assert settings.ATTACHMENT_CLEANUP_USE_SUDO is False
-    assert settings.ATTACHMENT_CLEANUP_HELPER_PATH == DEFAULT_PRIVILEGED_HELPER_PATH
+    assert not hasattr(settings, "ATTACHMENT_CLEANUP_HELPER_PATH")
     monkeypatch.delenv("ATTACHMENT_CLEANUP_USE_SUDO", raising=False)
-    monkeypatch.delenv("ATTACHMENT_CLEANUP_HELPER_PATH", raising=False)
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_HELPER_PATH", "/tmp/spoofed-helper")
+    monkeypatch.setattr(
+        cleanup_service_mod,
+        "settings",
+        types.SimpleNamespace(
+            ATTACHMENT_CLEANUP_USE_SUDO=False,
+            ATTACHMENT_CLEANUP_HELPER_PATH="/tmp/spoofed-settings",
+        ),
+    )
     assert is_cleanup_sudo_enabled() is False
+    assert get_privileged_helper_path() == PRIVILEGED_HELPER_PATH
 
     uid = str(uuid.uuid4())
     with pytest.raises(CleanupSecurityError) as exc_req:
         run_privileged_helper_subprocess(uid)
     assert exc_req.value.reason_code == "PRIVILEGED_HELPER_REQUIRED"
-    assert DEFAULT_PRIVILEGED_HELPER_PATH in exc_req.value.detail
+    assert PRIVILEGED_HELPER_PATH in exc_req.value.detail
+    assert "/tmp/spoofed" not in exc_req.value.detail
     assert "-m app.workers.attachment_cleanup_helper" not in exc_req.value.detail
 
     # Helper inside writable backend repo MUST always be rejected.
@@ -1331,8 +1347,14 @@ def test_privileged_helper_defaults_and_executable_tampering_checks(monkeypatch,
         verify_privileged_helper_executable(repo_script)
     assert exc_repo.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
 
-    # Relative path or shell/whitespace injection MUST fail closed.
-    for bad_path in ("ametheus-cleanup-test-attachment", "/usr/local/sbin/helper --evil", ""):
+    # Relative path, alternate absolute path, or shell/whitespace injection MUST fail closed.
+    for bad_path in (
+        "ametheus-cleanup-test-attachment",
+        "/usr/local/sbin/helper --evil",
+        "/tmp/custom-helper",
+        "/usr/bin/python3",
+        "",
+    ):
         with pytest.raises(CleanupSecurityError) as exc_bad:
             verify_privileged_helper_executable(bad_path)
         assert exc_bad.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
@@ -1450,7 +1472,7 @@ def test_privileged_entrypoint_cli_validation_and_scope_lockdown():
     assert ns.scope == "all-root"
     assert ns.as_json is True
 
-    # Invalid UUID variants (including uppercase, UUIDv1, traversal, shell injection).
+    # Invalid UUID variants, alternate scopes, duplicate flags, inline '=', '--', and extra args.
     invalid_argvs = [
         ["--attachment-id", valid_uid.upper(), "--scope", "all-root", "--json"],
         ["--attachment-id", str(uuid.uuid1()), "--scope", "all-root", "--json"],
@@ -1463,6 +1485,12 @@ def test_privileged_entrypoint_cli_validation_and_scope_lockdown():
         ["--attachment-id", valid_uid, "--scope", "all-root", "--storage-root", "/tmp/x", "--json"],
         ["--attachment-id", valid_uid, "--scope", "all-root", "--help"],
         ["--attachment-id", valid_uid, "--attachment-id", str(uuid.uuid4()), "--scope", "all-root"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--scope", "all-root", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--json", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--json", "--extra-arg"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--", "/bin/sh"],
+        [f"--attachment-id={valid_uid}", "--scope", "all-root", "--json"],
+        ["--attachment-id", valid_uid, "--scope=all-root", "--json"],
         ["--attachment-id", valid_uid, "--scope", "all-root", "/bin/sh"],
     ]
     for argv in invalid_argvs:
@@ -1579,27 +1607,41 @@ def test_privileged_entrypoint_boundary_and_dependency_tampering(monkeypatch, tm
 async def test_production_style_sudo_subprocess_invocation_and_env_scrubbing(mock_db, monkeypatch, tmp_path):
     import stat as stat_mod
     import subprocess
+    import types
+    import app.services.test_attachment_cleanup as cleanup_service_mod
     from app.services.test_attachment_cleanup import (
-        DEFAULT_PRIVILEGED_HELPER_PATH,
+        PRIVILEGED_HELPER_PATH,
         cleanup_verification_attachment,
         run_privileged_helper_subprocess,
     )
 
+    real_lstat = os.lstat
+
+    def _sudo_test_lstat(p):
+        norm = str(p).replace("\\", "/")
+        if len(norm) >= 2 and norm[1] == ":":
+            norm = norm[2:]
+        if norm == PRIVILEGED_HELPER_PATH:
+            return _fake_stat_result(stat_mod.S_IFREG | 0o755, uid=0)
+        if norm in ("/", "/usr", "/usr/local", "/usr/local/sbin"):
+            return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0)
+        return real_lstat(p)
+
     monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
-    monkeypatch.setattr(
-        os,
-        "lstat",
-        lambda p: _fake_stat_result(
-            (stat_mod.S_IFREG | 0o755)
-            if str(p).replace("\\", "/").endswith("/ametheus-cleanup-test-attachment")
-            else (stat_mod.S_IFDIR | 0o755),
-            uid=0,
-        ),
-    )
+    monkeypatch.setattr(os, "lstat", _sudo_test_lstat)
     monkeypatch.setattr(os, "access", lambda _p, _m: False)
 
     monkeypatch.setenv("ATTACHMENT_CLEANUP_USE_SUDO", "true")
-    monkeypatch.delenv("ATTACHMENT_CLEANUP_HELPER_PATH", raising=False)
+    # Inject both env & spoofed settings helper-path overrides; they MUST be completely ignored.
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_HELPER_PATH", "/tmp/evil_env_helper")
+    monkeypatch.setattr(
+        cleanup_service_mod,
+        "settings",
+        types.SimpleNamespace(
+            ATTACHMENT_CLEANUP_USE_SUDO=True,
+            ATTACHMENT_CLEANUP_HELPER_PATH="/tmp/evil_settings_helper",
+        ),
+    )
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
     monkeypatch.setenv("PYTHONHOME", "/tmp/evil_pythonhome")
 
@@ -1631,7 +1673,7 @@ async def test_production_style_sudo_subprocess_invocation_and_env_scrubbing(moc
     assert captured["cmd"] == [
         "sudo",
         "-n",
-        DEFAULT_PRIVILEGED_HELPER_PATH,
+        PRIVILEGED_HELPER_PATH,
         "--attachment-id",
         uid,
         "--scope",
@@ -1642,9 +1684,17 @@ async def test_production_style_sudo_subprocess_invocation_and_env_scrubbing(moc
     scrubbed_env = captured["kwargs"]["env"]
     assert not any(k.upper().startswith("PYTHON") for k in scrubbed_env)
 
-    # Full service cleanup flow uses the exact sudo helper invocation cleanly.
+    # Full service cleanup flow uses the exact canonical sudo helper invocation cleanly.
     monkeypatch.setenv("ATTACHMENTS_ROOT_DIR", str(tmp_path))
     monkeypatch.delenv("ATTACHMENT_CLEANUP_USE_SUDO", raising=False)
+    monkeypatch.setattr(
+        cleanup_service_mod,
+        "settings",
+        types.SimpleNamespace(
+            ATTACHMENT_CLEANUP_USE_SUDO=False,
+            ATTACHMENT_CLEANUP_HELPER_PATH="/tmp/evil_settings_disabled",
+        ),
+    )
     att = await create_authorized_verification_attachment(
         mock_db,
         raw_bytes_or_chunks=MINIMAL_PNG,
@@ -1660,27 +1710,16 @@ async def test_production_style_sudo_subprocess_invocation_and_env_scrubbing(moc
         await cleanup_verification_attachment(mock_db, attachment_id=aid, actor_id="superadmin-1")
     assert exc_off.value.reason_code == "PRIVILEGED_HELPER_REQUIRED"
 
-    # Opt-in enabled -> recovers via exact sudo subprocess invocation and removes DB row.
-    local_helper = tmp_path / "sbin" / "ametheus-cleanup-test-attachment"
-    local_helper.parent.mkdir(parents=True, exist_ok=True)
-    local_helper.write_text("#!/usr/bin/python3 -IBS\n", encoding="utf-8")
-    if os.name == "posix":
-        os.chmod(local_helper, 0o755)
+    # Opt-in enabled -> recovers via sole permitted sudo helper path, ignoring env/config override.
     monkeypatch.setenv("ATTACHMENT_CLEANUP_USE_SUDO", "true")
-    monkeypatch.setenv("ATTACHMENT_CLEANUP_HELPER_PATH", str(local_helper))
-    if os.name == "posix":
-        # On Linux, test the real non-mocked sudo_shim contract or patched verify_privileged_helper_executable
-        # for root UID check.
-        monkeypatch.setattr(os, "lstat", lambda p: _fake_stat_result(
-            (stat_mod.S_IFREG | 0o755) if str(p) == str(local_helper) else (stat_mod.S_IFDIR | 0o755),
-            uid=0,
-        ))
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_HELPER_PATH", "/tmp/evil_override_again")
+    captured.clear()
     done = await cleanup_verification_attachment(mock_db, attachment_id=aid, actor_id="superadmin-1")
     assert done["status"] == "cleaned"
     assert captured["cmd"] == [
         "sudo",
         "-n",
-        str(local_helper),
+        PRIVILEGED_HELPER_PATH,
         "--attachment-id",
         aid,
         "--scope",
@@ -1849,9 +1888,19 @@ def test_linux_isolated_entrypoint_tampering_symlinks_staging_and_lock_contentio
             exe_path,
             expected_owner_uid=os.getuid(),
             ancestor_stop_at=tmp_path,
+            enforce_canonical_path=False,
         )
     assert exc_svc_exew.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
     os.chmod(exe_path, 0o755)
+
+    with pytest.raises(CleanupSecurityError) as exc_noncanon:
+        verify_privileged_helper_executable(
+            exe_path,
+            expected_owner_uid=os.getuid(),
+            ancestor_stop_at=tmp_path,
+            enforce_canonical_path=True,
+        )
+    assert exc_noncanon.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
 
     dep_file = lib_dir / "app" / "workers" / "attachment_cleanup_helper.py"
     os.chmod(dep_file, 0o664)
@@ -1869,46 +1918,90 @@ def test_linux_isolated_entrypoint_tampering_symlinks_staging_and_lock_contentio
     assert payload_s["reason_code"] == "HELPER_SYMLINK_REJECTED"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux visudo validation and sudoers/subprocess checks")
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux visudo validation, sudoers/subprocess checks, and isolated entrypoint binary")
 def test_linux_sudoers_visudo_validation_and_exact_sudo_contract(monkeypatch, tmp_path):
-    import re
+    """
+    Tests:
+    - Real Ubuntu `visudo -cf` validation on sudo-rs-compatible sudoers rule.
+    - Real `/usr/bin/python3 -IBS` subprocess enforcement rejecting valid UUID + extra arg,
+      uppercase UUID, invalid UUID, alternate scopes, and duplicate flags.
+    - Mocked `sudo` shim (`sudo_shim` + mocked `lstat`/`access`) verifying `run_privileged_helper_subprocess`
+      emits the exact `/usr/local/sbin/ametheus-cleanup-test-attachment` command while ignoring env overrides.
+      (NOTE: Live `/etc/sudoers.d` policy evaluation by `/usr/bin/sudo` is mocked rather than installing sudoers.)
+    """
     import shutil
+    import stat as stat_mod
     import subprocess
-    from app.services.test_attachment_cleanup import run_privileged_helper_subprocess
+    from app.services.test_attachment_cleanup import (
+        PRIVILEGED_HELPER_PATH,
+        run_privileged_helper_subprocess,
+    )
 
     backend_root = Path(__file__).resolve().parents[1]
     sudoers_file = backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
     sudoers_text = sudoers_file.read_text(encoding="utf-8")
 
-    # Sudoers file MUST NEVER allow writable repo execution or wildcard args.
-    assert "/home/ubuntu/backend" not in sudoers_text
-    assert ".venv" not in sudoers_text
-    assert "attachment_cleanup_helper" not in sudoers_text
-    assert "*" not in sudoers_text
-    assert "/usr/local/sbin/ametheus-cleanup-test-attachment" in sudoers_text
-    assert "--scope all-root --json" in sudoers_text
+    # Sudo-rs-compatible rule checks: no unsupported fnmatch `[0-9a-f]`, no `!requiretty`,
+    # no writable repo / .venv execution, exact binary + `--attachment-id *`.
+    active_lines = [
+        line.strip()
+        for line in sudoers_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    active_joined = "\n".join(active_lines)
+    assert "/home/ubuntu/backend" not in active_joined
+    assert ".venv" not in active_joined
+    assert "attachment_cleanup_helper" not in active_joined
+    assert "!requiretty" not in active_joined
+    assert "[0-9a-f]" not in active_joined
+    assert active_lines == [
+        "Defaults!/usr/local/sbin/ametheus-cleanup-test-attachment env_reset",
+        "ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/ametheus-cleanup-test-attachment --attachment-id *",
+    ]
 
-    # Real visudo syntax verification (when visudo binary is available on Linux host).
+    # Real visudo syntax verification on Linux host.
     visudo_bin = shutil.which("visudo") or ("/usr/sbin/visudo" if Path("/usr/sbin/visudo").exists() else None)
-    if visudo_bin is not None:
-        vproc = subprocess.run([visudo_bin, "-cf", str(sudoers_file)], capture_output=True, text=True, check=False)
-        assert vproc.returncode == 0, vproc.stderr or vproc.stdout
+    assert visudo_bin is not None
+    vproc = subprocess.run([visudo_bin, "-cf", str(sudoers_file)], capture_output=True, text=True, check=False)
+    assert vproc.returncode == 0, vproc.stderr or vproc.stdout
 
-    # Exact production-style `sudo -n` subprocess check on Linux using a PATH-injected sudo verifier
-    # that rejects any command not matching the exact sudoers rule regex and dispatches /usr/bin/python3 -IB.
+    # Real Linux isolated subprocess (`/usr/bin/python3 -IBS`) CLI lockdown checks:
+    # sudoers permits `--attachment-id *`, so the root-owned entrypoint must strictly reject
+    # any deviation beyond `<lowercase-uuid4> --scope all-root [--json]`.
     uid = str(uuid.uuid4()).lower()
-    exe_path, _lib_dir = _stage_isolated_boundary_tree(tmp_path)
-    storage_cfg = _worker_cfg(tmp_path / "sudo_store")
+    repo_bin = backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment"
+    cli_reject_cases = [
+        ["--attachment-id", uid, "--scope", "all-root", "--json", "--extra-flag"],
+        ["--attachment-id", uid, "--scope", "all-root", "/etc/passwd"],
+        ["--attachment-id", uid.upper(), "--scope", "all-root", "--json"],
+        ["--attachment-id", "not-a-uuid", "--scope", "all-root", "--json"],
+        ["--attachment-id", uid, "--scope", "clean", "--json"],
+        ["--attachment-id", uid, "--attachment-id", uid, "--scope", "all-root", "--json"],
+        ["--attachment-id", uid, "--scope", "all-root", "--json", "--json"],
+        ["--attachment-id", uid, "--scope", "all-root", "--", "--json"],
+    ]
+    for cli_args in cli_reject_cases:
+        cproc = subprocess.run(
+            ["/usr/bin/python3", "-IBS", str(repo_bin), *cli_args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cproc.returncode == 2, f"Expected exit 2 for {cli_args}, got {cproc.returncode}: {cproc.stdout}"
+        cerr = json.loads(cproc.stdout.strip())
+        assert cerr["reason_code"] in ("INVALID_ATTACHMENT_ID", "INVALID_ARGUMENTS", "INVALID_CLEANUP_SCOPE")
+
+    # Mocked sudo shim (PATH-injected `sudo` + mocked `os.lstat` for `/usr/local/sbin/...`)
+    # verifying exact CLI, sudo-rs rule match, and env-override immunity.
     fake_bin = tmp_path / "fake_bin"
     fake_bin.mkdir()
     sudo_shim = fake_bin / "sudo"
     sudo_shim.write_text(
         f"""#!/usr/bin/python3
 import json, re, sys
-from pathlib import Path
 args = sys.argv[1:]
 assert args[0] == "-n", f"expected -n, got {{args}}"
-assert args[1] == "{exe_path}", f"unexpected binary: {{args[1]}}"
+assert args[1] == "{PRIVILEGED_HELPER_PATH}", f"unexpected binary: {{args[1]}}"
 assert args[2] == "--attachment-id"
 assert re.fullmatch(r"^[0-9a-f]{{8}}-[0-9a-f]{{4}}-4[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}$", args[3])
 assert args[4:] == ["--scope", "all-root", "--json"], f"unexpected args: {{args[4:]}}"
@@ -1917,18 +2010,287 @@ print(json.dumps({{"status": "ok", "actions": {{"clean": "deleted"}}}}))
         encoding="utf-8",
     )
     os.chmod(sudo_shim, 0o755)
-    assert not os.access(storage_cfg.blocked_dir, os.R_OK) or os.getuid() == os.stat(exe_path).st_uid
 
     monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
     monkeypatch.setenv("ATTACHMENT_CLEANUP_USE_SUDO", "true")
-    monkeypatch.setattr(os, "geteuid", lambda: 1000 if os.getuid() != 1000 else 1001, raising=False)
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_HELPER_PATH", "/tmp/evil_attempted_override")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
 
     res = run_privileged_helper_subprocess(
         uid,
-        helper_path=exe_path,
-        expected_owner_uid=os.getuid(),
-        ancestor_stop_at=tmp_path,
+        expected_owner_uid=0,
+        stat_fn=lambda p: _fake_stat_result(
+            (stat_mod.S_IFREG | 0o755) if str(p) == PRIVILEGED_HELPER_PATH else (stat_mod.S_IFDIR | 0o755),
+            uid=0,
+        ),
         access_fn=lambda _p, _m: False,
+        geteuid_fn=lambda: 1000,
     )
     assert res["status"] == "ok"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux bash, install, stat, visudo, and atomic rename semantics")
+def test_linux_installer_staging_rollback_and_existing_preservation(tmp_path):
+    """
+    Real Linux bash subprocess verification of `deploy/scripts/install-cleanup-helper.sh`:
+    - Fresh install with --with-sudoers: exact permissions, empty app/__init__.py, no staging/pycache leftovers,
+      and unrelated files untouched.
+    - Rejection of symlinked source and symlinked destination targets.
+    - Pre-activation invalid sudoers rejection preserving existing v1 installation intact.
+    - Mid-activation failure (3rd visudo invocation failing after lib/bin/sudoers swap) triggering full rollback
+      to v1 and cleanup of temporary staging artifacts; and clean removal on failed fresh install.
+    """
+    import shutil
+    import subprocess
+
+    backend_root = Path(__file__).resolve().parents[1]
+    installer_script = backend_root / "deploy" / "scripts" / "install-cleanup-helper.sh"
+    sudoers_valid = backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
+    cur_uid = str(os.getuid())
+
+    def _build_src_repo(src_dir: Path, *, marker: str) -> Path:
+        (src_dir / "deploy" / "bin").mkdir(parents=True, exist_ok=True)
+        (src_dir / "deploy" / "sudoers").mkdir(parents=True, exist_ok=True)
+        (src_dir / "app" / "workers").mkdir(parents=True, exist_ok=True)
+
+        src_bin = src_dir / "deploy" / "bin" / "ametheus-cleanup-test-attachment"
+        shutil.copy2(backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment", src_bin)
+        src_bin.write_text(src_bin.read_text(encoding="utf-8") + f"\n# {marker}\n", encoding="utf-8")
+
+        shutil.copy2(backend_root / "app" / "workers" / "__init__.py", src_dir / "app" / "workers" / "__init__.py")
+        shutil.copy2(
+            backend_root / "app" / "workers" / "attachment_scanner_worker.py",
+            src_dir / "app" / "workers" / "attachment_scanner_worker.py",
+        )
+        helper_copy = src_dir / "app" / "workers" / "attachment_cleanup_helper.py"
+        shutil.copy2(backend_root / "app" / "workers" / "attachment_cleanup_helper.py", helper_copy)
+        helper_copy.write_text(helper_copy.read_text(encoding="utf-8") + f"\n# {marker}\n", encoding="utf-8")
+
+        sudoers_copy = src_dir / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
+        sudoers_copy.write_text(sudoers_valid.read_text(encoding="utf-8") + f"# {marker}\n", encoding="utf-8")
+        return src_dir
+
+    def _mk_sandbox(name: str) -> tuple[Path, Path]:
+        base = tmp_path / name
+        prefix = base / "usr_local"
+        (prefix / "sbin").mkdir(parents=True, exist_ok=True)
+        (prefix / "lib").mkdir(parents=True, exist_ok=True)
+        sudoers_dir = base / "sudoers_d"
+        sudoers_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(prefix, 0o755)
+        os.chmod(prefix / "sbin", 0o755)
+        os.chmod(prefix / "lib", 0o755)
+        os.chmod(sudoers_dir, 0o750)
+        # Unrelated existing files that installer must NEVER touch.
+        (prefix / "sbin" / "unrelated-tool").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        (prefix / "lib" / "unrelated-pkg").mkdir()
+        (prefix / "lib" / "unrelated-pkg" / "data.txt").write_text("keep-me", encoding="utf-8")
+        (sudoers_dir / "99-unrelated").write_text("# unrelated rule\n", encoding="utf-8")
+        return prefix, sudoers_dir
+
+    # 1) Clean fresh install v1 + unrelated file preservation + exact modes/no leftovers
+    src_v1 = _build_src_repo(tmp_path / "src_v1", marker="version-one")
+    prefix1, sudoers_d1 = _mk_sandbox("sbx1")
+    res1 = subprocess.run(
+        [
+            "bash",
+            str(installer_script),
+            "--with-sudoers",
+            "--test-prefix",
+            str(prefix1),
+            "--test-sudoers-dir",
+            str(sudoers_d1),
+            "--test-src-root",
+            str(src_v1),
+            "--test-expected-uid",
+            cur_uid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res1.returncode == 0, res1.stderr or res1.stdout
+
+    dest_bin = prefix1 / "sbin" / "ametheus-cleanup-test-attachment"
+    dest_lib = prefix1 / "lib" / "ametheus-cleanup"
+    dest_sudoers = sudoers_d1 / "ametheus-attachment-cleanup"
+    assert (os.stat(dest_bin).st_mode & 0o777) == 0o755
+    assert (os.stat(dest_sudoers).st_mode & 0o777) == 0o440
+    assert (dest_lib / "app" / "__init__.py").read_text(encoding="utf-8") == ""
+    assert (os.stat(dest_lib / "app" / "__init__.py").st_mode & 0o777) == 0o644
+    assert (os.stat(dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").st_mode & 0o777) == 0o644
+    assert "version-one" in dest_bin.read_text(encoding="utf-8")
+    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "version-one" in dest_sudoers.read_text(encoding="utf-8")
+    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-attachment") for p in sudoers_d1.iterdir())
+    assert (prefix1 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
+    assert (prefix1 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
+    assert (sudoers_d1 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
+
+    # 2) Invalid sudoers rejected before touching existing v1 install
+    src_v2 = _build_src_repo(tmp_path / "src_v2", marker="version-two")
+    bad_sudoers = tmp_path / "bad.sudoers"
+    bad_sudoers.write_text("INVALID SUDOERS SYNTAX ::: ***\n", encoding="utf-8")
+    res_bad_sud = subprocess.run(
+        [
+            "bash",
+            str(installer_script),
+            "--with-sudoers",
+            "--test-prefix",
+            str(prefix1),
+            "--test-sudoers-dir",
+            str(sudoers_d1),
+            "--test-src-root",
+            str(src_v2),
+            "--test-sudoers-src",
+            str(bad_sudoers),
+            "--test-expected-uid",
+            cur_uid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_bad_sud.returncode != 0
+    assert "version-one" in dest_bin.read_text(encoding="utf-8")
+    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "version-one" in dest_sudoers.read_text(encoding="utf-8")
+    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
+
+    # 3) Symlinked source rejected without altering v1 install
+    src_sym = _build_src_repo(tmp_path / "src_sym", marker="version-sym")
+    helper_sym_target = tmp_path / "sym_target.py"
+    helper_sym_target.write_text("# evil symlink\n", encoding="utf-8")
+    (src_sym / "app" / "workers" / "attachment_cleanup_helper.py").unlink()
+    os.symlink(helper_sym_target, src_sym / "app" / "workers" / "attachment_cleanup_helper.py")
+    res_sym = subprocess.run(
+        [
+            "bash",
+            str(installer_script),
+            "--test-prefix",
+            str(prefix1),
+            "--test-src-root",
+            str(src_sym),
+            "--test-expected-uid",
+            cur_uid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_sym.returncode != 0
+    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+
+    # 4) Mid-activation failure (visudo fails on 3rd call, AFTER lib + bin + sudoers swap)
+    #    MUST roll back dest_lib, dest_bin, AND dest_sudoers completely to v1!
+    visudo_wrap_dir = tmp_path / "visudo_fail_3rd"
+    visudo_wrap_dir.mkdir()
+    call_counter = tmp_path / "visudo_calls.txt"
+    real_visudo = shutil.which("visudo") or "/usr/sbin/visudo"
+    fake_visudo = visudo_wrap_dir / "visudo"
+    fake_visudo.write_text(
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+count_file="{call_counter}"
+n=0
+if [[ -f "${{count_file}}" ]]; then
+  n="$(cat "${{count_file}}")"
+fi
+n=$((n + 1))
+echo "${{n}}" > "${{count_file}}"
+if [[ "${{n}}" -ge 3 ]]; then
+  echo "simulated post-activation visudo failure" >&2
+  exit 1
+fi
+exec "{real_visudo}" "$@"
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_visudo, 0o755)
+    env_fail_3rd = dict(os.environ)
+    env_fail_3rd["PATH"] = f"{visudo_wrap_dir}:{os.environ.get('PATH', '')}"
+
+    res_rollback_v1 = subprocess.run(
+        [
+            "bash",
+            str(installer_script),
+            "--with-sudoers",
+            "--test-prefix",
+            str(prefix1),
+            "--test-sudoers-dir",
+            str(sudoers_d1),
+            "--test-src-root",
+            str(src_v2),
+            "--test-expected-uid",
+            cur_uid,
+        ],
+        capture_output=True,
+        text=True,
+        env=env_fail_3rd,
+        check=False,
+    )
+    assert res_rollback_v1.returncode != 0
+    # Existing v1 files & sudoers MUST be intact (not partially updated to v2)!
+    assert "version-one" in dest_bin.read_text(encoding="utf-8")
+    assert "version-two" not in dest_bin.read_text(encoding="utf-8")
+    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "version-two" not in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "version-one" in dest_sudoers.read_text(encoding="utf-8")
+    assert "version-two" not in dest_sudoers.read_text(encoding="utf-8")
+    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-attachment") for p in sudoers_d1.iterdir())
+    assert (prefix1 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
+    assert (prefix1 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
+
+    # 5) Fresh install failure mid-activation rolls back cleanly with ZERO partial artifacts left behind!
+    call_counter.unlink(missing_ok=True)
+    prefix2, sudoers_d2 = _mk_sandbox("sbx_fresh_rollback")
+    res_fresh_rb = subprocess.run(
+        [
+            "bash",
+            str(installer_script),
+            "--with-sudoers",
+            "--test-prefix",
+            str(prefix2),
+            "--test-sudoers-dir",
+            str(sudoers_d2),
+            "--test-src-root",
+            str(src_v2),
+            "--test-expected-uid",
+            cur_uid,
+        ],
+        capture_output=True,
+        text=True,
+        env=env_fail_3rd,
+        check=False,
+    )
+    assert res_fresh_rb.returncode != 0
+    assert not (prefix2 / "sbin" / "ametheus-cleanup-test-attachment").exists()
+    assert not (prefix2 / "lib" / "ametheus-cleanup").exists()
+    assert not (sudoers_d2 / "ametheus-attachment-cleanup").exists()
+    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix2.rglob("*"))
+    assert (prefix2 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
+    assert (prefix2 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
+    assert (sudoers_d2 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
+
+    # 6) Symlinked destination target rejected before activation
+    os.symlink(tmp_path / "sym_target.py", prefix2 / "lib" / "ametheus-cleanup")
+    res_dest_sym = subprocess.run(
+        [
+            "bash",
+            str(installer_script),
+            "--test-prefix",
+            str(prefix2),
+            "--test-src-root",
+            str(src_v1),
+            "--test-expected-uid",
+            cur_uid,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_dest_sym.returncode != 0
+
 

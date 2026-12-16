@@ -445,14 +445,23 @@ def parse_strict_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespac
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     seen_flags: set[str] = set()
     for token in raw_argv:
+        if token == "--":
+            raise BoundarySecurityError(
+                "INVALID_ARGUMENTS",
+                "End-of-options separator '--' is rejected",
+            )
         if token.startswith("-"):
-            flag_name = token.split("=", 1)[0]
-            if flag_name in seen_flags:
+            if "=" in token:
                 raise BoundarySecurityError(
                     "INVALID_ARGUMENTS",
-                    f"Duplicate flag rejected: {flag_name}",
+                    f"Inline '=' flag syntax is rejected: {token}",
                 )
-            seen_flags.add(flag_name)
+            if token in seen_flags:
+                raise BoundarySecurityError(
+                    "INVALID_ARGUMENTS",
+                    f"Duplicate flag rejected: {token}",
+                )
+            seen_flags.add(token)
 
     parser = _StrictArgumentParser(
         prog="ametheus-cleanup-test-attachment",

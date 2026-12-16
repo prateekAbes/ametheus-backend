@@ -1,17 +1,19 @@
 # Narrowly scoped sudoers rule for automated Ametheus verification-attachment cleanup.
 # Target path on VPS: /etc/sudoers.d/ametheus-attachment-cleanup (mode 0440, owner root:root)
 #
-# Security guarantees:
-# - Never runs Python modules from the ubuntu-writable application repository.
-# - Runs ONLY the root-owned standalone binary /usr/local/sbin/ametheus-cleanup-test-attachment
-#   using OS isolated Python (`#!/usr/bin/python3 -IBS`) and root-owned deps in
-#   /usr/local/lib/ametheus-cleanup/ (`0755`/`0644 root:root`).
-# - Restricts arguments to canonical lowercase UUIDv4 `--attachment-id <uuid4>`,
-#   fixed `--scope all-root`, and `--json` (no wildcards, no paths, no extra flags).
+# Ubuntu 26.04 sudo-rs compatibility:
+# - `sudo-rs` rejects `!requiretty` (`visudo-rs` syntax error) and forbids POSIX fnmatch
+#   bracket wildcards such as `[0-9a-f]` inside command arguments (treating them as literal
+#   strings). The only wildcard supported by `sudo-rs` in arguments is trailing standalone `*`.
+# - Therefore sudoers restricts execution strictly to the exact root-owned binary
+#   `/usr/local/sbin/ametheus-cleanup-test-attachment` starting with `--attachment-id`, while
+#   the isolated `#!/usr/bin/python3 -IBS` entrypoint strictly enforces:
+#   * canonical lowercase UUIDv4 `--attachment-id`
+#   * exact `--scope all-root`
+#   * optional `--json` (at most once)
+#   * rejection of duplicate flags, extra flags, alternate scopes, and arbitrary paths
 # - Keep `ATTACHMENT_CLEANUP_USE_SUDO=false` by default in `.env`; set `=true` explicitly
 #   only when automated verification cleanup via API is desired.
 
-# Note: `!requiretty` is omitted because Ubuntu 26.04 uses sudo-rs, which rejects
-# `requiretty` as an unknown setting (and sudo-rs does not require a TTY by default).
 Defaults!/usr/local/sbin/ametheus-cleanup-test-attachment env_reset
-ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/ametheus-cleanup-test-attachment --attachment-id [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-4[0-9a-f][0-9a-f][0-9a-f]-[89ab][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] --scope all-root --json
+ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/ametheus-cleanup-test-attachment --attachment-id *

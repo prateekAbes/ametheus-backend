@@ -293,7 +293,8 @@ def _lexists_status(path: Path) -> Optional[bool]:
         return None
 
 
-DEFAULT_PRIVILEGED_HELPER_PATH = "/usr/local/sbin/ametheus-cleanup-test-attachment"
+PRIVILEGED_HELPER_PATH = "/usr/local/sbin/ametheus-cleanup-test-attachment"
+DEFAULT_PRIVILEGED_HELPER_PATH = PRIVILEGED_HELPER_PATH
 _BACKEND_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -321,20 +322,17 @@ def is_cleanup_sudo_enabled() -> bool:
 
 
 def get_privileged_helper_path() -> str:
-    """Return configured path to the standalone root-owned privileged cleanup helper."""
-    raw_env = os.environ.get("ATTACHMENT_CLEANUP_HELPER_PATH")
-    if raw_env is not None and raw_env.strip():
-        return raw_env.strip()
-    configured = str(getattr(settings, "ATTACHMENT_CLEANUP_HELPER_PATH", "") or "").strip()
-    return configured or DEFAULT_PRIVILEGED_HELPER_PATH
+    """Return the sole permitted root-owned privileged cleanup executable path (ignores env/config)."""
+    return PRIVILEGED_HELPER_PATH
 
 
 def verify_privileged_helper_executable(
-    helper_path: Union[str, Path, PurePosixPath],
+    helper_path: Union[str, Path, PurePosixPath] = PRIVILEGED_HELPER_PATH,
     *,
     expected_owner_uid: int = 0,
     ancestor_stop_at: Optional[Path] = None,
     repo_root: Optional[Path] = _BACKEND_REPO_ROOT,
+    enforce_canonical_path: bool = True,
     enforce_posix: Optional[bool] = None,
     stat_fn: Callable[[str], os.stat_result] = os.lstat,
     access_fn: Callable[[str, int], bool] = os.access,
@@ -349,7 +347,7 @@ def verify_privileged_helper_executable(
         )
 
     is_posix = (os.name == "posix") if enforce_posix is None else bool(enforce_posix)
-    use_pure_posix = is_posix and os.name != "posix" and (
+    use_pure_posix = (os.name != "posix") and (
         isinstance(helper_path, PurePosixPath) or raw.startswith("/")
     )
     target: Union[Path, PurePosixPath] = PurePosixPath(raw) if use_pure_posix else Path(raw)
@@ -366,6 +364,12 @@ def verify_privileged_helper_executable(
                 "PRIVILEGED_HELPER_TAMPERED",
                 f"Privileged helper MUST NOT reside inside the writable application repository: {target}",
             )
+
+    if enforce_canonical_path and raw != PRIVILEGED_HELPER_PATH:
+        raise CleanupSecurityError(
+            "PRIVILEGED_HELPER_TAMPERED",
+            f"Only canonical privileged helper {PRIVILEGED_HELPER_PATH} is permitted (got: {raw}).",
+        )
 
     chain: list[Union[Path, PurePosixPath]] = []
     cur = target
@@ -446,7 +450,6 @@ def run_privileged_helper_subprocess(
     *,
     request_id: Optional[str] = None,
     timeout_seconds: float = 15.0,
-    helper_path: Optional[Union[str, Path]] = None,
     expected_owner_uid: int = 0,
     ancestor_stop_at: Optional[Path] = None,
     enforce_posix: Optional[bool] = None,
@@ -455,14 +458,15 @@ def run_privileged_helper_subprocess(
     geteuid_fn: Optional[Callable[[], int]] = None,
 ) -> dict[str, Any]:
     """
-    Invoke the standalone root-owned cleanup executable using a fixed argument array
-    (never shell=True, never executing a repository module, never passing arbitrary paths).
+    Invoke the sole permitted standalone root-owned cleanup executable
+    (/usr/local/sbin/ametheus-cleanup-test-attachment) using a fixed argument array
+    (never shell=True, ignoring any helper-path env/config overrides).
     """
     uid = validate_uuid4_attachment_id(attachment_id).lower()
     if request_id is not None:
         validate_uuid4_attachment_id(request_id)
 
-    resolved_helper_str = str(helper_path) if helper_path is not None else get_privileged_helper_path()
+    resolved_helper_str = PRIVILEGED_HELPER_PATH
     use_sudo = is_cleanup_sudo_enabled()
     is_root = sys.platform != "win32" and hasattr(os, "geteuid") and os.geteuid() == 0
 
@@ -479,6 +483,7 @@ def run_privileged_helper_subprocess(
         resolved_helper_str,
         expected_owner_uid=expected_owner_uid,
         ancestor_stop_at=ancestor_stop_at,
+        enforce_canonical_path=True,
         enforce_posix=enforce_posix,
         stat_fn=stat_fn or os.lstat,
         access_fn=access_fn or os.access,
