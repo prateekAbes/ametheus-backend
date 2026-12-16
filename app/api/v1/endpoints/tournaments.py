@@ -268,8 +268,8 @@ async def list_tournaments(
                 slug=t.get("slug", tid),
                 organizer_id=t.get("organizer_id"),
                 title=t.get("title", "Championship Tournament"),
-                game_slug=game_obj["slug"] if game_obj else "valorant",
-                game_name=game_obj["name"] if game_obj else "Valorant",
+                game_slug=game_obj["slug"] if game_obj else (t.get("game_id") or ""),
+                game_name=game_obj["name"] if game_obj else (t.get("game") or t.get("game_name") or "Esports"),
                 prize_pool=f"₹{prize_inr:,}",
                 prize_pool_inr=prize_inr,
                 entry_fee=f"₹{fee_inr} / {unit_label}" if fee_inr > 0 else "₹0 / Free",
@@ -329,6 +329,8 @@ async def list_tournaments(
                 final_results=t.get("final_results") or [],
                 results_display_duration_days=int(t.get("results_display_duration_days", 30)),
                 completed_at=str(t["completed_at"]) if t.get("completed_at") else None,
+                live_tournament_scheduled=bool(t.get("live_tournament_scheduled", False)),
+                parent_tournament_id=t.get("parent_tournament_id"),
             )
         )
     return response
@@ -708,8 +710,8 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
         slug=t.get("slug", tid),
         organizer_id=t.get("organizer_id"),
         title=t.get("title", "Championship Tournament"),
-        game_slug=game_obj["slug"] if game_obj else "valorant",
-        game_name=game_obj["name"] if game_obj else "Valorant",
+        game_slug=game_obj["slug"] if game_obj else (t.get("game_id") or ""),
+        game_name=game_obj["name"] if game_obj else (t.get("game") or t.get("game_name") or "Esports"),
         prize_pool=f"₹{prize_inr:,}",
         prize_pool_inr=prize_inr,
         entry_fee=f"₹{fee_inr} / {unit_label}" if fee_inr > 0 else "₹0 / Free",
@@ -772,6 +774,8 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
         final_results=t.get("final_results") or [],
         results_display_duration_days=int(t.get("results_display_duration_days", 30)),
         completed_at=str(t["completed_at"]) if t.get("completed_at") else None,
+        live_tournament_scheduled=bool(t.get("live_tournament_scheduled", False)),
+        parent_tournament_id=t.get("parent_tournament_id"),
     )
 
 async def is_match_authorized_viewer(current_user: Optional[User], match: dict, db: AsyncIOMotorDatabase) -> bool:
@@ -911,8 +915,8 @@ async def get_tournament_matches(
                 id=mid,
                 tournament_id=tid,
                 tournament_title=t.get("title", "Tournament"),
-                game_slug=game["slug"] if game else "valorant",
-                game_name=game["name"] if game else "Valorant",
+                game_slug=game["slug"] if game else (t.get("game_id") or ""),
+                game_name=game["name"] if game else (t.get("game") or t.get("game_name") or "Esports"),
                 stage=m.get("stage", "QUARTER_FINAL"),
                 round_name=r_name,
                 round_number=r_num,

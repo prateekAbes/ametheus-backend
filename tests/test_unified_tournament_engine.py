@@ -67,6 +67,44 @@ async def _seed_admin_game_and_players(mock_db, count: int, prefix: str = "u"):
     return users
 
 
+async def _seed_parent_tournament(
+    mock_db,
+    tournament_id: str,
+    *,
+    title: str,
+    game: str = "Valorant",
+    game_id: str = "game_val",
+    status: str = "REGISTRATION_CLOSED",
+    max_teams: int = 16,
+    team_size: int = 1,
+    prize_pool_inr: int = 0,
+):
+    doc = {
+        "_id": tournament_id,
+        "id": tournament_id,
+        "tournament_id": tournament_id,
+        "slug": tournament_id,
+        "name": title,
+        "title": title,
+        "game": game,
+        "game_name": game,
+        "game_id": game_id,
+        "status": status,
+        "max_teams": max_teams,
+        "registration_capacity": max_teams,
+        "team_size": team_size,
+        "min_team_size": team_size,
+        "max_team_size": team_size,
+        "is_solo": team_size == 1,
+        "prize_pool": prize_pool_inr,
+        "prize_pool_inr": prize_pool_inr,
+        "is_dummy": False,
+        "live_tournament_scheduled": False,
+    }
+    await mock_db.tournaments.insert_one(doc)
+    return tournament_id
+
+
 async def _register_players(mock_db, tournament_id: str, users: list):
     regs = [
         {
@@ -103,26 +141,32 @@ async def test_elimination_power_of_2_and_odd_13_teams_with_byes(client, mock_db
     users = await _seed_admin_game_and_players(mock_db, 13, prefix="elim")
     admin_hdr = _headers("admin_master", "SUPER_ADMIN")
 
-    # 1. Create odd-team (13) Elimination tournament
+    parent_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_elim_13",
+        title="Valorant 13-Team Swiss-Cut Knockout",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=16,
+        team_size=1,
+        prize_pool_inr=10000,
+    )
+    await _register_players(mock_db, parent_tid, users)
+
+    # 1. Schedule Live Tournament extension from Registration Closed parent
     res_t = await client.post(
         "/api/admin/tournaments",
         json={
-            "name": "Valorant 13-Team Swiss-Cut Knockout",
-            "game": "Valorant",
-            "game_id": "game_val",
+            "tournament_id": parent_tid,
             "format": "elimination",
-            "registration_capacity": 16,
-            "team_size": 1,
-            "prize_pool": 10000,
-            "status": "registration_closed",
-            "format_config": {"seeding_mode": "seeded", "best_of": 3, "third_place_match": False},
+            "format_config": {"third_place_match": False},
         },
         headers=admin_hdr,
     )
     assert res_t.status_code == 201, res_t.text
     tid = res_t.json()["tournament_id"]
-
-    await _register_players(mock_db, tid, users)
+    assert tid == parent_tid
 
     # Preview structure first (zero DB mutation)
     prev_res = await client.post(
@@ -180,23 +224,30 @@ async def test_elimination_pending_approval_isolation_idempotency_and_champion(c
     users = await _seed_admin_game_and_players(mock_db, 4, prefix="ko4")
     admin_hdr = _headers("admin_master", "SUPER_ADMIN")
 
+    parent_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_ko_4",
+        title="Valorant 4-Team Showdown",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=4,
+        team_size=1,
+        prize_pool_inr=4000,
+    )
+    await _register_players(mock_db, parent_tid, users)
+
     res_t = await client.post(
         "/api/admin/tournaments",
         json={
-            "name": "Valorant 4-Team Showdown",
-            "game": "Valorant",
-            "game_id": "game_val",
+            "tournament_id": parent_tid,
             "format": "elimination",
-            "registration_capacity": 4,
-            "team_size": 1,
-            "prize_pool": 4000,
-            "status": "registration_closed",
-            "format_config": {"seeding_mode": "seeded", "best_of": 1, "third_place_match": True},
+            "format_config": {"third_place_match": True},
         },
         headers=admin_hdr,
     )
+    assert res_t.status_code == 201, res_t.text
     tid = res_t.json()["tournament_id"]
-    await _register_players(mock_db, tid, users)
 
     gen = await client.post(f"/api/admin/tournaments/{tid}/generate-structure", json={}, headers=admin_hdr)
     assert gen.status_code == 200
@@ -305,12 +356,24 @@ async def test_elimination_walkover_dq_and_override_guards(client, mock_db):
     users = await _seed_admin_game_and_players(mock_db, 4, prefix="ov")
     admin_hdr = _headers("admin_master", "SUPER_ADMIN")
 
-    tid = (await client.post(
+    parent_ov = await _seed_parent_tournament(
+        mock_db,
+        "parent_override_4",
+        title="Override Cup",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=4,
+        team_size=1,
+    )
+    await _register_players(mock_db, parent_ov, users)
+    res_ov = await client.post(
         "/api/admin/tournaments",
-        json={"name": "Override Cup", "game_id": "game_val", "format": "elimination", "registration_capacity": 4, "team_size": 1},
+        json={"tournament_id": parent_ov, "format": "elimination"},
         headers=admin_hdr,
-    )).json()["tournament_id"]
-    await _register_players(mock_db, tid, users)
+    )
+    assert res_ov.status_code == 201, res_ov.text
+    tid = res_ov.json()["tournament_id"]
     await client.post(f"/api/admin/tournaments/{tid}/generate-structure", json={}, headers=admin_hdr)
 
     struct = (await client.get(f"/api/tournaments/{tid}/structure")).json()
@@ -386,18 +449,25 @@ async def test_battle_royale_48_teams_scoring_tiebreakers_scoped_boards_and_top_
     users = await _seed_admin_game_and_players(mock_db, 48, prefix="br")
     admin_hdr = _headers("admin_master", "SUPER_ADMIN")
 
+    parent_br = await _seed_parent_tournament(
+        mock_db,
+        "parent_br_48",
+        title="BGMI Pro Scrims 48",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=48,
+        team_size=1,
+        prize_pool_inr=25000,
+    )
+    await _register_players(mock_db, parent_br, users)
+
     points_table = {str(p): float(max(0, 17 - p)) for p in range(1, 17)}
     res_t = await client.post(
         "/api/admin/tournaments",
         json={
-            "name": "BGMI Pro Scrims 48",
-            "game": "BGMI",
-            "game_id": "game_bgmi",
+            "tournament_id": parent_br,
             "format": "battle_royale",
-            "registration_capacity": 48,
-            "team_size": 1,
-            "prize_pool": 25000,
-            "status": "registration_closed",
             "format_config": {
                 "lobby_capacity": 16,
                 "matches_per_round": 1,
@@ -433,7 +503,6 @@ async def test_battle_royale_48_teams_scoring_tiebreakers_scoped_boards_and_top_
     )
     assert res_t.status_code == 201, res_t.text
     tid = res_t.json()["tournament_id"]
-    await _register_players(mock_db, tid, users)
 
     gen = await client.post(f"/api/admin/tournaments/{tid}/generate-structure", json={}, headers=admin_hdr)
     assert gen.status_code == 200
@@ -549,31 +618,50 @@ async def test_security_redaction_check_in_broadcast_allowlist_and_invalid_trans
     outsider_hdr = _headers("outsider_player", "PLAYER")
 
     # Non-admin blocked with 403 on admin endpoints
-    assert (await client.post("/api/admin/tournaments", json={"name": "Nope"}, headers=p1_hdr)).status_code == 403
+    assert (await client.post("/api/admin/tournaments", json={"tournament_id": "any", "format": "elimination"}, headers=p1_hdr)).status_code == 403
+    assert (await client.get("/api/admin/live-tournaments/eligible", headers=p1_hdr)).status_code == 403
     assert (await client.get("/api/admin/tournaments/any/audit-logs", headers=p1_hdr)).status_code == 403
 
-    # Format validation rejects inconsistent best_of=5 or negative points_per_kill
+    parent_sec = await _seed_parent_tournament(
+        mock_db,
+        "parent_sec_arena",
+        title="Security Arena",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=4,
+        team_size=1,
+    )
+    await _register_players(mock_db, parent_sec, users)
+
+    # Format validation rejects invalid competition formats, best_of=5, or negative points_per_kill
+    bad_fmt = await client.post(
+        "/api/admin/tournaments",
+        json={"tournament_id": parent_sec, "format": "round_robin"},
+        headers=admin_hdr,
+    )
+    assert bad_fmt.status_code == 422
+
     bad_bo = await client.post(
         "/api/admin/tournaments",
-        json={"name": "Bad Elim", "game_id": "game_val", "format": "elimination", "format_config": {"best_of": 5}},
+        json={"tournament_id": parent_sec, "format": "elimination", "format_config": {"best_of": 5}},
         headers=admin_hdr,
     )
     assert bad_bo.status_code == 422
 
     bad_br = await client.post(
         "/api/admin/tournaments",
-        json={"name": "Bad BR", "game_id": "game_bgmi", "format": "battle_royale", "format_config": {"points_per_kill": -1}},
+        json={"tournament_id": parent_sec, "format": "battle_royale", "format_config": {"points_per_kill": -1}},
         headers=admin_hdr,
     )
     assert bad_br.status_code == 422
 
-    # Valid tournament & bracket (published as registration_open so it appears in /api/tournaments/live)
+    # Valid Registration Closed parent -> scheduled as Live Tournament
     tid = (await client.post(
         "/api/admin/tournaments",
-        json={"name": "Security Arena", "game": "Valorant", "game_id": "game_val", "format": "elimination", "registration_capacity": 4, "team_size": 1, "status": "registration_open"},
+        json={"tournament_id": parent_sec, "format": "elimination"},
         headers=admin_hdr,
     )).json()["tournament_id"]
-    await _register_players(mock_db, tid, users)
     await client.post(f"/api/admin/tournaments/{tid}/generate-structure", json={}, headers=admin_hdr)
 
     struct = (await client.get(f"/api/tournaments/{tid}/structure")).json()
@@ -663,3 +751,167 @@ async def test_security_redaction_check_in_broadcast_allowlist_and_invalid_trans
     live_pub = (await client.get("/api/tournaments/live")).json()
     assert live_pub["tournaments"][0]["currently_challenging"]["score_a"] == 7
     assert live_pub["tournaments"][0]["currently_challenging"]["score_b"] == 4
+
+
+@pytest.mark.asyncio
+async def test_registration_closed_gate_public_visibility_and_minimal_creation(client, mock_db, monkeypatch):
+    from app.core.ws import ws_manager
+
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="gate")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+
+    emitted_events = []
+
+    async def _capture_broadcast(event):
+        emitted_events.append(event)
+
+    monkeypatch.setattr(ws_manager, "broadcast", _capture_broadcast)
+
+    # Seed tournaments in different parent statuses (all initially unscheduled for Live)
+    await _seed_parent_tournament(
+        mock_db,
+        "parent_open",
+        title="Open Registration Cup",
+        status="REGISTRATION_OPEN",
+        max_teams=16,
+        team_size=5,
+        prize_pool_inr=50000,
+    )
+    await _seed_parent_tournament(
+        mock_db,
+        "parent_draft",
+        title="Draft Cup",
+        status="DRAFT",
+        max_teams=16,
+        team_size=1,
+    )
+    await _seed_parent_tournament(
+        mock_db,
+        "parent_closed_elim",
+        title="Closed Qualifiers Elimination",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=16,
+        team_size=1,
+        prize_pool_inr=75000,
+    )
+    await _seed_parent_tournament(
+        mock_db,
+        "parent_closed_br",
+        title="Closed Scrims Battle Royale",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=32,
+        team_size=4,
+        prize_pool_inr=120000,
+    )
+    await _register_players(mock_db, "parent_closed_elim", users)
+    await _register_players(mock_db, "parent_closed_br", users)
+
+    # 1. Unscheduled tournaments must NOT appear on public live endpoints
+    assert (await client.get("/api/tournaments/live")).json()["tournaments"] == []
+    assert (await client.get("/api/v1/tournaments/live")).json()["tournaments"] == []
+
+    # 2. Eligible endpoint returns ONLY Registration Closed unscheduled parents
+    elig_res = await client.get("/api/v1/admin/live-tournaments/eligible", headers=admin_hdr)
+    assert elig_res.status_code == 200
+    elig_ids = {t["tournament_id"] for t in elig_res.json()["tournaments"]}
+    assert elig_ids == {"parent_closed_elim", "parent_closed_br"}
+    closed_elim_entry = next(t for t in elig_res.json()["tournaments"] if t["tournament_id"] == "parent_closed_elim")
+    assert closed_elim_entry["registered_teams_count"] == 4
+    assert closed_elim_entry["game"] == "Valorant"
+
+    # 3. Non-Registration Closed parents and missing parent_id must be rejected
+    no_parent = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert no_parent.status_code == 422
+
+    open_reject = await client.post(
+        "/api/admin/tournaments",
+        json={"tournament_id": "parent_open", "format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert open_reject.status_code == 400
+
+    draft_reject = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": "parent_draft", "format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert draft_reject.status_code == 400
+
+    # Still nothing public after rejections
+    assert (await client.get("/api/tournaments/live")).json()["tournaments"] == []
+
+    # 4. Minimal creation (ONLY tournament_id + format) succeeds and inherits parent fields
+    elim_res = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": "parent_closed_elim", "format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert elim_res.status_code == 201, elim_res.text
+    elim_data = elim_res.json()
+    assert elim_data["tournament_id"] == "parent_closed_elim"
+    assert elim_data["parent_tournament_id"] == "parent_closed_elim"
+    assert elim_data["name"] == "Closed Qualifiers Elimination"
+    assert elim_data["game"] == "Valorant"
+    assert elim_data["format"] == "elimination"
+    assert elim_data["registration_capacity"] == 16
+    assert elim_data["team_size"] == 1
+    assert elim_data["prize_pool_inr"] == 75000
+    assert elim_data["registered_teams_count"] == 4
+    assert elim_data["live_tournament_scheduled"] is True
+
+    # Live update WS event emitted
+    assert any(
+        e.get("event") == "LIVE_TOURNAMENT_SCHEDULED" and e.get("tournament_id") == "parent_closed_elim"
+        for e in emitted_events
+    )
+
+    # Duplicate scheduling blocked (409) & removed from eligible list
+    dup_res = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": "parent_closed_elim", "format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert dup_res.status_code == 409
+
+    elig_after = {t["tournament_id"] for t in (await client.get("/api/v1/admin/live-tournaments/eligible", headers=admin_hdr)).json()["tournaments"]}
+    assert elig_after == {"parent_closed_br"}
+
+    # Minimal Battle Royale creation succeeds & inherits squad size + capacity + prize pool
+    br_res = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": "parent_closed_br", "format": "battle_royale"},
+        headers=admin_hdr,
+    )
+    assert br_res.status_code == 201, br_res.text
+    br_data = br_res.json()
+    assert br_data["format"] == "battle_royale"
+    assert br_data["registration_capacity"] == 32
+    assert br_data["team_size"] == 4
+    assert br_data["prize_pool_inr"] == 120000
+    assert br_data["registered_teams_count"] == 4
+
+    # Public live endpoint shows ONLY scheduled tournaments, with real counts & never registration_open
+    pub_list = (await client.get("/api/v1/tournaments/live")).json()["tournaments"]
+    pub_ids = {t["tournament_id"] for t in pub_list}
+    assert pub_ids == {"parent_closed_elim", "parent_closed_br"}
+    for item in pub_list:
+        assert item["status"] != "registration_open"
+        assert item["registered_teams"] == 4
+        assert item["confirmed_teams"] == 4
+
+    # Generating bracket automatically loads inherited registered teams from parent
+    gen_res = await client.post(
+        "/api/admin/tournaments/parent_closed_elim/generate-structure",
+        json={},
+        headers=admin_hdr,
+    )
+    assert gen_res.status_code == 200
+    assert gen_res.json()["participant_count"] == 4

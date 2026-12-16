@@ -156,6 +156,21 @@ def normalize_format_string(raw: Optional[str]) -> str:
     return "elimination"
 
 
+def validate_live_competition_format(raw: Optional[str]) -> str:
+    """Strictly validate competition format for Live Tournaments ('elimination' | 'battle_royale')."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        return "elimination"
+    if val in {"elimination", "knockout"}:
+        return "elimination"
+    if val in {"battle_royale", "battle-royale", "battle royale", "br"}:
+        return "battle_royale"
+    raise HTTPException(
+        status_code=422,
+        detail="Competition format must be strictly 'elimination' or 'battle_royale'.",
+    )
+
+
 def normalize_tournament_status(raw: Optional[str]) -> str:
     val = str(raw or "draft").strip().lower().replace(" ", "_")
     mapping = {
@@ -473,6 +488,11 @@ async def load_eligible_participants(
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
     tslug = str(tourn_doc.get("slug") or tid)
     id_variants: List[Any] = [tid, tslug]
+    parent_tid = str(tourn_doc.get("parent_tournament_id") or "").strip()
+    if parent_tid and parent_tid not in id_variants:
+        id_variants.append(parent_tid)
+        if ObjectId.is_valid(parent_tid):
+            id_variants.append(ObjectId(parent_tid))
     if ObjectId.is_valid(tid):
         id_variants.append(ObjectId(tid))
 
@@ -2680,10 +2700,14 @@ async def get_public_structure(
     if not featured_match:
         featured_match = next((m for m in safe_matches if m.get("status") == MATCH_STATUS_LIVE), None)
 
+    eligible = await load_eligible_participants(db, tourn_doc)
     return {
         "tournament": {
             "tournament_id": tid,
             "id": tid,
+            "parent_tournament_id": tourn_doc.get("parent_tournament_id") or tid,
+            "live_tournament_scheduled": bool(tourn_doc.get("live_tournament_scheduled", False)),
+            "registered_teams_count": len(eligible),
             "slug": tourn_doc.get("slug", tid),
             "name": tourn_doc.get("name") or tourn_doc.get("title"),
             "title": tourn_doc.get("title") or tourn_doc.get("name"),

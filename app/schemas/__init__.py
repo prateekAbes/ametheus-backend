@@ -458,6 +458,8 @@ class TournamentResponse(BaseModel):
     final_results: Optional[List[Dict[str, Any]]] = None
     results_display_duration_days: Optional[int] = 30
     completed_at: Optional[str] = None
+    live_tournament_scheduled: bool = False
+    parent_tournament_id: Optional[str] = None
     model_config = ConfigDict(from_attributes=True, extra="allow")
 
 class TournamentRegisterRequest(BaseModel):

@@ -23,6 +23,7 @@ from app.services.tournament_engine import (
     get_participant_matches,
     get_public_structure,
     get_tournament_leaderboards,
+    load_eligible_participants,
     normalize_format_string,
     normalize_tournament_status,
     override_match_result,
@@ -35,6 +36,7 @@ from app.services.tournament_engine import (
     update_match_assignments,
     validate_broadcast_url,
     validate_format_config,
+    validate_live_competition_format,
     write_audit_log,
 )
 
@@ -48,12 +50,18 @@ admin_router = APIRouter(prefix="/admin")
 
 
 class CreateTournamentEnginePayload(BaseModel):
+    tournament_id: Optional[str] = None
+    parent_tournament_id: Optional[str] = None
+    format: str = "elimination"  # strictly elimination | battle_royale
+    format_config: Dict[str, Any] = Field(default_factory=dict)
+    broadcast: Optional[Dict[str, Any]] = None
+    description: Optional[str] = None
+    # Inherited from parent Registration Closed tournament (kept optional for backward schema safety)
     name: Optional[str] = None
     title: Optional[str] = None
     slug: Optional[str] = None
     game: Optional[str] = None
     game_id: Optional[str] = None
-    format: str = "elimination"  # elimination | battle_royale
     registration_capacity: Optional[int] = None
     max_teams: Optional[int] = None
     team_size: Optional[int] = None
@@ -66,11 +74,8 @@ class CreateTournamentEnginePayload(BaseModel):
     prize_distribution: List[Dict[str, Any]] = Field(default_factory=list)
     rules: List[Any] = Field(default_factory=list)
     schedule: List[Any] = Field(default_factory=list)
-    status: str = "draft"
-    format_config: Dict[str, Any] = Field(default_factory=dict)
-    broadcast: Optional[Dict[str, Any]] = None
-    description: str = ""
-    banner_url: str = ""
+    status: Optional[str] = None
+    banner_url: Optional[str] = None
 
 
 class UpdateTournamentEnginePayload(BaseModel):
@@ -193,16 +198,7 @@ async def _resolve_user_lookup_ids(
 # ---------------------------------------------------------------------------
 
 
-@public_router.get("/live")
-async def list_live_tournaments(
-    include_drafts: bool = Query(False),
-    db: AsyncIOMotorDatabase = Depends(get_db),
-):
-    query: Dict[str, Any] = {"is_dummy": {"$ne": True}}
-    if not include_drafts:
-        query["status"] = {"$nin": ["DRAFT", "draft", "DELETED", "HIDDEN"]}
-
-    tournaments = await db.tournaments.find(query).sort("created_at", -1).to_list(length=200)
+async def _build_games_name_map(db: AsyncIOMotorDatabase) -> Dict[str, str]:
     games_docs = await db.games.find({}).to_list(length=200)
     games_map: Dict[str, str] = {}
     for g in games_docs:
@@ -211,88 +207,187 @@ async def list_live_tournaments(
             games_map[gid] = g["name"]
             if g.get("slug"):
                 games_map[str(g["slug"])] = g["name"]
+    return games_map
 
-    items: List[Dict[str, Any]] = []
-    for t in tournaments:
+
+async def _count_confirmed_registrations_by_tournament(
+    db: AsyncIOMotorDatabase, tourn_docs: List[Dict[str, Any]]
+) -> Dict[str, int]:
+    """Count distinct confirmed registrations from MongoDB per tournament document."""
+    if not tourn_docs:
+        return {}
+    key_to_tid: Dict[str, str] = {}
+    all_keys: List[Any] = []
+    for t in tourn_docs:
         tid = str(t.get("_id", t.get("id")))
-        fmt = normalize_format_string(t.get("format") or t.get("match_structure"))
-        t_status = normalize_tournament_status(t.get("engine_status") or t.get("status"))
-        game_name = t.get("game") or t.get("game_name") or games_map.get(str(t.get("game_id") or "")) or "Esports"
+        tslug = str(t.get("slug") or "").strip()
+        parent_tid = str(t.get("parent_tournament_id") or "").strip()
+        for k in (tid, tslug, parent_tid):
+            if k:
+                key_to_tid[k] = tid
+                if k not in all_keys:
+                    all_keys.append(k)
+                    if ObjectId.is_valid(k):
+                        all_keys.append(ObjectId(k))
 
-        # Determine currently_challenging live match or next active matchup from real MongoDB state
-        bcast = _clean_doc(t.get("broadcast")) or {
-            "stream_url": t.get("live_stream_url"),
-            "is_live": t_status == "live" and bool(t.get("live_stream_url")),
-            "overlay_enabled": True,
-            "featured_match_id": None,
-        }
-        featured_match_doc = None
-        if bcast.get("featured_match_id"):
-            featured_match_doc = await db.matches.find_one({
-                "tournament_id": tid,
-                "$or": [{"_id": bcast["featured_match_id"]}, {"match_id": bcast["featured_match_id"]}],
-            })
-        if not featured_match_doc:
-            featured_match_doc = await db.matches.find_one(
-                {"tournament_id": tid, "status": MATCH_STATUS_LIVE},
-                sort=[("match_number", 1)],
-            )
-        if not featured_match_doc:
-            featured_match_doc = await db.matches.find_one(
-                {"tournament_id": tid, "status": {"$in": ["Ready", "Check-in", MATCH_STATUS_SCHEDULED]}},
-                sort=[("match_number", 1)],
-            )
+    regs = await db.tournament_registrations.find({
+        "tournament_id": {"$in": all_keys},
+        "payment_status": {"$in": ["PAID", "FREE"]},
+        "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
+    }).to_list(length=5000)
 
-        currently_challenging = None
-        if featured_match_doc:
-            f_mid = str(featured_match_doc.get("match_id") or featured_match_doc["_id"])
-            f_parts = await db.match_participants.find({"match_id": f_mid}).to_list(length=64)
-            f_parts.sort(key=lambda p: str(p.get("slot")))
-            if fmt == "elimination":
-                p_a = f_parts[0] if len(f_parts) > 0 else None
-                p_b = f_parts[1] if len(f_parts) > 1 else None
-                currently_challenging = {
-                    "match_id": f_mid,
-                    "label": featured_match_doc.get("label") or f"M{featured_match_doc.get('match_number', 1)}",
-                    "status": featured_match_doc.get("status"),
-                    "summary": (
-                        f"{p_a.get('team_name', 'TBD') if p_a else 'TBD'} vs "
-                        f"{p_b.get('team_name', 'TBD') if p_b else 'TBD'}"
-                    ),
-                    "score_a": featured_match_doc.get("score_a"),
-                    "score_b": featured_match_doc.get("score_b"),
-                    "slot_a": p_a.get("team_name") if p_a else None,
-                    "slot_b": p_b.get("team_name") if p_b else None,
-                }
-            else:
-                teams_alive = sum(1 for p in f_parts if not p.get("is_eliminated", False))
-                currently_challenging = {
-                    "match_id": f_mid,
-                    "label": featured_match_doc.get("label") or f"Lobby {featured_match_doc.get('match_number', 1)}",
-                    "status": featured_match_doc.get("status"),
-                    "summary": f"{featured_match_doc.get('label', 'Lobby')} · {teams_alive}/{len(f_parts)} Teams Alive",
-                    "teams_alive": teams_alive,
-                    "total_teams": len(f_parts),
-                }
+    seen_per_tid: Dict[str, set] = {}
+    for reg in regs:
+        raw_ref = str(reg.get("tournament_id") or "")
+        canon_tid = key_to_tid.get(raw_ref)
+        if not canon_tid:
+            continue
+        team_id = reg.get("team_id")
+        player_id = reg.get("player_id") or reg.get("user_id")
+        reg_key = f"team:{team_id}" if team_id else f"user:{player_id or reg.get('_id')}"
+        seen_per_tid.setdefault(canon_tid, set()).add(reg_key)
 
-        items.append({
+    return {tid: len(keys) for tid, keys in seen_per_tid.items()}
+
+
+async def _serialize_live_tournament_item(
+    db: AsyncIOMotorDatabase,
+    t: Dict[str, Any],
+    games_map: Dict[str, str],
+    reg_count: int,
+) -> Dict[str, Any]:
+    tid = str(t.get("_id", t.get("id")))
+    fmt = normalize_format_string(t.get("format") or t.get("match_structure"))
+    t_status = normalize_tournament_status(t.get("engine_status") or t.get("status"))
+    game_name = t.get("game") or t.get("game_name") or games_map.get(str(t.get("game_id") or "")) or "Esports"
+
+    # Determine currently_challenging live match or next active matchup from real MongoDB state
+    bcast = _clean_doc(t.get("broadcast")) or {
+        "stream_url": t.get("live_stream_url"),
+        "is_live": t_status == "live" and bool(t.get("live_stream_url")),
+        "overlay_enabled": True,
+        "featured_match_id": None,
+    }
+    featured_match_doc = None
+    if bcast.get("featured_match_id"):
+        featured_match_doc = await db.matches.find_one({
             "tournament_id": tid,
-            "id": tid,
-            "slug": t.get("slug", tid),
-            "name": t.get("name") or t.get("title"),
-            "title": t.get("title") or t.get("name"),
-            "game": game_name,
-            "game_id": t.get("game_id"),
-            "format": fmt,
-            "status": t_status,
-            "registration_capacity": int(t.get("registration_capacity") or t.get("max_teams") or 16),
-            "team_size": int(t.get("team_size") or t.get("max_team_size") or 1),
-            "starts_at": t.get("starts_at"),
-            "broadcast": bcast,
-            "champion": _clean_doc(t.get("champion")),
-            "currently_challenging": currently_challenging,
+            "$or": [{"_id": bcast["featured_match_id"]}, {"match_id": bcast["featured_match_id"]}],
         })
+    if not featured_match_doc:
+        featured_match_doc = await db.matches.find_one(
+            {"tournament_id": tid, "status": MATCH_STATUS_LIVE},
+            sort=[("match_number", 1)],
+        )
+    if not featured_match_doc:
+        featured_match_doc = await db.matches.find_one(
+            {"tournament_id": tid, "status": {"$in": ["Ready", "Check-in", MATCH_STATUS_SCHEDULED]}},
+            sort=[("match_number", 1)],
+        )
 
+    currently_challenging = None
+    if featured_match_doc:
+        f_mid = str(featured_match_doc.get("match_id") or featured_match_doc["_id"])
+        f_parts = await db.match_participants.find({"match_id": f_mid}).to_list(length=64)
+        f_parts.sort(key=lambda p: str(p.get("slot")))
+        if fmt == "elimination":
+            p_a = f_parts[0] if len(f_parts) > 0 else None
+            p_b = f_parts[1] if len(f_parts) > 1 else None
+            currently_challenging = {
+                "match_id": f_mid,
+                "label": featured_match_doc.get("label") or f"M{featured_match_doc.get('match_number', 1)}",
+                "status": featured_match_doc.get("status"),
+                "summary": (
+                    f"{p_a.get('team_name', 'TBD') if p_a else 'TBD'} vs "
+                    f"{p_b.get('team_name', 'TBD') if p_b else 'TBD'}"
+                ),
+                "score_a": featured_match_doc.get("score_a"),
+                "score_b": featured_match_doc.get("score_b"),
+                "slot_a": p_a.get("team_name") if p_a else None,
+                "slot_b": p_b.get("team_name") if p_b else None,
+            }
+        else:
+            teams_alive = sum(1 for p in f_parts if not p.get("is_eliminated", False))
+            currently_challenging = {
+                "match_id": f_mid,
+                "label": featured_match_doc.get("label") or f"Lobby {featured_match_doc.get('match_number', 1)}",
+                "status": featured_match_doc.get("status"),
+                "summary": f"{featured_match_doc.get('label', 'Lobby')} · {teams_alive}/{len(f_parts)} Teams Alive",
+                "teams_alive": teams_alive,
+                "total_teams": len(f_parts),
+            }
+
+    cap = int(t.get("registration_capacity") or t.get("max_teams") or 16)
+    t_size = int(t.get("team_size") or t.get("max_team_size") or (1 if t.get("is_solo") else 1))
+    part_mode = t.get("participation_mode") or ("SOLO" if t_size == 1 or t.get("is_solo") else "TEAM")
+
+    return {
+        "tournament_id": tid,
+        "id": tid,
+        "parent_tournament_id": t.get("parent_tournament_id") or tid,
+        "live_tournament_scheduled": bool(t.get("live_tournament_scheduled", False)),
+        "slug": t.get("slug", tid),
+        "name": t.get("name") or t.get("title"),
+        "title": t.get("title") or t.get("name"),
+        "game": game_name,
+        "game_id": t.get("game_id"),
+        "format": fmt,
+        "status": t_status,
+        "registration_capacity": cap,
+        "max_teams": cap,
+        "team_size": t_size,
+        "is_solo": bool(t.get("is_solo") or t_size == 1 or str(part_mode).upper() == "SOLO"),
+        "participation_mode": part_mode,
+        "registered_teams": reg_count,
+        "confirmed_teams": reg_count,
+        "registered_teams_count": reg_count,
+        "starts_at": t.get("starts_at"),
+        "banner_url": t.get("banner_url") or "",
+        "hero_banner_url": t.get("hero_banner_url"),
+        "broadcast": bcast,
+        "champion": _clean_doc(t.get("champion")),
+        "final_results": _clean_doc(t.get("final_results")) or [],
+        "currently_challenging": currently_challenging,
+    }
+
+
+@public_router.get("/live")
+async def list_live_tournaments(
+    include_drafts: bool = Query(False),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    query: Dict[str, Any] = {
+        "is_dummy": {"$ne": True},
+        "live_tournament_scheduled": True,
+    }
+    if not include_drafts:
+        query["status"] = {
+            "$nin": [
+                "DRAFT", "draft",
+                "DELETED", "deleted",
+                "HIDDEN", "hidden",
+                "CANCELLED", "cancelled",
+                "COMING_SOON", "coming_soon",
+                "UPCOMING", "upcoming",
+                "REGISTRATION_OPEN", "registration_open",
+                "OPEN", "open",
+            ]
+        }
+
+    tournaments = await db.tournaments.find(query).sort("created_at", -1).to_list(length=200)
+    tournaments = [
+        t for t in tournaments
+        if normalize_tournament_status(t.get("status")) not in {"draft", "registration_open", "cancelled"}
+    ]
+    games_map = await _build_games_name_map(db)
+    reg_counts = await _count_confirmed_registrations_by_tournament(db, tournaments)
+
+    items = [
+        await _serialize_live_tournament_item(
+            db, t, games_map, reg_counts.get(str(t.get("_id", t.get("id"))), 0)
+        )
+        for t in tournaments
+    ]
     return {"tournaments": items}
 
 
@@ -389,126 +484,229 @@ async def check_in_to_match(
 # ---------------------------------------------------------------------------
 
 
+@admin_router.get("/live-tournaments/eligible")
+async def list_eligible_parent_tournaments(
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """List regular tournaments in Registration Closed status ready to be extended into Live Tournaments."""
+    docs = await db.tournaments.find({
+        "is_dummy": {"$ne": True},
+        "live_tournament_scheduled": {"$ne": True},
+        "status": {"$in": ["REGISTRATION_CLOSED", "registration_closed", "CLOSED", "closed"]},
+    }).sort("created_at", -1).to_list(length=200)
+
+    eligible_docs = [
+        t for t in docs
+        if normalize_tournament_status(t.get("status")) == "registration_closed"
+        and not t.get("live_tournament_scheduled")
+    ]
+    games_map = await _build_games_name_map(db)
+    reg_counts = await _count_confirmed_registrations_by_tournament(db, eligible_docs)
+
+    out = []
+    for t in eligible_docs:
+        tid = str(t.get("_id", t.get("id")))
+        gid = str(t.get("game_id") or "")
+        game_name = t.get("game") or t.get("game_name") or games_map.get(gid) or "Esports"
+        cap = int(t.get("max_teams") or t.get("registration_capacity") or 16)
+        t_size = int(t.get("max_team_size") or t.get("min_team_size") or t.get("team_size") or (1 if t.get("is_solo") else 1))
+        reg_count = reg_counts.get(tid, 0)
+        part_mode = t.get("participation_mode") or ("SOLO" if t.get("is_solo") or t_size == 1 else "TEAM")
+        out.append({
+            "tournament_id": tid,
+            "id": tid,
+            "slug": t.get("slug", tid),
+            "name": t.get("title") or t.get("name") or "Tournament",
+            "title": t.get("title") or t.get("name") or "Tournament",
+            "game": game_name,
+            "game_name": game_name,
+            "game_id": gid,
+            "status": "registration_closed",
+            "parent_status": "REGISTRATION_CLOSED",
+            "registration_capacity": cap,
+            "max_teams": cap,
+            "team_size": t_size,
+            "is_solo": bool(t.get("is_solo") or t_size == 1 or str(part_mode).upper() == "SOLO"),
+            "participation_mode": part_mode,
+            "registered_teams_count": reg_count,
+            "registered_teams": reg_count,
+            "starts_at": t.get("starts_at"),
+            "prize_pool": t.get("prize_pool") if t.get("prize_pool") is not None else t.get("prize_pool_inr", 0),
+        })
+    return {"tournaments": out}
+
+
+@admin_router.get("/live-tournaments")
+async def list_scheduled_admin_live_tournaments(
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """List scheduled Live Tournaments for admin operations console."""
+    docs = await db.tournaments.find({
+        "is_dummy": {"$ne": True},
+        "live_tournament_scheduled": True,
+    }).sort("live_tournament_created_at", -1).to_list(length=200)
+    games_map = await _build_games_name_map(db)
+    reg_counts = await _count_confirmed_registrations_by_tournament(db, docs)
+    items = [
+        await _serialize_live_tournament_item(
+            db, t, games_map, reg_counts.get(str(t.get("_id", t.get("id"))), 0)
+        )
+        for t in docs
+    ]
+    return {"tournaments": items}
+
+
+async def _extend_parent_to_live_tournament(
+    payload: CreateTournamentEnginePayload,
+    admin_user: User,
+    db: AsyncIOMotorDatabase,
+) -> Dict[str, Any]:
+    parent_tid = (payload.parent_tournament_id or payload.tournament_id or "").strip()
+    if not parent_tid:
+        raise HTTPException(
+            status_code=422,
+            detail="A Registration Closed parent tournament_id is required to create a Live Tournament.",
+        )
+
+    parent_doc = await find_tournament_doc(db, parent_tid)
+    if not parent_doc:
+        raise HTTPException(status_code=404, detail="Parent tournament not found.")
+
+    if parent_doc.get("live_tournament_scheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A Live Tournament has already been scheduled for this parent tournament.",
+        )
+
+    parent_status = normalize_tournament_status(parent_doc.get("status"))
+    if parent_status != "registration_closed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only regular tournaments with status 'Registration Closed' can become Live Tournaments.",
+        )
+
+    fmt = validate_live_competition_format(payload.format)
+    tid = str(parent_doc.get("_id", parent_doc.get("id")))
+    raw_name = (parent_doc.get("title") or parent_doc.get("name") or "").strip()
+    if not raw_name:
+        raise HTTPException(status_code=422, detail="Parent tournament lacks a valid name.")
+
+    games_map = await _build_games_name_map(db)
+    gid = str(parent_doc.get("game_id") or "").strip()
+    game_name = (
+        parent_doc.get("game")
+        or parent_doc.get("game_name")
+        or games_map.get(gid)
+        or "Esports"
+    )
+
+    cap = max(2, int(parent_doc.get("max_teams") or parent_doc.get("registration_capacity") or 16))
+    team_size = max(
+        1,
+        int(
+            parent_doc.get("max_team_size")
+            or parent_doc.get("min_team_size")
+            or parent_doc.get("team_size")
+            or (1 if parent_doc.get("is_solo") else 1)
+        ),
+    )
+    validated_cfg = validate_format_config(
+        fmt, payload.format_config, registration_capacity=cap, team_size=team_size
+    )
+
+    existing_bcast = _clean_doc(parent_doc.get("broadcast")) or {}
+    req_bcast = dict(payload.broadcast or {})
+    merged_bcast = {
+        "stream_url": req_bcast.get("stream_url", existing_bcast.get("stream_url") or parent_doc.get("live_stream_url")),
+        "is_live": bool(req_bcast.get("is_live", existing_bcast.get("is_live", False))),
+        "overlay_enabled": bool(req_bcast.get("overlay_enabled", existing_bcast.get("overlay_enabled", True))),
+        "featured_match_id": req_bcast.get("featured_match_id", existing_bcast.get("featured_match_id")),
+    }
+    if merged_bcast.get("stream_url") is not None:
+        merged_bcast["stream_url"] = validate_broadcast_url(merged_bcast.get("stream_url"))
+
+    eligible_participants = await load_eligible_participants(db, parent_doc)
+    now_dt = get_utc_now()
+    updates: Dict[str, Any] = {
+        "tournament_id": tid,
+        "parent_tournament_id": tid,
+        "live_tournament_scheduled": True,
+        "live_tournament_created_at": now_dt,
+        "name": raw_name,
+        "title": raw_name,
+        "game": game_name,
+        "game_name": game_name,
+        "format": fmt,
+        "match_structure": "BATTLE_ROYALE" if fmt == "battle_royale" else "KNOCKOUT",
+        "tournament_type": "Battle Royale" if fmt == "battle_royale" else "Elimination",
+        "registration_capacity": cap,
+        "max_teams": cap,
+        "team_size": team_size,
+        "engine_status": "registration_closed",
+        "format_config": validated_cfg,
+        "broadcast": merged_bcast,
+        "registered_teams_count": len(eligible_participants),
+        "updated_at": now_dt,
+    }
+    if payload.description is not None:
+        updates["description"] = payload.description
+
+    await db.tournaments.update_one({"_id": parent_doc["_id"]}, {"$set": updates})
+    await write_audit_log(
+        db,
+        tournament_id=tid,
+        action="SCHEDULE_LIVE_TOURNAMENT",
+        actor_admin_id=admin_user.id,
+        previous_value={"status": parent_doc.get("status"), "live_tournament_scheduled": False},
+        new_value={
+            "parent_tournament_id": tid,
+            "format": fmt,
+            "format_config": validated_cfg,
+            "registered_teams_count": len(eligible_participants),
+            "live_tournament_scheduled": True,
+        },
+        reason="Extended Registration Closed tournament into Live Tournament",
+    )
+    await emit_tournament_event(
+        "LIVE_TOURNAMENT_SCHEDULED",
+        tid,
+        payload={
+            "parent_tournament_id": tid,
+            "name": raw_name,
+            "game": game_name,
+            "format": fmt,
+            "registered_teams_count": len(eligible_participants),
+        },
+    )
+
+    updated_doc = await db.tournaments.find_one({"_id": parent_doc["_id"]}) or parent_doc
+    cleaned = _clean_doc(updated_doc) or {}
+    cleaned["tournament_id"] = tid
+    cleaned["parent_tournament_id"] = tid
+    cleaned["live_tournament_scheduled"] = True
+    cleaned["registered_teams_count"] = len(eligible_participants)
+    cleaned["status"] = "registration_closed"
+    return cleaned
+
+
 @admin_router.post("/tournaments", status_code=status.HTTP_201_CREATED)
 async def create_unified_tournament(
     payload: CreateTournamentEnginePayload,
     admin_user: User = Depends(require_super_admin),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    raw_name = (payload.name or payload.title or "").strip()
-    if not raw_name:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Tournament name is required.",
-        )
+    return await _extend_parent_to_live_tournament(payload, admin_user, db)
 
-    fmt = normalize_format_string(payload.format)
-    cap = int(payload.registration_capacity or payload.max_teams or 16)
-    team_size = int(payload.team_size or (1 if fmt == "elimination" else 4))
-    validated_cfg = validate_format_config(
-        fmt, payload.format_config, registration_capacity=cap, team_size=team_size
-    )
 
-    eng_status = normalize_tournament_status(payload.status)
-    leg_status = to_legacy_tournament_status(eng_status)
-
-    # Resolve game from db.games if present
-    raw_game = (payload.game_id or payload.game or "").strip()
-    game_doc = None
-    if raw_game:
-        game_doc = await db.games.find_one({
-            "$or": [
-                {"_id": raw_game},
-                {"id": raw_game},
-                {"slug": raw_game.lower()},
-                {"name": {"$regex": f"^{re.escape(raw_game)}$", "$options": "i"}},
-            ]
-        })
-    game_id = str(game_doc.get("_id", game_doc.get("id"))) if game_doc else (raw_game or "esports")
-    game_name = (game_doc.get("name") if game_doc else None) or payload.game or raw_game or "Esports"
-
-    bcast = dict(payload.broadcast or {})
-    if bcast.get("stream_url") is not None:
-        bcast["stream_url"] = validate_broadcast_url(bcast.get("stream_url"))
-
-    tid = generate_uuid()
-    base_slug = _slugify(payload.slug or raw_name)
-    existing_slug = await db.tournaments.find_one({"slug": base_slug})
-    final_slug = f"{base_slug}-{tid[:6]}" if existing_slug else base_slug
-
-    now_dt = get_utc_now()
-    entry_fee = float(
-        payload.entry_fee if payload.entry_fee is not None else (payload.entry_fee_inr or 0)
-    )
-    prize_pool = float(
-        payload.prize_pool if payload.prize_pool is not None else (payload.prize_pool_inr or 0)
-    )
-    starts_at = payload.starts_at or (
-        payload.registration_deadline.isoformat()
-        if payload.registration_deadline
-        else now_dt.isoformat()
-    )
-
-    doc = {
-        "_id": tid,
-        "id": tid,
-        "tournament_id": tid,
-        "slug": final_slug,
-        "name": raw_name,
-        "title": raw_name,
-        "game": game_name,
-        "game_name": game_name,
-        "game_id": game_id,
-        "organizer_id": admin_user.id,
-        "format": fmt,
-        "match_structure": "BATTLE_ROYALE" if fmt == "battle_royale" else "KNOCKOUT",
-        "tournament_type": "Battle Royale" if fmt == "battle_royale" else "Knockout",
-        "participation_mode": "SOLO" if team_size == 1 else ("DUO" if team_size == 2 else ("TRIO" if team_size == 3 else "SQUAD")),
-        "registration_type": "SOLO" if team_size == 1 else "TEAM",
-        "is_solo": team_size == 1,
-        "registration_capacity": cap,
-        "max_teams": cap,
-        "team_size": team_size,
-        "min_team_size": team_size,
-        "max_team_size": team_size,
-        "players_per_team": team_size,
-        "registration_deadline": payload.registration_deadline,
-        "starts_at": starts_at,
-        "entry_fee": entry_fee,
-        "entry_fee_inr": int(round(entry_fee)),
-        "prize_pool": prize_pool,
-        "prize_pool_inr": int(round(prize_pool)),
-        "prize_distribution": payload.prize_distribution,
-        "rules": payload.rules,
-        "schedule": payload.schedule,
-        "status": leg_status,
-        "engine_status": eng_status,
-        "format_config": validated_cfg,
-        "broadcast": {
-            "stream_url": bcast.get("stream_url"),
-            "is_live": bool(bcast.get("is_live", False)),
-            "overlay_enabled": bool(bcast.get("overlay_enabled", True)),
-            "featured_match_id": bcast.get("featured_match_id"),
-        },
-        "champion": None,
-        "description": payload.description,
-        "banner_url": payload.banner_url,
-        "is_dummy": False,
-        "created_at": now_dt,
-        "updated_at": now_dt,
-    }
-    await db.tournaments.insert_one(doc)
-    await write_audit_log(
-        db,
-        tournament_id=tid,
-        action="CREATE_TOURNAMENT",
-        actor_admin_id=admin_user.id,
-        new_value={"name": raw_name, "format": fmt, "status": eng_status, "format_config": validated_cfg},
-        reason="Created tournament via unified engine",
-    )
-    cleaned = _clean_doc(doc) or {}
-    cleaned["status"] = eng_status
-    return cleaned
+@admin_router.post("/live-tournaments", status_code=status.HTTP_201_CREATED)
+async def create_live_tournament_extension(
+    payload: CreateTournamentEnginePayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await _extend_parent_to_live_tournament(payload, admin_user, db)
 
 
 @admin_router.patch("/tournaments/{tournament_id}")
@@ -523,7 +721,11 @@ async def update_unified_tournament(
         raise HTTPException(status_code=404, detail="Tournament not found")
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
 
-    fmt = normalize_format_string(payload.format or tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    fmt = (
+        validate_live_competition_format(payload.format)
+        if payload.format is not None
+        else normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    )
     cap = int(
         payload.registration_capacity
         or payload.max_teams
