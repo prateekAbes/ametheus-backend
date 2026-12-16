@@ -955,10 +955,12 @@ async def test_remediation_4_6_recovery_never_repairs_tampered_dirs_and_rejects_
 
     # Replace clean/ with a regular file (tampered) and confirm ensure_worker_directories AND verify_storage_layout fail closed
     cfg.clean_dir.write_bytes(b"tampered")
-    with pytest.raises(StorageLayoutError):
+    with pytest.raises(StorageLayoutError) as exc_file:
         verify_storage_layout(cfg)
-    with pytest.raises(StorageLayoutError):
+    assert exc_file.value.reason_code == "INVALID_TARGET_DIRECTORY"
+    with pytest.raises(StorageLayoutError) as exc_init:
         ensure_worker_directories(cfg)
+    assert exc_init.value.reason_code == "INVALID_TARGET_DIRECTORY"
     assert cfg.clean_dir.is_file()  # Not overwritten or repaired!
 
     # Symlinked directory rejected via S_ISLNK mock cleanly on Windows
@@ -974,7 +976,7 @@ async def test_remediation_4_6_recovery_never_repairs_tampered_dirs_and_rejects_
     with patch("os.lstat", side_effect=_fake_symlink_lstat):
         with pytest.raises(StorageLayoutError) as exc_sym:
             verify_storage_layout(cfg2)
-        assert exc_sym.value.reason_code == "INVALID_TARGET_DIRECTORY"
+        assert exc_sym.value.reason_code == "SYMLINK_REJECTED"
 
 
 @pytest.mark.asyncio
@@ -1189,11 +1191,51 @@ async def test_remediation_linux_real_symlinks_locks_and_descriptor_traversal(tm
             pass
     assert exc_fl.value.reason_code == "LOCK_SPECIAL_FILE_REJECTED"
 
-    # 3) Real symlinked clean/ directory fails closed via O_DIRECTORY | O_NOFOLLOW
+    # 3) Real symlinked clean/ directory fails closed via O_DIRECTORY | O_NOFOLLOW with SYMLINK_REJECTED
     cfg_dir_sym = _worker_cfg(tmp_path / "dir_sym")
     cfg_dir_sym.clean_dir.rmdir()
     os.symlink(decoy, cfg_dir_sym.clean_dir)
     with pytest.raises(CleanupSecurityError) as exc_cd:
         run_root_cleanup(cfg_dir_sym, attachment_id=str(uuid.uuid4()), scope="clean")
     assert exc_cd.value.reason_code == "SYMLINK_REJECTED"
+    with pytest.raises(StorageLayoutError) as exc_vl:
+        verify_storage_layout(cfg_dir_sym)
+    assert exc_vl.value.reason_code == "SYMLINK_REJECTED"
     assert decoy_file.exists()
+
+    # 4) Real symlinked storage_root, tmp/locks, and tmp/staging/<req_id> all report SYMLINK_REJECTED
+    cfg_root_sym = _worker_cfg(tmp_path / "root_sym_base")
+    root_link = tmp_path / "root_link"
+    os.symlink(cfg_root_sym.storage_root, root_link)
+    cfg_via_root_link = WorkerConfig(
+        storage_root=root_link,
+        socket_path=tmp_path / "r.sock",
+        clamav_image=PINNED_TEST_IMAGE,
+        clamav_db_dir=tmp_path / "clamdb",
+    )
+    with pytest.raises(CleanupSecurityError) as exc_rs:
+        run_root_cleanup(cfg_via_root_link, attachment_id=str(uuid.uuid4()), scope="clean")
+    assert exc_rs.value.reason_code == "SYMLINK_REJECTED"
+
+    cfg_lock_dir_sym = _worker_cfg(tmp_path / "lock_dir_sym")
+    cfg_lock_dir_sym.locks_dir.rmdir()
+    os.symlink(decoy, cfg_lock_dir_sym.locks_dir)
+    with pytest.raises(CleanupSecurityError) as exc_lds:
+        run_root_cleanup(cfg_lock_dir_sym, attachment_id=str(uuid.uuid4()), scope="clean")
+    assert exc_lds.value.reason_code == "SYMLINK_REJECTED"
+
+    cfg_stg_sym = _worker_cfg(tmp_path / "stg_sym")
+    req_sym = str(uuid.uuid4())
+    os.symlink(decoy, cfg_stg_sym.staging_dir / req_sym)
+    with pytest.raises(CleanupSecurityError) as exc_ss:
+        run_root_cleanup(cfg_stg_sym, attachment_id=str(uuid.uuid4()), scope="worker-artifacts", request_id=req_sym)
+    assert exc_ss.value.reason_code == "SYMLINK_REJECTED"
+    assert decoy_file.exists()
+
+    # 5) Real non-directory regular file at clean/ reports INVALID_TARGET_DIRECTORY (distinct from SYMLINK_REJECTED)
+    cfg_file_dir = _worker_cfg(tmp_path / "file_dir")
+    cfg_file_dir.clean_dir.rmdir()
+    cfg_file_dir.clean_dir.write_bytes(b"not-a-dir")
+    with pytest.raises(CleanupSecurityError) as exc_nd:
+        run_root_cleanup(cfg_file_dir, attachment_id=str(uuid.uuid4()), scope="clean")
+    assert exc_nd.value.reason_code == "INVALID_TARGET_DIRECTORY"

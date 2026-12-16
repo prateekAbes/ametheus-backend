@@ -430,8 +430,10 @@ def _verify_dir_stat_security(
     forbidden_mode_bits: int = 0,
     stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
 ) -> None:
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Target '{label}' is symlinked or not a directory.")
+    if stat.S_ISLNK(st.st_mode):
+        raise StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlinked directory '{label}'.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Target '{label}' is not a directory.")
     if expected_uid is not None and (os.name != "nt" or stat_uid_override_fn is not None):
         actual_uid = _stat_uid_value(st, stat_uid_override_fn)
         if actual_uid != int(expected_uid):
@@ -448,7 +450,33 @@ def _verify_dir_stat_security(
             )
 
 
-def _map_open_dir_error(exc: OSError, label: str, *, is_root: bool) -> StorageLayoutError:
+def _is_symlink_entry(
+    label: str,
+    *,
+    parent_dfd: Optional[int] = None,
+    parent_path: Optional[Path] = None,
+    segment: Optional[str] = None,
+) -> bool:
+    """Inspect whether an already-rejected path is a symlink without following it."""
+    try:
+        if parent_path is not None and segment is not None:
+            st = _stat_no_follow(parent_path, segment, dir_fd=parent_dfd)
+        else:
+            st = os.lstat(label)
+        return stat.S_ISLNK(st.st_mode)
+    except OSError:
+        return False
+
+
+def _map_open_dir_error(
+    exc: OSError,
+    label: str,
+    *,
+    is_root: bool,
+    parent_dfd: Optional[int] = None,
+    parent_path: Optional[Path] = None,
+    segment: Optional[str] = None,
+) -> StorageLayoutError:
     if exc.errno == errno.ENOENT:
         return StorageLayoutError(
             "STORAGE_ROOT_MISSING" if is_root else "STORAGE_DIR_MISSING",
@@ -457,6 +485,10 @@ def _map_open_dir_error(exc: OSError, label: str, *, is_root: bool) -> StorageLa
     if exc.errno == errno.ELOOP:
         return StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlinked directory: {label}")
     if exc.errno == errno.ENOTDIR:
+        # On Linux, O_DIRECTORY | O_NOFOLLOW returns ENOTDIR (not ELOOP) when the target is a symlink.
+        # Because os.open() has already failed closed without returning an FD, safely classify S_ISLNK.
+        if _is_symlink_entry(label, parent_dfd=parent_dfd, parent_path=parent_path, segment=segment):
+            return StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlinked directory: {label}")
         return StorageLayoutError("INVALID_TARGET_DIRECTORY", f"Path is not a real directory: {label}")
     if exc.errno in (errno.EACCES, errno.EPERM):
         return StorageLayoutError("DIRECTORY_PERMISSION_DENIED", f"Permission denied opening directory {label}: {exc}")
@@ -503,7 +535,9 @@ def open_verified_dir_ctx(
                 root_lstat = os.lstat(str(root_path))
             except OSError as exc:
                 raise _map_open_dir_error(exc, str(root_path), is_root=True) from exc
-            if stat.S_ISLNK(root_lstat.st_mode) or (int(root_lstat.st_dev), int(root_lstat.st_ino)) != (
+            if stat.S_ISLNK(root_lstat.st_mode):
+                raise StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlinked directory: {root_path}")
+            if (int(root_lstat.st_dev), int(root_lstat.st_ino)) != (
                 int(root_st.st_dev),
                 int(root_st.st_ino),
             ):
@@ -523,7 +557,14 @@ def open_verified_dir_ctx(
                     if exc.errno == errno.ENOENT and missing_last_segment_ok and idx == len(segments) - 1:
                         yield None, child_path
                         return
-                    raise _map_open_dir_error(exc, str(child_path), is_root=False) from exc
+                    raise _map_open_dir_error(
+                        exc,
+                        str(child_path),
+                        is_root=False,
+                        parent_dfd=cur_fd,
+                        parent_path=cur_path,
+                        segment=seg,
+                    ) from exc
 
                 opened_fds.append(child_fd)
                 child_st = os.fstat(child_fd)
@@ -539,7 +580,9 @@ def open_verified_dir_ctx(
 
                 # Confirm child link and ".." identity strictly through open descriptors (no Path.resolve())
                 link_st = _stat_no_follow(cur_path, seg, dir_fd=cur_fd)
-                if stat.S_ISLNK(link_st.st_mode) or (int(link_st.st_dev), int(link_st.st_ino)) != (
+                if stat.S_ISLNK(link_st.st_mode):
+                    raise StorageLayoutError("SYMLINK_REJECTED", f"Refusing symlinked directory: {child_path}")
+                if (int(link_st.st_dev), int(link_st.st_ino)) != (
                     int(child_st.st_dev),
                     int(child_st.st_ino),
                 ):

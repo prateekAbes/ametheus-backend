@@ -233,6 +233,14 @@ def _open_verified_staging_request_dir(
             if exc.errno == errno.ELOOP:
                 raise CleanupSecurityError("SYMLINK_REJECTED", f"Refusing symlinked staging directory {req_path}") from exc
             if exc.errno == errno.ENOTDIR:
+                try:
+                    st_fail = _stat_no_follow(staging_dir, clean_req_id, dir_fd=staging_dfd)
+                    if stat.S_ISLNK(st_fail.st_mode):
+                        raise CleanupSecurityError("SYMLINK_REJECTED", f"Refusing symlinked staging directory {req_path}") from exc
+                except CleanupSecurityError:
+                    raise
+                except OSError:
+                    pass
                 raise CleanupSecurityError("SPECIAL_FILE_REJECTED", f"Staging entry is not a directory: {req_path}") from exc
             raise CleanupSecurityError("STAGING_OPEN_FAILED", f"Cannot safely open staging dir {req_path}: {exc}") from exc
 
@@ -240,11 +248,15 @@ def _open_verified_staging_request_dir(
         def _posix_req_ctx():
             try:
                 req_st = os.fstat(req_dfd)
-                if stat.S_ISLNK(req_st.st_mode) or not stat.S_ISDIR(req_st.st_mode):
+                if stat.S_ISLNK(req_st.st_mode):
+                    raise CleanupSecurityError("SYMLINK_REJECTED", f"Refusing symlinked staging directory {req_path}")
+                if not stat.S_ISDIR(req_st.st_mode):
                     raise CleanupSecurityError("INVALID_TARGET_DIRECTORY", f"Staging entry is not a directory: {req_path}")
                 _check_ownership(req_st, expected_uid, f"tmp/staging/{clean_req_id}", stat_uid_override_fn=stat_uid_override_fn)
                 link_st = _stat_no_follow(staging_dir, clean_req_id, dir_fd=staging_dfd)
-                if stat.S_ISLNK(link_st.st_mode) or (int(link_st.st_dev), int(link_st.st_ino)) != (
+                if stat.S_ISLNK(link_st.st_mode):
+                    raise CleanupSecurityError("SYMLINK_REJECTED", f"Refusing symlinked staging directory {req_path}")
+                if (int(link_st.st_dev), int(link_st.st_ino)) != (
                     int(req_st.st_dev),
                     int(req_st.st_ino),
                 ):
