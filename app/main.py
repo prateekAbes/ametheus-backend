@@ -105,6 +105,10 @@ EXEMPT_PATHS = {
 
 @app.middleware("http")
 async def rate_limit_and_logging_middleware(request: Request, call_next):
+    # Explicitly pass through WebSocket scopes untouched before any HTTP inspection/rate limiting.
+    if request.scope.get("type") == "websocket":
+        return await call_next(request)
+
     path = request.url.path
 
     # Security check: Block probes for .git, .env, etc.
@@ -319,6 +323,12 @@ async def trigger_seed():
         return {"status": "success", "message": "MongoDB seeded successfully"}
     except Exception as e:
         return {"status": "error", "error": str(e), "trace": traceback.format_exc()}
+
+
+@app.websocket("/api/v1/ws/ticker")
+async def websocket_api_v1_ticker(websocket: WebSocket):
+    """Canonical WebSocket ticker endpoint (/api/v1/ws/ticker)."""
+    await handle_ticker_websocket(websocket)
 
 
 @app.websocket("/ws/ticker")

@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 import json
 from typing import Any, Dict, List
 
@@ -46,7 +47,10 @@ async def handle_ticker_websocket(
     try:
         await websocket.send_json({
             "type": "CONNECTION_ESTABLISHED",
-            "message": "Connected to AMETHEUS Live Match Engine Ticker",
+            "message": "Connected to AMETHEUS Live Tournament Engine Ticker",
+            "channel": "ticker",
+            "tournaments": [],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         })
         while True:
             try:
@@ -55,7 +59,10 @@ async def handle_ticker_websocket(
                     timeout=heartbeat_interval_seconds,
                 )
             except asyncio.TimeoutError:
-                await websocket.send_json({"type": "HEARTBEAT"})
+                await websocket.send_json({
+                    "type": "HEARTBEAT",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
                 continue
 
             cleaned = (data or "").strip()

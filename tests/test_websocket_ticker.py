@@ -29,6 +29,10 @@ def _collect_all_route_paths(routes, prefix: str = "") -> set[str]:
 
 
 def test_websocket_ticker_routes_registered_for_both_canonical_and_root_paths():
+    direct_ws_paths = {getattr(r, "path", None) for r in app.routes}
+    assert "/api/v1/ws/ticker" in direct_ws_paths
+    assert "/ws/ticker" in direct_ws_paths
+
     ws_paths = _collect_all_route_paths(app.router.routes)
     assert "/api/v1/ws/ticker" in ws_paths
     assert "/ws/ticker" in ws_paths
@@ -43,6 +47,9 @@ def test_websocket_ticker_handshake_ping_pong_and_clean_disconnect(ws_path):
         assert len(ws_manager.active_connections) == 1
         greeting = ws.receive_json()
         assert greeting["type"] == "CONNECTION_ESTABLISHED"
+        assert greeting["channel"] == "ticker"
+        assert isinstance(greeting["tournaments"], list)
+        assert isinstance(greeting["timestamp"], str) and greeting["timestamp"]
 
         ws.send_text("ping")
         assert ws.receive_text() == "pong"
@@ -51,6 +58,41 @@ def test_websocket_ticker_handshake_ping_pong_and_clean_disconnect(ws_path):
         assert ws.receive_json() == {"type": "pong"}
 
     assert ws_manager.active_connections == []
+
+
+def test_websocket_bypasses_http_rate_limiter_middleware_and_deps_and_nginx_configured():
+    from pathlib import Path
+    from app.core.rate_limit import classify_rate_limit, rate_limiter
+
+    # Saturate HTTP rate-limit bucket for testclient and verify WebSocket upgrade still passes untouched.
+    rate_limiter.reset()
+    policy = classify_rate_limit("GET", "/api/v1/games", api_prefix="/api/v1", is_authenticated=False)
+    for _ in range(policy.limit + 5):
+        rate_limiter.check(f"ip:testclient:{policy.category}", limit=policy.limit, window_seconds=policy.window_seconds)
+    assert not rate_limiter.check(
+        f"ip:testclient:{policy.category}", limit=policy.limit, window_seconds=policy.window_seconds
+    ).allowed
+
+    ws_manager.active_connections.clear()
+    client = TestClient(app)
+    with client.websocket_connect("/api/v1/ws/ticker", headers={"origin": "https://www.ametheus.games"}) as ws:
+        payload = ws.receive_json()
+        assert payload["type"] == "CONNECTION_ESTABLISHED"
+    assert ws_manager.active_connections == []
+    rate_limiter.reset()
+
+    backend_root = Path(__file__).resolve().parents[1]
+    reqs = (backend_root / "requirements.txt").read_text(encoding="utf-8")
+    pyproj = (backend_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert "websockets" in reqs
+    assert "websockets" in pyproj
+
+    nginx_ws = (backend_root / "deploy" / "nginx" / "ametheus-ws.conf").read_text(encoding="utf-8")
+    assert "location /api/v1/ws/" in nginx_ws
+    assert "proxy_http_version 1.1;" in nginx_ws
+    assert "proxy_set_header Upgrade $http_upgrade;" in nginx_ws
+    assert 'proxy_set_header Connection "upgrade";' in nginx_ws
+    assert "proxy_read_timeout 86400s;" in nginx_ws
 
 
 @pytest.mark.asyncio
