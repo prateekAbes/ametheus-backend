@@ -2402,6 +2402,12 @@ async def handle_socket_client(
     try:
         writer.write((json.dumps(response_payload) + "\n").encode("utf-8"))
         await writer.drain()
+    except (ConnectionResetError, BrokenPipeError):
+        logger.info(
+            "Scanner client disconnected before response delivery completed (request_id=%s, attachment_id=%s)",
+            request_id or "unknown",
+            attachment_id or "unknown",
+        )
     finally:
         writer.close()
         with contextlib.suppress(Exception):

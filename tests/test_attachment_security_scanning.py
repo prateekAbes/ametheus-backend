@@ -1273,3 +1273,171 @@ async def test_linux_real_af_unix_socket_end_to_end_and_symlink_enforcement(mock
         server_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await server_task
+
+
+class _MockResponseWriter:
+    def __init__(self, *, fail_at: str, exc_cls: type[BaseException]):
+        self.fail_at = fail_at
+        self.exc_cls = exc_cls
+        self.closed = False
+        self.waited_closed = False
+
+    def write(self, _data: bytes) -> None:
+        if self.fail_at == "write":
+            raise self.exc_cls("simulated socket write failure")
+
+    async def drain(self) -> None:
+        if self.fail_at == "drain":
+            raise self.exc_cls("simulated socket drain failure")
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.waited_closed = True
+
+
+def _prepare_quarantined_request(cfg: WorkerConfig, payload_bytes: bytes) -> tuple[str, asyncio.StreamReader]:
+    att_id = str(uuid.uuid4())
+    req_id = str(uuid.uuid4())
+    (cfg.quarantine_dir / att_id).write_bytes(payload_bytes)
+    req_line = (
+        json.dumps(
+            {
+                "protocol_version": 1,
+                "request_id": req_id,
+                "attachment_id": att_id,
+                "expected_sha256": hashlib.sha256(payload_bytes).hexdigest(),
+                "expected_size_bytes": len(payload_bytes),
+            }
+        )
+        + "\n"
+    ).encode("utf-8")
+    reader = asyncio.StreamReader()
+    reader.feed_data(req_line)
+    reader.feed_eof()
+    return att_id, reader
+
+
+@pytest.mark.parametrize(
+    "exc_cls,fail_at",
+    [
+        (ConnectionResetError, "drain"),
+        (BrokenPipeError, "drain"),
+        (BrokenPipeError, "write"),
+        (ConnectionResetError, "write"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_socket_handler_treats_client_disconnect_on_response_as_benign(
+    tmp_path, caplog, exc_cls, fail_at
+):
+    cfg = _worker_cfg(tmp_path)
+    att_id, reader = _prepare_quarantined_request(
+        cfg, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRdisconnect"
+    )
+    writer = _MockResponseWriter(fail_at=fail_at, exc_cls=exc_cls)
+
+    async def _clean_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        return ContainerRunResult(exit_code=0, stdout="", stderr="")
+
+    with caplog.at_level("INFO", logger=worker_mod.logger.name):
+        await handle_socket_client(reader, writer, config=cfg, scan_runner=_clean_runner)
+
+    assert writer.closed is True
+    assert writer.waited_closed is True
+    assert (cfg.clean_dir / att_id).exists()
+    assert not (cfg.quarantine_dir / att_id).exists()
+    assert any(
+        r.levelname == "INFO" and "disconnected before response delivery completed" in r.getMessage()
+        for r in caplog.records
+    )
+    assert not any(r.levelno >= 40 for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_socket_handler_propagates_unexpected_write_errors_and_preserves_cleanup(tmp_path):
+    cfg = _worker_cfg(tmp_path)
+    _att_id, reader = _prepare_quarantined_request(
+        cfg, b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRunexpected"
+    )
+    writer = _MockResponseWriter(fail_at="drain", exc_cls=RuntimeError)
+
+    async def _clean_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        return ContainerRunResult(exit_code=0, stdout="", stderr="")
+
+    with pytest.raises(RuntimeError, match="simulated socket drain failure"):
+        await handle_socket_client(reader, writer, config=cfg, scan_runner=_clean_runner)
+
+    assert writer.closed is True
+    assert writer.waited_closed is True
+
+
+@pytest.mark.asyncio
+async def test_socket_server_recovers_cleanly_after_real_client_early_disconnect(tmp_path):
+    cfg = _worker_cfg(tmp_path)
+    first_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRearlyclose"
+    second_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfollowupscan"
+    first_id = str(uuid.uuid4())
+    second_id = str(uuid.uuid4())
+    (cfg.quarantine_dir / first_id).write_bytes(first_bytes)
+    (cfg.quarantine_dir / second_id).write_bytes(second_bytes)
+
+    handler_errors: list[BaseException] = []
+    handler_done = asyncio.Event()
+    scan_started = asyncio.Event()
+    allow_scan_finish = asyncio.Event()
+
+    async def _controlled_runner(_c, *, payload_host_path: Path, request_id: str) -> ContainerRunResult:
+        if payload_host_path.read_bytes() == first_bytes:
+            scan_started.set()
+            await allow_scan_finish.wait()
+        return ContainerRunResult(exit_code=0, stdout="", stderr="")
+
+    async def _wrapped_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await handle_socket_client(reader, writer, config=cfg, scan_runner=_controlled_runner)
+        except BaseException as exc:  # pragma: no cover - regression guard
+            handler_errors.append(exc)
+            raise
+        finally:
+            handler_done.set()
+
+    server, conn_factory = await _start_socket_server(_wrapped_handler)
+    try:
+        # Client 1 sends a request and disconnects before response delivery
+        _r1, w1 = await conn_factory(str(cfg.socket_path))
+        req1 = {
+            "protocol_version": 1,
+            "request_id": str(uuid.uuid4()),
+            "attachment_id": first_id,
+            "expected_sha256": hashlib.sha256(first_bytes).hexdigest(),
+            "expected_size_bytes": len(first_bytes),
+        }
+        w1.write((json.dumps(req1) + "\n").encode("utf-8"))
+        await w1.drain()
+        await asyncio.wait_for(scan_started.wait(), timeout=5.0)
+        w1.transport.abort()
+
+        allow_scan_finish.set()
+        await asyncio.wait_for(handler_done.wait(), timeout=5.0)
+        assert handler_errors == []
+
+        # Client 2 connects after the disconnect and receives its scan response normally
+        handler_done.clear()
+        client = UnixSocketScannerClient(
+            socket_path=str(cfg.socket_path),
+            connection_factory=conn_factory,
+        )
+        verdict = await client.scan_attachment(
+            attachment_id=second_id,
+            expected_sha256=hashlib.sha256(second_bytes).hexdigest(),
+            expected_size_bytes=len(second_bytes),
+        )
+        await asyncio.wait_for(handler_done.wait(), timeout=5.0)
+        assert handler_errors == []
+        assert verdict.verdict == "clean"
+        assert (cfg.clean_dir / second_id).exists()
+    finally:
+        server.close()
+        await server.wait_closed()
