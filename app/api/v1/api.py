@@ -1,4 +1,5 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, WebSocket
+from app.core.ws import handle_ticker_websocket
 from app.api.v1.endpoints import (
     games,
     teams,
@@ -54,3 +55,9 @@ api_router.include_router(tournaments.router, prefix="/tournaments", tags=["Tour
 api_router.include_router(support.router, prefix="/support", tags=["Support & Tickets"])
 api_router.include_router(regulations.router, prefix="/regulations", tags=["Tournament Regulations & Discipline"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["Inbound Webhooks"])
+
+
+@api_router.websocket("/ws/ticker")
+async def api_v1_websocket_match_ticker(websocket: WebSocket):
+    """Canonical API-prefixed WebSocket ticker endpoint (/api/v1/ws/ticker)."""
+    await handle_ticker_websocket(websocket)

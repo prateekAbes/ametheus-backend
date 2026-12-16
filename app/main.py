@@ -4,13 +4,13 @@ import time
 import traceback
 from collections import defaultdict
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.database import get_database, init_db_indexes
-from app.core.ws import ws_manager
+from app.core.ws import handle_ticker_websocket
 from app.api.v1.api import api_router
 
 
@@ -301,24 +301,6 @@ async def trigger_seed():
 
 
 @app.websocket("/ws/ticker")
-@app.websocket(f"{settings.API_V1_STR}/ws/ticker")
 async def websocket_match_ticker(websocket: WebSocket):
-    """
-    Real-time live match ticker WebSocket broadcast.
-    Available on both /ws/ticker and /api/v1/ws/ticker.
-    """
-    await ws_manager.connect(websocket)
-    try:
-        # Initial handshake message
-        await websocket.send_json({
-            "type": "CONNECTION_ESTABLISHED",
-            "message": "Connected to AMETHEUS Live Match Engine Ticker",
-        })
-        while True:
-            data = await websocket.receive_text()
-            if data == "ping":
-                await websocket.send_text("pong")
-    except WebSocketDisconnect:
-        ws_manager.disconnect(websocket)
-    except Exception:
-        ws_manager.disconnect(websocket)
+    """Root-level WebSocket ticker alias (/ws/ticker); canonical route is /api/v1/ws/ticker."""
+    await handle_ticker_websocket(websocket)
