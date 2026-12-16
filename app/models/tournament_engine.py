@@ -159,6 +159,7 @@ class TournamentFormatConfig(BaseModel):
     points_table: Dict[str, float] = Field(default_factory=lambda: dict(DEFAULT_BR_POINTS_TABLE))
     points_per_kill: float = 1.0
     points_per_zone: float = 0.0
+    custom_scoring_rules: List[Dict[str, Any]] = Field(default_factory=list)
     quick_bonus_presets: List[float] = Field(default_factory=lambda: [1.0, 2.0, 4.0, 5.0, 10.0])
     winner_rating_delta: int = 10
     mvp_rating_delta: int = 5

@@ -1,6 +1,7 @@
 import asyncio
 import math
 import random
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -341,6 +342,36 @@ def validate_format_config(
                 detail="Elimination best_of must be strictly 1 or 3.",
             )
         third_place = bool(cfg.get("third_place_match", False))
+        raw_custom = cfg.get("custom_scoring_rules")
+        custom_scoring_rules: List[Dict[str, Any]] = []
+        if isinstance(raw_custom, list):
+            seen_ids: set = set()
+            for idx_cr, item in enumerate(raw_custom, start=1):
+                if not isinstance(item, dict):
+                    continue
+                lbl = str(item.get("label") or item.get("name") or "").strip()[:80]
+                if not lbl:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Each custom scoring rule requires a non-empty label.",
+                    )
+                try:
+                    pts_val = float(item.get("points") if item.get("points") is not None else 0)
+                except (TypeError, ValueError):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=f"Custom rule '{lbl}' points must be numeric.",
+                    )
+                rid_raw = str(item.get("id") or "").strip() or f"rule_{idx_cr}_{lbl.lower().replace(' ', '_')[:24]}"
+                while rid_raw in seen_ids:
+                    rid_raw = f"{rid_raw}_{idx_cr}"
+                seen_ids.add(rid_raw)
+                custom_scoring_rules.append({
+                    "id": rid_raw,
+                    "label": lbl,
+                    "points": int(pts_val) if pts_val == int(pts_val) else round(pts_val, 2),
+                })
+
         return {
             "seeding_mode": seeding_mode,
             "best_of": best_of,
@@ -348,6 +379,7 @@ def validate_format_config(
             "winner_rating_delta": winner_rating_delta,
             "mvp_rating_delta": mvp_rating_delta,
             "most_kills_rating_delta": most_kills_rating_delta,
+            "custom_scoring_rules": custom_scoring_rules,
         }
 
     # battle_royale validation
@@ -523,6 +555,44 @@ def validate_format_config(
                 detail="stage_cutoffs values must be >= 1.",
             )
 
+    raw_custom = cfg.get("custom_scoring_rules")
+    custom_scoring_rules: List[Dict[str, Any]] = []
+    if raw_custom is not None:
+        if not isinstance(raw_custom, list):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="custom_scoring_rules must be a list of rule objects.",
+            )
+        seen_ids = set()
+        for idx_cr, item in enumerate(raw_custom, start=1):
+            if not isinstance(item, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Each entry in custom_scoring_rules must be an object.",
+                )
+            lbl = str(item.get("label") or item.get("name") or "").strip()[:80]
+            if not lbl:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Each custom scoring rule requires a non-empty label.",
+                )
+            try:
+                pts_val = float(item.get("points") if item.get("points") is not None else 0)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Custom rule '{lbl}' points must be a valid number.",
+                )
+            rid_raw = str(item.get("id") or "").strip() or f"rule_{idx_cr}_{lbl.lower().replace(' ', '_')[:24]}"
+            while rid_raw in seen_ids:
+                rid_raw = f"{rid_raw}_{idx_cr}"
+            seen_ids.add(rid_raw)
+            custom_scoring_rules.append({
+                "id": rid_raw,
+                "label": lbl,
+                "points": int(pts_val) if pts_val == int(pts_val) else round(pts_val, 2),
+            })
+
     return {
         "lobby_capacity": lobby_capacity,
         "matches_per_round": matches_per_round,
@@ -531,6 +601,7 @@ def validate_format_config(
         "placement_points_table": points_table,
         "points_per_kill": points_per_kill,
         "points_per_zone": points_per_zone,
+        "custom_scoring_rules": custom_scoring_rules,
         "quick_bonus_presets": quick_bonus_presets,
         "winner_rating_delta": winner_rating_delta,
         "mvp_rating_delta": mvp_rating_delta,
@@ -625,7 +696,15 @@ def _canonical_participant_key(participant_or_dict: Dict[str, Any]) -> str:
 
 
 def default_br_lobby_capacity(tourn_doc: Dict[str, Any], *, is_solo: bool) -> int:
-    """Return sensible editable default BR lobby capacity from game discipline or parent cap."""
+    """Return configured BR lobby capacity if explicitly stored, otherwise a sensible discipline default."""
+    cfg = tourn_doc.get("format_config") or {}
+    explicit_cfg_cap = cfg.get("lobby_capacity")
+    if explicit_cfg_cap is not None and int(explicit_cfg_cap) >= 2:
+        return int(explicit_cfg_cap)
+    explicit_top_cap = tourn_doc.get("lobby_capacity")
+    if explicit_top_cap is not None and int(explicit_top_cap) >= 2:
+        return int(explicit_top_cap)
+
     game_str = str(
         tourn_doc.get("game")
         or tourn_doc.get("game_name")
@@ -691,6 +770,21 @@ def _extract_br_scoring_params(tourn_doc: Dict[str, Any]) -> Tuple[float, float,
     return ppk, ppz, dict(pt_table)
 
 
+def _extract_custom_scoring_rules(tourn_doc: Dict[str, Any]) -> List[Dict[str, Any]]:
+    cfg = tourn_doc.get("format_config") or {}
+    raw = cfg.get("custom_scoring_rules") or []
+    out: List[Dict[str, Any]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and item.get("id") and item.get("label"):
+                out.append({
+                    "id": str(item["id"]),
+                    "label": str(item["label"]),
+                    "points": float(item.get("points") or 0),
+                })
+    return out
+
+
 def _compute_round_top_fragger(standings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Detect the highest-kill individual player across a Battle Royale round's standings."""
     best: Optional[Dict[str, Any]] = None
@@ -739,9 +833,11 @@ def _compute_sorted_br_standings(
     points_per_kill: float = 1.0,
     points_per_zone: float = 0.0,
     points_table: Optional[Dict[str, Any]] = None,
+    custom_rules: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Normalize and deterministically sort Battle Royale round standings."""
     pt_map = {str(k): float(v) for k, v in (points_table or {}).items()}
+    rule_pts_map = {str(r["id"]): float(r.get("points") or 0) for r in (custom_rules or []) if isinstance(r, dict) and r.get("id")}
     normalized: List[Dict[str, Any]] = []
     for idx, entry in enumerate(entries, start=1):
         p_key = str(
@@ -769,6 +865,20 @@ def _compute_sorted_br_standings(
         zones_survived = max(0, int(entry.get("zones_survived") or 0))
         zone_pts = round(zones_survived * points_per_zone, 4)
         bonus_pts = float(entry.get("bonus_points") or 0.0)
+
+        raw_cc = entry.get("custom_counts")
+        custom_counts: Dict[str, int] = {}
+        if isinstance(raw_cc, dict):
+            for rk, rv in raw_cc.items():
+                custom_counts[str(rk)] = max(0, int(rv or 0))
+        if rule_pts_map:
+            custom_pts = round(
+                sum(custom_counts.get(rk, 0) * rpts for rk, rpts in rule_pts_map.items()),
+                4,
+            )
+        else:
+            custom_pts = float(entry.get("custom_points") or 0.0)
+
         is_alive = bool(entry.get("is_alive", not bool(entry.get("is_eliminated", False))))
 
         raw_place = entry.get("placement")
@@ -793,7 +903,7 @@ def _compute_sorted_br_standings(
         if raw_total is not None and entry.get("auto_compute_total") is not True:
             total_pts = float(raw_total)
         else:
-            total_pts = round(kills * points_per_kill + zone_pts + placement_pts + bonus_pts, 4)
+            total_pts = round(kills * points_per_kill + zone_pts + placement_pts + bonus_pts + custom_pts, 4)
 
         raw_rank = entry.get("rank")
         explicit_rank = int(raw_rank) if raw_rank is not None and str(raw_rank).strip() != "" and int(raw_rank) > 0 else None
@@ -811,6 +921,8 @@ def _compute_sorted_br_standings(
             "kills": int(kills) if kills == int(kills) else round(kills, 2),
             "zones_survived": zones_survived,
             "zone_points": int(zone_pts) if zone_pts == int(zone_pts) else round(zone_pts, 2),
+            "custom_counts": custom_counts,
+            "custom_points": int(custom_pts) if custom_pts == int(custom_pts) else round(custom_pts, 2),
             "placement_points": int(placement_pts) if placement_pts == int(placement_pts) else round(placement_pts, 2),
             "bonus_points": int(bonus_pts) if bonus_pts == int(bonus_pts) else round(bonus_pts, 2),
             "total_points": int(total_pts) if total_pts == int(total_pts) else round(total_pts, 2),
@@ -825,6 +937,7 @@ def _compute_sorted_br_standings(
         or r["kills"] != 0
         or r["placement_points"] != 0
         or r["zones_survived"] != 0
+        or r["custom_points"] != 0
         or r["bonus_points"] != 0
         or r["placement"] is not None
         for r in normalized
@@ -1771,11 +1884,22 @@ async def get_tournament_leaderboards(
     standings = _aggregate_br_standings(part_docs, tiebreakers)
     if not approved_matches:
         # Support format-driven Battle Royale Rounds stored directly on db.rounds (zero sub-matches)
+        ppk_lb, ppz_lb, pt_lb = _extract_br_scoring_params(tourn_doc)
+        c_rules_lb = _extract_custom_scoring_rules(tourn_doc)
         round_rows: List[Dict[str, Any]] = []
         if clean_scope == "round":
             r_doc = await db.rounds.find_one({"tournament_id": tid, "round_id": round_id})
             raw_st = (r_doc.get("standings") or []) if r_doc else []
-            for idx_s, item in enumerate(_compute_sorted_br_standings(raw_st), start=1):
+            for idx_s, item in enumerate(
+                _compute_sorted_br_standings(
+                    raw_st,
+                    points_per_kill=ppk_lb,
+                    points_per_zone=ppz_lb,
+                    points_table=pt_lb,
+                    custom_rules=c_rules_lb,
+                ),
+                start=1,
+            ):
                 round_rows.append({
                     "rank": int(item.get("rank") or idx_s),
                     "participant_id": item.get("participant_key"),
@@ -1789,7 +1913,8 @@ async def get_tournament_leaderboards(
                     "total_eliminations": item.get("kills", 0),
                     "total_placement_points": item.get("placement_points", 0),
                     "total_kill_points": item.get("kills", 0),
-                    "total_bonus_points": 0,
+                    "total_custom_points": item.get("custom_points", 0),
+                    "total_bonus_points": item.get("bonus_points", 0),
                     "total_points": item.get("total_points", 0),
                     "is_eliminated": False,
                     "qualification_status": "qualified" if item.get("qualified") else "active",
@@ -1798,7 +1923,16 @@ async def get_tournament_leaderboards(
             r_docs = await db.rounds.find({"tournament_id": tid}).sort("round_number", -1).to_list(length=50)
             target_r = next((r for r in r_docs if r.get("standings")), None)
             if target_r:
-                for idx_s, item in enumerate(_compute_sorted_br_standings(target_r.get("standings") or []), start=1):
+                for idx_s, item in enumerate(
+                    _compute_sorted_br_standings(
+                        target_r.get("standings") or [],
+                        points_per_kill=ppk_lb,
+                        points_per_zone=ppz_lb,
+                        points_table=pt_lb,
+                        custom_rules=c_rules_lb,
+                    ),
+                    start=1,
+                ):
                     round_rows.append({
                         "rank": int(item.get("rank") or idx_s),
                         "participant_id": item.get("participant_key"),
@@ -1812,7 +1946,8 @@ async def get_tournament_leaderboards(
                         "total_eliminations": item.get("kills", 0),
                         "total_placement_points": item.get("placement_points", 0),
                         "total_kill_points": item.get("kills", 0),
-                        "total_bonus_points": 0,
+                        "total_custom_points": item.get("custom_points", 0),
+                        "total_bonus_points": item.get("bonus_points", 0),
                         "total_points": item.get("total_points", 0),
                         "is_eliminated": False,
                         "qualification_status": "qualified" if item.get("qualified") else "active",
@@ -3358,6 +3493,7 @@ async def get_public_structure(
     eligible = await load_eligible_participants(db, tourn_doc)
     eligible_by_key = {p["participant_key"]: p for p in eligible}
     ppk, ppz, pt_table = _extract_br_scoring_params(tourn_doc)
+    custom_rules = _extract_custom_scoring_rules(tourn_doc)
 
     # Collect every user ID referenced so ratings resolve in a single DB query
     all_uids: List[str] = []
@@ -3470,6 +3606,7 @@ async def get_public_structure(
                     points_per_kill=ppk,
                     points_per_zone=ppz,
                     points_table=pt_table,
+                    custom_rules=custom_rules,
                 )
                 for row in sorted_rows:
                     row["rating"] = _avg_rating_for_entry(
@@ -3525,6 +3662,7 @@ async def get_public_structure(
             "live_tournament_scheduled": bool(tourn_doc.get("live_tournament_scheduled", False)),
             "is_solo": is_solo_doc,
             "default_lobby_capacity": default_br_lobby_capacity(tourn_doc, is_solo=is_solo_doc),
+            "lobby_capacity": default_br_lobby_capacity(tourn_doc, is_solo=is_solo_doc),
             "registered_teams_count": len(eligible),
             "slug": tourn_doc.get("slug", tid),
             "name": tourn_doc.get("name") or tourn_doc.get("title"),
@@ -3534,6 +3672,7 @@ async def get_public_structure(
             "format": fmt,
             "status": t_status,
             "display_status": live_status_display_label(t_status),
+            "is_live": t_status == "live",
             "registration_capacity": int(tourn_doc.get("registration_capacity") or tourn_doc.get("max_teams") or 16),
             "team_size": int(tourn_doc.get("team_size") or tourn_doc.get("max_team_size") or 1),
             "registration_deadline": _serialize_dt(tourn_doc.get("registration_deadline")),
@@ -3542,10 +3681,20 @@ async def get_public_structure(
             "prize_distribution": tourn_doc.get("prize_distribution") or [],
             "rules": tourn_doc.get("rules") or [],
             "schedule": tourn_doc.get("schedule") or [],
-            "format_config": tourn_doc.get("format_config") or {},
+            "format_config": {
+                **(tourn_doc.get("format_config") or {}),
+                "custom_scoring_rules": custom_rules,
+                **(
+                    {"lobby_capacity": default_br_lobby_capacity(tourn_doc, is_solo=is_solo_doc)}
+                    if fmt == "battle_royale"
+                    else {}
+                ),
+            },
             "broadcast": broadcast,
             "champion": _clean_doc(tourn_doc.get("champion")),
             "final_results": _clean_doc(tourn_doc.get("final_results")) or [],
+            "final_winners": _clean_doc(tourn_doc.get("final_winners")) or [],
+            "tournament_awards": _clean_doc(tourn_doc.get("tournament_awards")) or [],
             "featured_match": featured_match,
         },
         "stages": [_clean_doc(s) for s in stages],
@@ -3638,6 +3787,7 @@ async def create_format_round(
         initial_standings: List[Dict[str, Any]] = []
         if fmt == "battle_royale":
             ppk, ppz, pt_table = _extract_br_scoring_params(tourn_doc)
+            custom_rules = _extract_custom_scoring_rules(tourn_doc)
             initial_standings = _compute_sorted_br_standings(
                 [
                     {
@@ -3654,6 +3804,8 @@ async def create_format_round(
                         "kills": 0,
                         "zones_survived": 0,
                         "zone_points": 0,
+                        "custom_counts": {},
+                        "custom_points": 0,
                         "placement_points": 0,
                         "bonus_points": 0,
                         "total_points": 0,
@@ -3664,6 +3816,7 @@ async def create_format_round(
                 points_per_kill=ppk,
                 points_per_zone=ppz,
                 points_table=pt_table,
+                custom_rules=custom_rules,
             )
 
         now_dt = get_utc_now()
@@ -3720,6 +3873,7 @@ async def update_format_round(
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
     fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
     ppk, ppz, pt_table = _extract_br_scoring_params(tourn_doc)
+    custom_rules = _extract_custom_scoring_rules(tourn_doc)
 
     async with _get_lock(tid):
         r_doc = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": round_id}, {"round_id": round_id}]})
@@ -3778,6 +3932,8 @@ async def update_format_round(
                             "kills": 0,
                             "zones_survived": 0,
                             "zone_points": 0,
+                            "custom_counts": {},
+                            "custom_points": 0,
                             "placement_points": 0,
                             "bonus_points": 0,
                             "total_points": 0,
@@ -3788,6 +3944,7 @@ async def update_format_round(
                     points_per_kill=ppk,
                     points_per_zone=ppz,
                     points_table=pt_table,
+                    custom_rules=custom_rules,
                 )
 
         if standings is not None:
@@ -3812,6 +3969,7 @@ async def update_format_round(
                 points_per_kill=ppk,
                 points_per_zone=ppz,
                 points_table=pt_table,
+                custom_rules=custom_rules,
             )
             updates["standings"] = sorted_st
             # Sync participants list cleanly from standings entries
@@ -3915,11 +4073,13 @@ async def advance_round_competitors(
 
         if fmt == "battle_royale":
             ppk, ppz, pt_table = _extract_br_scoring_params(tourn_doc)
+            custom_rules = _extract_custom_scoring_rules(tourn_doc)
             sorted_rows = _compute_sorted_br_standings(
                 src_round.get("standings") or [],
                 points_per_kill=ppk,
                 points_per_zone=ppz,
                 points_table=pt_table,
+                custom_rules=custom_rules,
             )
             if not sorted_rows:
                 raise HTTPException(status_code=400, detail="Source Battle Royale round has no standings entries to advance.")
@@ -3962,6 +4122,8 @@ async def advance_round_competitors(
                         "kills": 0,
                         "zones_survived": 0,
                         "zone_points": 0,
+                        "custom_counts": {},
+                        "custom_points": 0,
                         "placement_points": 0,
                         "bonus_points": 0,
                         "total_points": 0,
@@ -3972,6 +4134,7 @@ async def advance_round_competitors(
                 points_per_kill=ppk,
                 points_per_zone=ppz,
                 points_table=pt_table,
+                custom_rules=custom_rules,
             )
 
             if target_round_id:
@@ -4710,6 +4873,82 @@ async def transition_live_tournament_status(
         {"_id": tourn_doc["_id"]},
         {"$set": {"engine_status": target_eng, "status": target_legacy, "updated_at": now_dt}},
     )
+
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    if target_eng == "live":
+        rounds = await db.rounds.find({"tournament_id": tid}).sort("round_number", 1).to_list(length=200)
+        active_round = next(
+            (r for r in rounds if str(r.get("status") or "").strip().lower() == "live"),
+            None,
+        )
+        if active_round is None and rounds:
+            candidate_round = next(
+                (r for r in rounds if str(r.get("status") or "").strip().lower() not in {"completed", "cancelled"}),
+                None,
+            )
+            if candidate_round is not None:
+                await db.rounds.update_one(
+                    {"_id": candidate_round["_id"]},
+                    {"$set": {"status": "Live", "updated_at": now_dt}},
+                )
+                canon_rid = str(candidate_round.get("round_id") or candidate_round["_id"])
+                active_round = {**candidate_round, "status": "Live"}
+                await emit_tournament_event(
+                    "ROUND_UPDATED",
+                    tid,
+                    round_id=canon_rid,
+                    payload={"round_id": canon_rid, "status": "Live"},
+                )
+
+        if fmt == "elimination":
+            all_matches = await db.matches.find({"tournament_id": tid}).sort("match_number", 1).to_list(length=1000)
+            has_live_match = any(
+                not m.get("is_bye") and str(m.get("status") or "").strip().lower() == "live"
+                for m in all_matches
+            )
+            if not has_live_match and all_matches:
+                active_rid = str(active_round.get("round_id") or active_round.get("_id") or "") if active_round else ""
+                candidate_match = next(
+                    (
+                        m
+                        for m in all_matches
+                        if not m.get("is_bye")
+                        and (not active_rid or str(m.get("round_id") or "") == active_rid)
+                        and str(m.get("status") or "").strip().lower() not in {"completed", "approved", "cancelled"}
+                    ),
+                    None,
+                )
+                if candidate_match is None:
+                    candidate_match = next(
+                        (
+                            m
+                            for m in all_matches
+                            if not m.get("is_bye")
+                            and str(m.get("status") or "").strip().lower() not in {"completed", "approved", "cancelled"}
+                        ),
+                        None,
+                    )
+                if candidate_match is not None:
+                    await db.matches.update_one(
+                        {"_id": candidate_match["_id"]},
+                        {
+                            "$set": {
+                                "status": MATCH_STATUS_LIVE,
+                                "started_at": candidate_match.get("started_at") or now_dt,
+                                "updated_at": now_dt,
+                            }
+                        },
+                    )
+                    canon_mid = str(candidate_match.get("match_id") or candidate_match["_id"])
+                    canon_m_rid = str(candidate_match.get("round_id") or "")
+                    await emit_tournament_event(
+                        "MATCH_UPDATED",
+                        tid,
+                        round_id=canon_m_rid or None,
+                        match_id=canon_mid,
+                        payload={"match_id": canon_mid, "status": MATCH_STATUS_LIVE},
+                    )
+
     await write_audit_log(
         db,
         tournament_id=tid,
@@ -4722,13 +4961,14 @@ async def transition_live_tournament_status(
     await emit_tournament_event(
         "TOURNAMENT_STATUS_UPDATED",
         tid,
-        payload={"status": target_eng, "display_status": display_status},
+        payload={"status": target_eng, "display_status": display_status, "is_live": target_eng == "live"},
     )
     updated = await db.tournaments.find_one({"_id": tourn_doc["_id"]}) or tourn_doc
     cleaned = _clean_doc(updated) or {}
     cleaned["tournament_id"] = tid
     cleaned["status"] = target_eng
     cleaned["display_status"] = display_status
+    cleaned["is_live"] = target_eng == "live"
     return cleaned
 
 
@@ -4826,9 +5066,12 @@ async def update_tournament_scoring_rules(
             team_size=int(fresh_doc.get("team_size") or fresh_doc.get("max_team_size") or 1),
         )
         now_dt = get_utc_now()
+        t_updates: Dict[str, Any] = {"format_config": validated, "updated_at": now_dt}
+        if fmt == "battle_royale" and validated.get("lobby_capacity") is not None:
+            t_updates["lobby_capacity"] = int(validated["lobby_capacity"])
         await db.tournaments.update_one(
             {"_id": tourn_doc["_id"]},
-            {"$set": {"format_config": validated, "updated_at": now_dt}},
+            {"$set": t_updates},
         )
 
         # Recalculate non-completed Battle Royale rounds using updated scoring weights
@@ -4836,6 +5079,7 @@ async def update_tournament_scoring_rules(
             ppk = float(validated["points_per_kill"])
             ppz = float(validated["points_per_zone"])
             pt_table = dict(validated["points_table"])
+            custom_rules_val = list(validated.get("custom_scoring_rules") or [])
             rounds = await db.rounds.find({"tournament_id": tid}).to_list(length=200)
             for r in rounds:
                 if str(r.get("status") or "") in {"Completed", "Cancelled"}:
@@ -4856,6 +5100,7 @@ async def update_tournament_scoring_rules(
                     points_per_kill=ppk,
                     points_per_zone=ppz,
                     points_table=pt_table,
+                    custom_rules=custom_rules_val,
                 )
                 await db.rounds.update_one(
                     {"_id": r["_id"]},
@@ -4911,6 +5156,7 @@ async def apply_br_round_bulk_action(
     delta: Optional[float] = None,
     player_user_id: Optional[str] = None,
     placement: Optional[int] = None,
+    rule_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """High-speed solo-admin bulk & player-level scoring action for Battle Royale rounds."""
     tourn_doc = await find_tournament_doc(db, tournament_id)
@@ -4926,6 +5172,7 @@ async def apply_br_round_bulk_action(
     valid_actions = {
         "increment_zone",
         "increment_kill",
+        "increment_custom_rule",
         "add_bonus",
         "set_eliminated",
         "set_alive",
@@ -4939,6 +5186,7 @@ async def apply_br_round_bulk_action(
         )
 
     ppk, ppz, pt_table = _extract_br_scoring_params(tourn_doc)
+    custom_rules = _extract_custom_scoring_rules(tourn_doc)
 
     async with _get_lock(tid):
         r_doc = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": round_id}, {"round_id": round_id}]})
@@ -4957,6 +5205,7 @@ async def apply_br_round_bulk_action(
             points_per_kill=ppk,
             points_per_zone=ppz,
             points_table=pt_table,
+            custom_rules=custom_rules,
         )
         rows_by_key = {str(row["participant_key"]): row for row in rows}
 
@@ -4989,6 +5238,22 @@ async def apply_br_round_bulk_action(
                 if len(members) == 1:
                     members[0] = {**members[0], "kills": max(0, int(members[0].get("kills") or 0) + step)}
                     row["roster_members"] = members
+                row["auto_compute_total"] = True
+
+        elif clean_action == "increment_custom_rule":
+            clean_rid = str(rule_id or "").strip()
+            valid_rule_ids = {str(r["id"]) for r in custom_rules}
+            if not clean_rid or clean_rid not in valid_rule_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="rule_id must match a configured custom scoring rule on this tournament.",
+                )
+            step = int(delta if delta is not None else 1)
+            for k in target_keys:
+                row = rows_by_key[k]
+                cc = dict(row.get("custom_counts") or {})
+                cc[clean_rid] = max(0, int(cc.get(clean_rid) or 0) + step)
+                row["custom_counts"] = cc
                 row["auto_compute_total"] = True
 
         elif clean_action == "add_bonus":
@@ -5088,6 +5353,7 @@ async def apply_br_round_bulk_action(
             points_per_kill=ppk,
             points_per_zone=ppz,
             points_table=pt_table,
+            custom_rules=custom_rules,
         )
         now_dt = get_utc_now()
         await db.rounds.update_one(
@@ -5337,4 +5603,235 @@ async def award_website_leaderboard_ratings(
             "round_id": resolved_round_id,
             "match_id": resolved_match_id,
             "awards": created_awards,
+        }
+
+
+async def finalize_live_tournament_awards(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    *,
+    admin_user: User,
+    final_winners: Optional[List[Dict[str, Any]]] = None,
+    awards: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Finalize winner(s) and manual tournament-wide title/leaderboard rating awards on a Completed tournament."""
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    t_status = normalize_live_operational_status(
+        tourn_doc.get("engine_status"), tourn_doc.get("status")
+    )
+    if t_status != "completed":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Tournament-wide finalization, awards, and prize payout require tournament status to be Completed.",
+        )
+
+    raw_winners = list(final_winners or [])
+    raw_awards = list(awards or [])
+    if not raw_winners and not raw_awards:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Provide at least one final winner or tournament-wide award.",
+        )
+
+    game_slug = str(tourn_doc.get("game_id") or tourn_doc.get("game") or "ametheus").strip().lower().replace(" ", "-")
+    eligible = await load_eligible_participants(db, tourn_doc)
+    eligible_by_key = {p["participant_key"]: p for p in eligible}
+
+    norm_awards: List[Dict[str, Any]] = []
+    seen_award_keys: set = set()
+    for aw in raw_awards:
+        pid = str(aw.get("player_id") or "").strip()
+        title = str(aw.get("title") or "").strip()[:80]
+        delta_val = int(aw.get("rating_delta") or 0)
+        reason_txt = str(aw.get("reason") or "").strip()[:240]
+        if not pid:
+            raise HTTPException(status_code=422, detail="Each award requires a player_id.")
+        if not title:
+            raise HTTPException(status_code=422, detail="Each award requires a title.")
+        if delta_val < 0 or delta_val > 5000:
+            raise HTTPException(status_code=422, detail="rating_delta must be between 0 and 5000.")
+        dedup_k = (pid, title.lower())
+        if dedup_k in seen_award_keys:
+            raise HTTPException(status_code=422, detail=f"Duplicate award '{title}' for player '{pid}'.")
+        seen_award_keys.add(dedup_k)
+        norm_awards.append({
+            "raw_player_id": pid,
+            "title": title,
+            "rating_delta": delta_val,
+            "reason": reason_txt,
+        })
+
+    async with _get_lock(tid):
+        fresh_doc = await db.tournaments.find_one({"_id": tourn_doc["_id"]}) or tourn_doc
+        existing_awards = list(fresh_doc.get("tournament_awards") or [])
+        existing_pairs = {
+            (str(a.get("player_id") or ""), str(a.get("title") or "").strip().lower())
+            for a in existing_awards
+            if isinstance(a, dict)
+        }
+
+        resolved_awards_inputs: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+        for entry in norm_awards:
+            pid = entry["raw_player_id"]
+            u_doc = await db.users.find_one({"$or": [{"_id": pid}, {"id": pid}, {"clerk_id": pid}]})
+            if not u_doc:
+                raise HTTPException(status_code=404, detail=f"Player '{pid}' not found.")
+            canon_uid = str(u_doc.get("_id") or u_doc.get("id") or pid)
+            if (canon_uid, entry["title"].lower()) in existing_pairs:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Player '{u_doc.get('username') or canon_uid}' already holds '{entry['title']}' for this tournament.",
+                )
+            resolved_awards_inputs.append((entry, u_doc))
+
+        now_dt = get_utc_now()
+        created_awards: List[Dict[str, Any]] = []
+        for entry, u_doc in resolved_awards_inputs:
+            canon_uid = str(u_doc.get("_id") or u_doc.get("id") or entry["raw_player_id"])
+            title_slug = re.sub(r"[^a-z0-9]+", "-", entry["title"].lower()).strip("-") or "award"
+            explanation = (
+                entry["reason"]
+                or f"Live Tournament ({tid}) final award: {entry['title']}"
+            )
+            prev_rating: Optional[int] = None
+            new_rating: Optional[int] = None
+            if entry["rating_delta"] > 0:
+                submission_id = f"tournament-final:{tid}:{canon_uid}:{title_slug}"
+                rating_res = await apply_manual_rating_adjustment(
+                    db,
+                    admin_user=admin_user,
+                    player_id=canon_uid,
+                    game_id=game_slug,
+                    adjustment=entry["rating_delta"],
+                    reason=entry["title"],
+                    explanation=explanation,
+                    tournament_id=tid,
+                    submission_id=submission_id,
+                )
+                prev_rating = rating_res.get("previous_rating")
+                new_rating = rating_res.get("new_rating")
+                if game_slug != "all":
+                    all_bucket = await get_or_create_player_rating(db, canon_uid, "all", "all")
+                    prev_all = int(all_bucket.get("rating", 500))
+                    new_all = max(0, prev_all + entry["rating_delta"])
+                    highest_all = max(int(all_bucket.get("highest_rating", 500)), new_all)
+                    await db.player_ratings.update_one(
+                        {"_id": all_bucket["_id"]},
+                        {"$set": {"rating": new_all, "highest_rating": highest_all, "updated_at": now_dt}},
+                    )
+                await db.tournament_rating_awards.insert_one({
+                    "award_id": generate_uuid(),
+                    "scope": "tournament",
+                    "tournament_id": tid,
+                    "round_id": None,
+                    "match_id": None,
+                    "game_id": game_slug,
+                    "player_id": canon_uid,
+                    "username": u_doc.get("username") or u_doc.get("display_name") or canon_uid,
+                    "delta": entry["rating_delta"],
+                    "role_tag": entry["title"],
+                    "reason": explanation,
+                    "previous_rating": prev_rating,
+                    "new_rating": new_rating,
+                    "awarded_by": str(admin_user.id),
+                    "created_at": now_dt,
+                })
+
+            award_item = {
+                "award_id": generate_uuid(),
+                "tournament_id": tid,
+                "player_id": canon_uid,
+                "username": u_doc.get("username") or u_doc.get("display_name") or canon_uid,
+                "display_name": u_doc.get("display_name") or u_doc.get("username") or canon_uid,
+                "title": entry["title"],
+                "rating_delta": entry["rating_delta"],
+                "reason": explanation,
+                "previous_rating": prev_rating,
+                "new_rating": new_rating,
+                "awarded_by": str(admin_user.id),
+                "created_at": now_dt,
+            }
+            created_awards.append(award_item)
+
+        resolved_winners: List[Dict[str, Any]] = list(fresh_doc.get("final_winners") or [])
+        champion_doc = fresh_doc.get("champion")
+        if raw_winners:
+            resolved_winners = []
+            for idx_w, w in enumerate(raw_winners, start=1):
+                pk = str(w.get("participant_key") or "").strip()
+                base_p = eligible_by_key.get(pk) or {}
+                uid = str(w.get("user_id") or base_p.get("user_id") or "").strip()
+                if uid:
+                    u_doc = await db.users.find_one({"$or": [{"_id": uid}, {"id": uid}, {"clerk_id": uid}]})
+                    if u_doc:
+                        uid = str(u_doc.get("_id") or u_doc.get("id") or uid)
+                placement_label = str(w.get("placement") or f"#{idx_w}").strip()
+                item = {
+                    "placement": placement_label,
+                    "participant_key": pk or (f"user:{uid}" if uid else f"rank:{idx_w}"),
+                    "user_id": uid,
+                    "team_id": w.get("team_id") or base_p.get("team_id"),
+                    "team_name": str(w.get("team_name") or base_p.get("team_name") or base_p.get("username") or uid or f"Winner {idx_w}"),
+                    "username": str(w.get("username") or base_p.get("username") or base_p.get("team_name") or uid),
+                    "roster_user_ids": list(w.get("roster_user_ids") or base_p.get("roster_user_ids") or ([uid] if uid else [])),
+                    "roster_members": list(w.get("roster_members") or base_p.get("roster_members") or []),
+                }
+                resolved_winners.append(item)
+            if resolved_winners:
+                top_w = resolved_winners[0]
+                champion_doc = {
+                    "participant_key": top_w["participant_key"],
+                    "user_id": top_w["user_id"],
+                    "team_id": top_w.get("team_id"),
+                    "team_name": top_w["team_name"],
+                    "username": top_w["username"],
+                    "roster_user_ids": top_w.get("roster_user_ids") or [],
+                }
+
+        all_awards = [*existing_awards, *created_awards]
+        await db.tournaments.update_one(
+            {"_id": fresh_doc["_id"]},
+            {
+                "$set": {
+                    "final_winners": resolved_winners,
+                    "champion": champion_doc,
+                    "tournament_awards": all_awards,
+                    "updated_at": now_dt,
+                }
+            },
+        )
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            action="FINALIZE_TOURNAMENT_AWARDS",
+            actor_admin_id=str(admin_user.id),
+            new_value={
+                "final_winners_count": len(resolved_winners),
+                "new_awards": [
+                    {"player_id": a["player_id"], "title": a["title"], "rating_delta": a["rating_delta"]}
+                    for a in created_awards
+                ],
+            },
+            reason="Recorded final tournament winner(s) and tournament-wide awards",
+        )
+        cleaned_awards = [_clean_doc(a) for a in all_awards]
+        await emit_tournament_event(
+            "TOURNAMENT_FINALIZED",
+            tid,
+            payload={
+                "final_winners": _clean_doc(resolved_winners),
+                "champion": _clean_doc(champion_doc),
+                "tournament_awards": cleaned_awards,
+            },
+        )
+        return {
+            "status": "finalized",
+            "tournament_id": tid,
+            "final_winners": _clean_doc(resolved_winners) or [],
+            "champion": _clean_doc(champion_doc),
+            "awards_added": [_clean_doc(a) for a in created_awards],
+            "tournament_awards": cleaned_awards,
         }

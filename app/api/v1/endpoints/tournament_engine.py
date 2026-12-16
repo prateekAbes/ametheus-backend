@@ -26,6 +26,7 @@ from app.services.tournament_engine import (
     delete_elimination_match,
     delete_format_round,
     emit_tournament_event,
+    finalize_live_tournament_awards,
     find_tournament_doc,
     generate_tournament_structure,
     get_participant_matches,
@@ -95,6 +96,7 @@ class CreateTournamentEnginePayload(BaseModel):
     schedule: List[Any] = Field(default_factory=list)
     status: Optional[str] = None
     banner_url: Optional[str] = None
+    lobby_capacity: Optional[int] = None
 
 
 class UpdateTournamentEnginePayload(BaseModel):
@@ -119,6 +121,7 @@ class UpdateTournamentEnginePayload(BaseModel):
     format_config: Optional[Dict[str, Any]] = None
     description: Optional[str] = None
     banner_url: Optional[str] = None
+    lobby_capacity: Optional[int] = None
 
 
 class GenerateStructurePayload(BaseModel):
@@ -199,6 +202,8 @@ class UpdateScoringRulesPayload(BaseModel):
     points_per_zone: Optional[float] = None
     points_table: Optional[Dict[str, float]] = None
     placement_points_table: Optional[Dict[str, float]] = None
+    custom_scoring_rules: Optional[List[Dict[str, Any]]] = None
+    lobby_capacity: Optional[int] = None
     quick_bonus_presets: Optional[List[float]] = None
     winner_rating_delta: Optional[int] = None
     mvp_rating_delta: Optional[int] = None
@@ -211,6 +216,7 @@ class BulkBrRoundActionPayload(BaseModel):
     delta: Optional[float] = None
     player_user_id: Optional[str] = None
     placement: Optional[int] = None
+    rule_id: Optional[str] = None
 
 
 class RatingAwardItemPayload(BaseModel):
@@ -224,6 +230,27 @@ class AwardWebsiteRatingsPayload(BaseModel):
     round_id: Optional[str] = None
     match_id: Optional[str] = None
     awards: List[RatingAwardItemPayload]
+
+
+class FinalWinnerEntryPayload(BaseModel):
+    placement: Optional[str] = None
+    participant_key: Optional[str] = None
+    user_id: Optional[str] = None
+    team_id: Optional[str] = None
+    team_name: Optional[str] = None
+    username: Optional[str] = None
+
+
+class TournamentFinalAwardItemPayload(BaseModel):
+    player_id: str
+    title: str
+    rating_delta: int = 0
+    reason: Optional[str] = None
+
+
+class FinalizeTournamentAwardsPayload(BaseModel):
+    final_winners: List[FinalWinnerEntryPayload] = Field(default_factory=list)
+    awards: List[TournamentFinalAwardItemPayload] = Field(default_factory=list)
 
 
 class CreateRoundPayload(BaseModel):
@@ -469,6 +496,7 @@ async def _serialize_live_tournament_item(
         "format": fmt,
         "status": t_status,
         "display_status": live_status_display_label(t_status),
+        "is_live": t_status == "live",
         "registration_capacity": cap,
         "max_teams": cap,
         "team_size": t_size,
@@ -480,12 +508,16 @@ async def _serialize_live_tournament_item(
         "registered_players_count": reg_count if is_solo_flag else 0,
         "registered_participants_count": reg_count,
         "default_lobby_capacity": default_br_lobby_capacity(t, is_solo=is_solo_flag),
+        "lobby_capacity": default_br_lobby_capacity(t, is_solo=is_solo_flag),
         "starts_at": t.get("starts_at"),
         "banner_url": t.get("banner_url") or "",
         "hero_banner_url": t.get("hero_banner_url"),
         "broadcast": bcast,
+        "format_config": _clean_doc(t.get("format_config")) or {},
         "champion": _clean_doc(t.get("champion")),
         "final_results": _clean_doc(t.get("final_results")) or [],
+        "final_winners": _clean_doc(t.get("final_winners")) or [],
+        "tournament_awards": _clean_doc(t.get("tournament_awards")) or [],
         "currently_challenging": currently_challenging,
     }
 
@@ -760,8 +792,18 @@ async def _extend_parent_to_live_tournament(
             or (1 if parent_doc.get("is_solo") else 1)
         ),
     )
+    is_solo_doc = bool(
+        parent_doc.get("is_solo")
+        or team_size == 1
+        or str(parent_doc.get("participation_mode") or "").upper() == "SOLO"
+    )
+    cfg_payload = dict(payload.format_config or {})
+    if payload.lobby_capacity is not None:
+        cfg_payload["lobby_capacity"] = payload.lobby_capacity
+    elif fmt == "battle_royale" and cfg_payload.get("lobby_capacity") is None:
+        cfg_payload["lobby_capacity"] = default_br_lobby_capacity(parent_doc, is_solo=is_solo_doc)
     validated_cfg = validate_format_config(
-        fmt, payload.format_config, registration_capacity=cap, team_size=team_size
+        fmt, cfg_payload, registration_capacity=cap, team_size=team_size
     )
 
     existing_bcast = normalize_broadcast_doc(
@@ -787,11 +829,6 @@ async def _extend_parent_to_live_tournament(
     }
 
     eligible_participants = await load_eligible_participants(db, parent_doc)
-    is_solo_doc = bool(
-        parent_doc.get("is_solo")
-        or team_size == 1
-        or str(parent_doc.get("participation_mode") or "").upper() == "SOLO"
-    )
     now_dt = get_utc_now()
     updates: Dict[str, Any] = {
         "tournament_id": tid,
@@ -816,6 +853,8 @@ async def _extend_parent_to_live_tournament(
         "registered_teams_count": len(eligible_participants),
         "updated_at": now_dt,
     }
+    if fmt == "battle_royale" and validated_cfg.get("lobby_capacity") is not None:
+        updates["lobby_capacity"] = int(validated_cfg["lobby_capacity"])
     if payload.description is not None:
         updates["description"] = payload.description
 
@@ -856,9 +895,11 @@ async def _extend_parent_to_live_tournament(
     cleaned["registered_participants_count"] = len(eligible_participants)
     cleaned["registered_players_count"] = sum(1 for p in eligible_participants if p.get("is_solo"))
     cleaned["participants"] = eligible_participants
-    cleaned["default_lobby_capacity"] = default_br_lobby_capacity(parent_doc, is_solo=is_solo_doc)
+    cleaned["default_lobby_capacity"] = default_br_lobby_capacity(updated_doc, is_solo=is_solo_doc)
+    cleaned["lobby_capacity"] = default_br_lobby_capacity(updated_doc, is_solo=is_solo_doc)
     cleaned["status"] = "scheduled"
     cleaned["display_status"] = "Scheduled"
+    cleaned["is_live"] = False
     return cleaned
 
 
@@ -910,7 +951,9 @@ async def update_unified_tournament(
         or tourn_doc.get("max_team_size")
         or 1
     )
-    cfg_input = payload.format_config if payload.format_config is not None else tourn_doc.get("format_config")
+    cfg_input = dict(payload.format_config if payload.format_config is not None else (tourn_doc.get("format_config") or {}))
+    if payload.lobby_capacity is not None:
+        cfg_input["lobby_capacity"] = payload.lobby_capacity
     validated_cfg = validate_format_config(
         fmt, cfg_input, registration_capacity=cap, team_size=team_size
     )
@@ -925,6 +968,8 @@ async def update_unified_tournament(
         "team_size": team_size,
         "updated_at": now_dt,
     }
+    if fmt == "battle_royale" and validated_cfg.get("lobby_capacity") is not None:
+        updates["lobby_capacity"] = int(validated_cfg["lobby_capacity"])
     if payload.name is not None or payload.title is not None:
         new_name = (payload.name or payload.title or "").strip()
         if not new_name:
@@ -976,7 +1021,12 @@ async def update_unified_tournament(
     )
     updated = await db.tournaments.find_one({"_id": tourn_doc["_id"]})
     cleaned = _clean_doc(updated) or {}
-    cleaned["status"] = normalize_tournament_status(updated.get("engine_status") or updated.get("status"))
+    eng_stat = normalize_live_operational_status(updated.get("engine_status"), updated.get("status"))
+    cleaned["status"] = eng_stat if updated.get("live_tournament_scheduled") else normalize_tournament_status(updated.get("engine_status") or updated.get("status"))
+    cleaned["is_live"] = eng_stat == "live"
+    is_solo_upd = bool(updated.get("is_solo") or team_size == 1 or str(updated.get("participation_mode") or "").upper() == "SOLO")
+    cleaned["default_lobby_capacity"] = default_br_lobby_capacity(updated, is_solo=is_solo_upd)
+    cleaned["lobby_capacity"] = default_br_lobby_capacity(updated, is_solo=is_solo_upd)
     return cleaned
 
 
@@ -1483,6 +1533,7 @@ async def admin_br_round_bulk_action(
         delta=payload.delta,
         player_user_id=payload.player_user_id,
         placement=payload.placement,
+        rule_id=payload.rule_id,
     )
 
 
@@ -1515,5 +1566,21 @@ async def admin_award_website_ratings(
         admin_user=admin_user,
         round_id=payload.round_id,
         match_id=payload.match_id,
+        awards=[a.model_dump() for a in payload.awards],
+    )
+
+
+@admin_router.post("/live-tournaments/{tournament_id}/finalize-awards")
+async def admin_finalize_tournament_awards(
+    tournament_id: str,
+    payload: FinalizeTournamentAwardsPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await finalize_live_tournament_awards(
+        db,
+        tournament_id,
+        admin_user=admin_user,
+        final_winners=[w.model_dump(exclude_none=True) for w in payload.final_winners],
         awards=[a.model_dump() for a in payload.awards],
     )

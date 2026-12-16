@@ -2293,3 +2293,364 @@ async def test_progressive_round_visibility_history_and_dynamic_winner_allocatio
         f"user:{users[1]['id']}",
     ]
     assert any(ev[0] == "MATCH_CREATED" and ev[1] == el_tid for ev in ws_events)
+
+
+@pytest.mark.asyncio
+async def test_status_live_auto_activates_round_and_match_and_is_live_flag(client, mock_db):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="st_u")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+
+    # 1. Elimination: Scheduled -> Live auto-promotes Round 1 + Match 1 -> Paused -> Live
+    el_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_autolive_el",
+        title="Auto Live Elimination",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=8,
+        team_size=1,
+    )
+    await _register_players(mock_db, el_tid, users)
+    res_ext = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": el_tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert res_ext.status_code == 201, res_ext.text
+    assert res_ext.json()["is_live"] is False
+
+    r1 = (
+        await client.post(
+            f"/api/v1/admin/live-tournaments/{el_tid}/rounds",
+            json={"name": "Round 1", "status": "Scheduled", "participant_keys": [f"user:{u['id']}" for u in users]},
+            headers=admin_hdr,
+        )
+    ).json()
+    m1 = (
+        await client.post(
+            f"/api/v1/admin/live-tournaments/{el_tid}/rounds/{r1['round_id']}/matches",
+            json={
+                "competitor_a_id": f"user:{users[0]['id']}",
+                "competitor_b_id": f"user:{users[1]['id']}",
+                "status": "Scheduled",
+            },
+            headers=admin_hdr,
+        )
+    ).json()
+    assert r1["status"] == "Scheduled"
+    assert m1["status"] == "Scheduled"
+
+    pub_before = (await client.get(f"/api/v1/tournaments/{el_tid}/structure")).json()
+    assert pub_before["tournament"]["is_live"] is False
+    assert pub_before["rounds"][0]["status"] == "Scheduled"
+
+    go_live = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )
+    assert go_live.status_code == 200, go_live.text
+    assert go_live.json()["status"] == "live"
+    assert go_live.json()["display_status"] == "Live"
+    assert go_live.json()["is_live"] is True
+
+    pub_live = (await client.get(f"/api/v1/tournaments/{el_tid}/structure")).json()
+    assert pub_live["tournament"]["is_live"] is True
+    assert pub_live["rounds"][0]["status"] == "Live"
+    assert pub_live["matches"][0]["status"] == "Live"
+
+    pub_list = (await client.get("/api/v1/tournaments/live")).json()["tournaments"]
+    el_list_item = next(t for t in pub_list if t["tournament_id"] == el_tid)
+    assert el_list_item["is_live"] is True
+    assert el_list_item["display_status"] == "Live"
+
+    pause_res = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/status",
+        json={"status": "Paused"},
+        headers=admin_hdr,
+    )
+    assert pause_res.status_code == 200
+    assert pause_res.json()["display_status"] == "Paused"
+    assert pause_res.json()["is_live"] is False
+
+
+@pytest.mark.asyncio
+async def test_lobby_capacity_100_persists_through_create_edit_and_round_creation(client, mock_db):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="cap_u")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+
+    # Seed BGMI Squad tournament (team_size=4) which used to fall back to hardcoded 25
+    br_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_cap_100",
+        title="BGMI 100 Lobby Squad",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=100,
+        team_size=4,
+    )
+    await _register_players(mock_db, br_tid, users)
+
+    res_create = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={
+            "tournament_id": br_tid,
+            "format": "battle_royale",
+            "format_config": {
+                "lobby_capacity": 100,
+                "points_per_kill": 2,
+                "points_per_zone": 1,
+                "points_table": {"1": 15, "2": 12},
+            },
+        },
+        headers=admin_hdr,
+    )
+    assert res_create.status_code == 201, res_create.text
+    created = res_create.json()
+    assert created["lobby_capacity"] == 100
+    assert created["default_lobby_capacity"] == 100
+    assert created["format_config"]["lobby_capacity"] == 100
+
+    # Verify update via /rules and /admin/tournaments preserve explicit capacity
+    res_rules = await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rules",
+        json={"lobby_capacity": 80},
+        headers=admin_hdr,
+    )
+    assert res_rules.status_code == 200, res_rules.text
+    assert res_rules.json()["format_config"]["lobby_capacity"] == 80
+
+    res_patch = await client.patch(
+        f"/api/v1/admin/tournaments/{br_tid}",
+        json={"lobby_capacity": 100, "format_config": {"lobby_capacity": 100}},
+        headers=admin_hdr,
+    )
+    assert res_patch.status_code == 200, res_patch.text
+    assert res_patch.json()["lobby_capacity"] == 100
+
+    pub_struct = (await client.get(f"/api/v1/tournaments/{br_tid}/structure")).json()
+    assert pub_struct["tournament"]["lobby_capacity"] == 100
+    assert pub_struct["tournament"]["default_lobby_capacity"] == 100
+    assert pub_struct["tournament"]["format_config"]["lobby_capacity"] == 100
+
+    # Create round without explicit lobby_capacity -> inherits 100, not 25
+    r1 = (
+        await client.post(
+            f"/api/v1/admin/live-tournaments/{br_tid}/rounds",
+            json={"name": "Lobby Alpha", "status": "Scheduled", "assign_all_parent": True},
+            headers=admin_hdr,
+        )
+    ).json()
+    assert r1["lobby_capacity"] == 100
+
+
+@pytest.mark.asyncio
+async def test_custom_scoring_rules_increment_action_and_total_points_recalculation(client, mock_db):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="cust_u")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+
+    br_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_custom_rules",
+        title="Custom Rules BR Cup",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=16,
+        team_size=1,
+    )
+    await _register_players(mock_db, br_tid, users)
+    res_ext = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={
+            "tournament_id": br_tid,
+            "format": "battle_royale",
+            "format_config": {
+                "lobby_capacity": 64,
+                "points_per_kill": 1,
+                "points_per_zone": 2,
+                "points_table": {"1": 15, "2": 12},
+                "custom_scoring_rules": [
+                    {"id": "first_blood", "label": "First Blood", "points": 5},
+                    {"id": "airdrop_claim", "label": "Airdrop Claim", "points": 3},
+                ],
+            },
+        },
+        headers=admin_hdr,
+    )
+    assert res_ext.status_code == 201, res_ext.text
+
+    await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )
+    br_r1 = (
+        await client.post(
+            f"/api/v1/admin/live-tournaments/{br_tid}/rounds",
+            json={"name": "Matchday 1", "status": "Live", "assign_all_parent": True},
+            headers=admin_hdr,
+        )
+    ).json()
+    pk0 = f"user:{users[0]['id']}"
+
+    # Apply +2 clicks on First Blood (2*5=10), +3 kills (3*1=3), +1 zone (1*2=2) => total 15
+    await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_r1['round_id']}/bulk-action",
+        json={"action": "increment_custom_rule", "rule_id": "first_blood", "participant_keys": [pk0], "delta": 2},
+        headers=admin_hdr,
+    )
+    await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_r1['round_id']}/bulk-action",
+        json={"action": "increment_kill", "participant_keys": [pk0], "delta": 3},
+        headers=admin_hdr,
+    )
+    res_z = await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_r1['round_id']}/bulk-action",
+        json={"action": "increment_zone", "participant_keys": [pk0], "delta": 1},
+        headers=admin_hdr,
+    )
+    assert res_z.status_code == 200, res_z.text
+    row0 = next(r for r in res_z.json()["standings"] if r["participant_key"] == pk0)
+    assert row0["custom_counts"]["first_blood"] == 2
+    assert row0["custom_points"] == 10
+    assert row0["zone_points"] == 2
+    assert row0["total_points"] == 15
+    assert row0["rank"] == 1
+
+    pub_struct = (await client.get(f"/api/v1/tournaments/{br_tid}/structure")).json()
+    assert len(pub_struct["tournament"]["format_config"]["custom_scoring_rules"]) == 2
+    pub_row0 = next(r for r in pub_struct["rounds"][0]["standings"] if r["participant_key"] == pk0)
+    assert pub_row0["custom_points"] == 10
+    assert pub_row0["total_points"] == 15
+
+    # Also test R1 -> R2 winner advancement resets custom_counts on R2 cleanly
+    await client.patch(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_r1['round_id']}",
+        json={"status": "Completed"},
+        headers=admin_hdr,
+    )
+    adv_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{br_tid}/rounds/{br_r1['round_id']}/advance",
+        json={"top_n": 2},
+        headers=admin_hdr,
+    )
+    assert adv_res.status_code == 200, adv_res.text
+    r2_row0 = adv_res.json()["target_round"]["standings"][0]
+    assert r2_row0["custom_points"] == 0
+    assert r2_row0["total_points"] == 0
+
+
+@pytest.mark.asyncio
+async def test_completed_tournament_finalize_awards_winners_and_payout_integration(client, mock_db):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="fin_u")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+
+    await mock_db.player_ratings.insert_one({
+        "_id": "pr_fin_u0_val",
+        "user_id": users[0]["id"],
+        "game_id": "game_val",
+        "game_slug": "valorant",
+        "rating": 700,
+        "highest_rating": 700,
+    })
+
+    el_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_fin_awards",
+        title="Finals Masters Cup",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=4,
+        team_size=1,
+        prize_pool_inr=5000,
+    )
+    await _register_players(mock_db, el_tid, users)
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": el_tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+    await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/status",
+        json={"status": "Live"},
+        headers=admin_hdr,
+    )
+
+    # Guard: cannot call finalize-awards before Tournament Status == Completed
+    premature = await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/finalize-awards",
+        json={
+            "final_winners": [{"placement": "1st", "participant_key": f"user:{users[0]['id']}"}],
+            "awards": [{"player_id": users[0]["id"], "title": "MVP of the Tournament", "rating_delta": 50}],
+        },
+        headers=admin_hdr,
+    )
+    assert premature.status_code == 400
+
+    # Mark Tournament Completed
+    comp = await client.patch(
+        f"/api/v1/admin/live-tournaments/{el_tid}/status",
+        json={"status": "Completed"},
+        headers=admin_hdr,
+    )
+    assert comp.status_code == 200
+    assert comp.json()["display_status"] == "Completed"
+
+    fin = await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/finalize-awards",
+        json={
+            "final_winners": [{"placement": "1st", "participant_key": f"user:{users[0]['id']}"}],
+            "awards": [
+                {"player_id": users[0]["id"], "title": "MVP of the Tournament", "rating_delta": 50, "reason": "Clutch IGL"},
+                {"player_id": users[1]["id"], "title": "Most Kills", "rating_delta": 30},
+                {"player_id": users[2]["id"], "title": "Most Survived Player", "rating_delta": 20},
+                {"player_id": users[3]["id"], "title": "Most Damage", "rating_delta": 0},
+                {"player_id": users[0]["id"], "title": "Clutch God", "rating_delta": 15},
+            ],
+        },
+        headers=admin_hdr,
+    )
+    assert fin.status_code == 200, fin.text
+    fin_body = fin.json()
+    assert fin_body["champion"]["user_id"] == users[0]["id"]
+    assert len(fin_body["final_winners"]) == 1
+    assert len(fin_body["tournament_awards"]) == 5
+
+    # Verify both game bucket and "all" bucket updated (users[0]: 700 + 50 + 15 = 765)
+    game_bucket = await mock_db.player_ratings.find_one({"user_id": users[0]["id"], "game_id": {"$in": ["game_val", "valorant"]}})
+    all_bucket = await mock_db.player_ratings.find_one({"user_id": users[0]["id"], "game_id": "all"})
+    assert game_bucket["rating"] == 765
+    assert all_bucket["rating"] == 565
+
+    # Duplicate exact (player_id, title) is blocked with 409
+    dup = await client.post(
+        f"/api/v1/admin/live-tournaments/{el_tid}/finalize-awards",
+        json={"awards": [{"player_id": users[0]["id"], "title": "MVP of the Tournament", "rating_delta": 10}]},
+        headers=admin_hdr,
+    )
+    assert dup.status_code == 409
+
+    # Public structure reflects champion, final_winners, and tournament_awards
+    pub_fin = (await client.get(f"/api/v1/tournaments/{el_tid}/structure")).json()
+    assert pub_fin["tournament"]["champion"]["user_id"] == users[0]["id"]
+    assert len(pub_fin["tournament"]["final_winners"]) == 1
+    assert len(pub_fin["tournament"]["tournament_awards"]) == 5
+
+    # Prize payout integration for canonical user_id works
+    payout = await client.post(
+        "/api/v1/admin/tournaments/payouts",
+        json={
+            "recipient_user_id": users[0]["id"],
+            "tournament_id": el_tid,
+            "placement": "1st",
+            "amount_inr": 2500,
+        },
+        headers=admin_hdr,
+    )
+    assert payout.status_code == 200, payout.text
+    assert payout.json()["recipient_user_id"] == users[0]["id"]
+    assert payout.json()["amount_inr"] == 2500.0
