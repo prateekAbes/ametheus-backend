@@ -16,7 +16,13 @@ from app.models.tournament_engine import (
 from app.models.user import User
 from app.services.tournament_engine import (
     _clean_doc,
+    advance_round_competitors,
     approve_match_result,
+    create_elimination_match_in_round,
+    create_format_round,
+    default_br_lobby_capacity,
+    delete_elimination_match,
+    delete_format_round,
     emit_tournament_event,
     find_tournament_doc,
     generate_tournament_structure,
@@ -32,6 +38,8 @@ from app.services.tournament_engine import (
     submit_match_result,
     to_legacy_tournament_status,
     transition_match_status,
+    update_elimination_match_details,
+    update_format_round,
     update_live_telemetry,
     update_match_assignments,
     validate_broadcast_url,
@@ -156,6 +164,55 @@ class BroadcastUpdatePayload(BaseModel):
     is_live: Optional[bool] = None
     overlay_enabled: Optional[bool] = None
     featured_match_id: Optional[str] = None
+
+
+class CreateRoundPayload(BaseModel):
+    name: Optional[str] = None
+    lobby_capacity: Optional[int] = None
+    notes: Optional[str] = None
+    status: str = "Scheduled"
+    participant_keys: Optional[List[str]] = None
+    assign_all_parent: bool = False
+
+
+class UpdateRoundPayload(BaseModel):
+    name: Optional[str] = None
+    status: Optional[str] = None
+    lobby_capacity: Optional[int] = None
+    notes: Optional[str] = None
+    participant_keys: Optional[List[str]] = None
+    standings: Optional[List[Dict[str, Any]]] = None
+
+
+class AdvanceRoundPayload(BaseModel):
+    top_n: Optional[int] = None
+    qualified_only: bool = True
+    target_round_id: Optional[str] = None
+
+
+class CreateEliminationMatchPayload(BaseModel):
+    competitor_a_id: Optional[str] = None
+    competitor_b_id: Optional[str] = None
+    is_bye: bool = False
+    label: Optional[str] = None
+    status: str = "Scheduled"
+    auto_pair: bool = False
+
+
+class UpdateEliminationMatchPayload(BaseModel):
+    status: Optional[str] = None
+    score_a: Optional[int] = None
+    score_b: Optional[int] = None
+    winner_id: Optional[str] = None
+    competitor_a_id: Optional[str] = None
+    competitor_b_id: Optional[str] = None
+    is_bye: Optional[bool] = None
+    label: Optional[str] = None
+    room_id: Optional[str] = None
+    room_password: Optional[str] = None
+    stream_url: Optional[str] = None
+    clear_competitor_a: bool = False
+    clear_competitor_b: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -317,9 +374,27 @@ async def _serialize_live_tournament_item(
                 "total_teams": len(f_parts),
             }
 
+    if not featured_match_doc and fmt == "battle_royale":
+        br_round = await db.rounds.find_one({"tournament_id": tid, "status": "Live"}, sort=[("round_number", 1)])
+        if not br_round:
+            br_round = await db.rounds.find_one({"tournament_id": tid}, sort=[("round_number", 1)])
+        if br_round:
+            r_parts = br_round.get("standings") or br_round.get("participants") or []
+            r_name = br_round.get("name") or f"Round {br_round.get('round_number', 1)}"
+            r_status = br_round.get("status") or "Scheduled"
+            unit_label = "Players" if (t.get("is_solo") or str(t.get("participation_mode") or "").upper() == "SOLO") else "Contenders"
+            currently_challenging = {
+                "round_id": str(br_round.get("round_id") or br_round.get("_id")),
+                "label": r_name,
+                "status": r_status,
+                "summary": f"{r_name} · {len(r_parts)} {unit_label}",
+                "total_teams": len(r_parts),
+            }
+
     cap = int(t.get("registration_capacity") or t.get("max_teams") or 16)
     t_size = int(t.get("team_size") or t.get("max_team_size") or (1 if t.get("is_solo") else 1))
     part_mode = t.get("participation_mode") or ("SOLO" if t_size == 1 or t.get("is_solo") else "TEAM")
+    is_solo_flag = bool(t.get("is_solo") or t_size == 1 or str(part_mode).upper() == "SOLO")
 
     return {
         "tournament_id": tid,
@@ -336,11 +411,14 @@ async def _serialize_live_tournament_item(
         "registration_capacity": cap,
         "max_teams": cap,
         "team_size": t_size,
-        "is_solo": bool(t.get("is_solo") or t_size == 1 or str(part_mode).upper() == "SOLO"),
+        "is_solo": is_solo_flag,
         "participation_mode": part_mode,
         "registered_teams": reg_count,
         "confirmed_teams": reg_count,
         "registered_teams_count": reg_count,
+        "registered_players_count": reg_count if is_solo_flag else 0,
+        "registered_participants_count": reg_count,
+        "default_lobby_capacity": default_br_lobby_capacity(t, is_solo=is_solo_flag),
         "starts_at": t.get("starts_at"),
         "banner_url": t.get("banner_url") or "",
         "hero_banner_url": t.get("hero_banner_url"),
@@ -511,8 +589,12 @@ async def list_eligible_parent_tournaments(
         game_name = t.get("game") or t.get("game_name") or games_map.get(gid) or "Esports"
         cap = int(t.get("max_teams") or t.get("registration_capacity") or 16)
         t_size = int(t.get("max_team_size") or t.get("min_team_size") or t.get("team_size") or (1 if t.get("is_solo") else 1))
-        reg_count = reg_counts.get(tid, 0)
         part_mode = t.get("participation_mode") or ("SOLO" if t.get("is_solo") or t_size == 1 else "TEAM")
+        is_solo_flag = bool(t.get("is_solo") or t_size == 1 or str(part_mode).upper() == "SOLO")
+        eligible_parts = await load_eligible_participants(db, t)
+        reg_count = max(reg_counts.get(tid, 0), len(eligible_parts))
+        players_count = sum(1 for p in eligible_parts if p.get("is_solo"))
+        teams_count = sum(1 for p in eligible_parts if not p.get("is_solo"))
         out.append({
             "tournament_id": tid,
             "id": tid,
@@ -527,10 +609,15 @@ async def list_eligible_parent_tournaments(
             "registration_capacity": cap,
             "max_teams": cap,
             "team_size": t_size,
-            "is_solo": bool(t.get("is_solo") or t_size == 1 or str(part_mode).upper() == "SOLO"),
+            "is_solo": is_solo_flag,
             "participation_mode": part_mode,
             "registered_teams_count": reg_count,
             "registered_teams": reg_count,
+            "registered_players_count": players_count,
+            "registered_team_rosters_count": teams_count,
+            "registered_participants_count": len(eligible_parts),
+            "default_lobby_capacity": default_br_lobby_capacity(t, is_solo=is_solo_flag),
+            "participants": eligible_parts,
             "starts_at": t.get("starts_at"),
             "prize_pool": t.get("prize_pool") if t.get("prize_pool") is not None else t.get("prize_pool_inr", 0),
         })
@@ -628,6 +715,11 @@ async def _extend_parent_to_live_tournament(
         merged_bcast["stream_url"] = validate_broadcast_url(merged_bcast.get("stream_url"))
 
     eligible_participants = await load_eligible_participants(db, parent_doc)
+    is_solo_doc = bool(
+        parent_doc.get("is_solo")
+        or team_size == 1
+        or str(parent_doc.get("participation_mode") or "").upper() == "SOLO"
+    )
     now_dt = get_utc_now()
     updates: Dict[str, Any] = {
         "tournament_id": tid,
@@ -644,6 +736,8 @@ async def _extend_parent_to_live_tournament(
         "registration_capacity": cap,
         "max_teams": cap,
         "team_size": team_size,
+        "is_solo": is_solo_doc,
+        "participation_mode": "SOLO" if is_solo_doc else (parent_doc.get("participation_mode") or "TEAM"),
         "engine_status": "registration_closed",
         "format_config": validated_cfg,
         "broadcast": merged_bcast,
@@ -687,6 +781,10 @@ async def _extend_parent_to_live_tournament(
     cleaned["parent_tournament_id"] = tid
     cleaned["live_tournament_scheduled"] = True
     cleaned["registered_teams_count"] = len(eligible_participants)
+    cleaned["registered_participants_count"] = len(eligible_participants)
+    cleaned["registered_players_count"] = sum(1 for p in eligible_participants if p.get("is_solo"))
+    cleaned["participants"] = eligible_participants
+    cleaned["default_lobby_capacity"] = default_br_lobby_capacity(parent_doc, is_solo=is_solo_doc)
     cleaned["status"] = "registration_closed"
     return cleaned
 
@@ -1048,3 +1146,163 @@ async def get_tournament_engine_audit_logs(
     tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
     logs = await db.tournament_audit_logs.find({"tournament_id": tid}).sort("timestamp", -1).to_list(length=limit)
     return {"tournament_id": tid, "audit_logs": [_clean_doc(l) for l in logs]}
+
+
+@admin_router.get("/live-tournaments/{tournament_id}/participants")
+async def admin_list_inherited_participants(
+    tournament_id: str,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Return inherited registered participants (Teams for Duo/Squad, Players for Solo)."""
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    participants = await load_eligible_participants(db, tourn_doc)
+    t_size = int(tourn_doc.get("team_size") or tourn_doc.get("max_team_size") or 1)
+    is_solo_flag = bool(
+        tourn_doc.get("is_solo")
+        or t_size == 1
+        or str(tourn_doc.get("participation_mode") or "").upper() == "SOLO"
+    )
+    return {
+        "tournament_id": tid,
+        "is_solo": is_solo_flag,
+        "participation_mode": "SOLO" if is_solo_flag else (tourn_doc.get("participation_mode") or "TEAM"),
+        "default_lobby_capacity": default_br_lobby_capacity(tourn_doc, is_solo=is_solo_flag),
+        "total_participants": len(participants),
+        "participants": participants,
+    }
+
+
+@admin_router.post("/live-tournaments/{tournament_id}/rounds", status_code=status.HTTP_201_CREATED)
+async def admin_create_format_round(
+    tournament_id: str,
+    payload: CreateRoundPayload = Body(default_factory=CreateRoundPayload),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await create_format_round(
+        db,
+        tournament_id,
+        admin_id=admin_user.id,
+        name=payload.name,
+        lobby_capacity=payload.lobby_capacity,
+        notes=payload.notes,
+        status_str=payload.status,
+        participant_keys=payload.participant_keys,
+        assign_all_parent=payload.assign_all_parent,
+    )
+
+
+@admin_router.patch("/live-tournaments/{tournament_id}/rounds/{round_id}")
+async def admin_update_format_round(
+    tournament_id: str,
+    round_id: str,
+    payload: UpdateRoundPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_format_round(
+        db,
+        tournament_id,
+        round_id,
+        admin_id=admin_user.id,
+        name=payload.name,
+        status_str=payload.status,
+        lobby_capacity=payload.lobby_capacity,
+        notes=payload.notes,
+        participant_keys=payload.participant_keys,
+        standings=payload.standings,
+    )
+
+
+@admin_router.delete("/live-tournaments/{tournament_id}/rounds/{round_id}")
+async def admin_delete_format_round(
+    tournament_id: str,
+    round_id: str,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await delete_format_round(db, tournament_id, round_id, admin_id=admin_user.id)
+
+
+@admin_router.post("/live-tournaments/{tournament_id}/rounds/{round_id}/advance")
+async def admin_advance_round_competitors(
+    tournament_id: str,
+    round_id: str,
+    payload: AdvanceRoundPayload = Body(default_factory=AdvanceRoundPayload),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await advance_round_competitors(
+        db,
+        tournament_id,
+        round_id,
+        admin_id=admin_user.id,
+        top_n=payload.top_n,
+        qualified_only=payload.qualified_only,
+        target_round_id=payload.target_round_id,
+    )
+
+
+@admin_router.post("/live-tournaments/{tournament_id}/rounds/{round_id}/matches", status_code=status.HTTP_201_CREATED)
+async def admin_create_elimination_match(
+    tournament_id: str,
+    round_id: str,
+    payload: CreateEliminationMatchPayload = Body(default_factory=CreateEliminationMatchPayload),
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await create_elimination_match_in_round(
+        db,
+        tournament_id,
+        round_id,
+        admin_id=admin_user.id,
+        competitor_a_id=payload.competitor_a_id,
+        competitor_b_id=payload.competitor_b_id,
+        is_bye=payload.is_bye,
+        label=payload.label,
+        status_str=payload.status,
+        auto_pair=payload.auto_pair,
+    )
+
+
+@admin_router.patch("/live-tournaments/{tournament_id}/matches/{match_id}")
+async def admin_update_elimination_match(
+    tournament_id: str,
+    match_id: str,
+    payload: UpdateEliminationMatchPayload,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await update_elimination_match_details(
+        db,
+        tournament_id,
+        match_id,
+        admin_id=admin_user.id,
+        status_str=payload.status,
+        score_a=payload.score_a,
+        score_b=payload.score_b,
+        winner_id=payload.winner_id,
+        competitor_a_id=payload.competitor_a_id,
+        competitor_b_id=payload.competitor_b_id,
+        is_bye=payload.is_bye,
+        label=payload.label,
+        room_id=payload.room_id,
+        room_password=payload.room_password,
+        stream_url=payload.stream_url,
+        clear_competitor_a=payload.clear_competitor_a,
+        clear_competitor_b=payload.clear_competitor_b,
+    )
+
+
+@admin_router.delete("/live-tournaments/{tournament_id}/matches/{match_id}")
+async def admin_delete_elimination_match(
+    tournament_id: str,
+    match_id: str,
+    admin_user: User = Depends(require_super_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    return await delete_elimination_match(db, tournament_id, match_id, admin_id=admin_user.id)

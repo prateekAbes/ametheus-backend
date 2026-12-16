@@ -210,7 +210,11 @@ class RoundDoc(BaseModel):
     name: str
     round_number: int = 1
     matches_required: int = 1
-    status: str = "scheduled"  # draft | scheduled | live | completed | cancelled
+    status: str = "scheduled"  # scheduled | live | completed | cancelled
+    lobby_capacity: Optional[int] = None
+    notes: Optional[str] = None
+    participants: List[Dict[str, Any]] = Field(default_factory=list)
+    standings: List[Dict[str, Any]] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=get_utc_now)
     updated_at: datetime = Field(default_factory=get_utc_now)
 

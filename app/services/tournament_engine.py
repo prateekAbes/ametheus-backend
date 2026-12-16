@@ -481,6 +481,101 @@ def _canonical_participant_key(participant_or_dict: Dict[str, Any]) -> str:
     )
 
 
+def default_br_lobby_capacity(tourn_doc: Dict[str, Any], *, is_solo: bool) -> int:
+    """Return sensible editable default BR lobby capacity from game discipline or parent cap."""
+    game_str = str(
+        tourn_doc.get("game")
+        or tourn_doc.get("game_name")
+        or tourn_doc.get("game_id")
+        or ""
+    ).lower()
+    if "bgmi" in game_str:
+        return 100 if is_solo else 25
+    if "free" in game_str and "fire" in game_str:
+        return 48 if is_solo else 12
+    raw_cap = tourn_doc.get("max_teams") or tourn_doc.get("registration_capacity")
+    if raw_cap and int(raw_cap) > 0:
+        return int(raw_cap)
+    return 48 if is_solo else 25
+
+
+def normalize_round_status_display(raw: Optional[str]) -> str:
+    val = str(raw or "scheduled").strip().lower()
+    if val in {"live", "ongoing", "in_progress"}:
+        return "Live"
+    if val in {"completed", "concluded", "finished"}:
+        return "Completed"
+    if val in {"cancelled", "canceled"}:
+        return "Cancelled"
+    return "Scheduled"
+
+
+def _compute_sorted_br_standings(
+    entries: List[Dict[str, Any]],
+    *,
+    points_per_kill: float = 1.0,
+) -> List[Dict[str, Any]]:
+    """Normalize and deterministically sort Battle Royale round standings."""
+    normalized: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(entries, start=1):
+        kills = float(entry.get("kills") if entry.get("kills") is not None else entry.get("eliminations") or 0)
+        placement_pts = float(
+            entry.get("placement_points")
+            if entry.get("placement_points") is not None
+            else (entry.get("placementPts") or 0)
+        )
+        raw_total = entry.get("total_points") if entry.get("total_points") is not None else entry.get("totalPts")
+        if raw_total is not None and entry.get("auto_compute_total") is not True:
+            total_pts = float(raw_total)
+        else:
+            total_pts = round(kills * points_per_kill + placement_pts, 4)
+
+        raw_rank = entry.get("rank")
+        explicit_rank = int(raw_rank) if raw_rank is not None and str(raw_rank).strip() != "" and int(raw_rank) > 0 else None
+        p_key = str(
+            entry.get("participant_key")
+            or (f"team:{entry['team_id']}" if entry.get("team_id") else f"user:{entry.get('user_id') or idx}")
+        )
+        normalized.append({
+            "participant_key": p_key,
+            "user_id": str(entry.get("user_id") or p_key),
+            "team_id": entry.get("team_id"),
+            "team_name": str(entry.get("team_name") or entry.get("username") or p_key),
+            "username": str(entry.get("username") or entry.get("team_name") or p_key),
+            "roster_user_ids": list(entry.get("roster_user_ids") or ([str(entry["user_id"])] if entry.get("user_id") else [])),
+            "kills": int(kills) if kills == int(kills) else round(kills, 2),
+            "placement_points": int(placement_pts) if placement_pts == int(placement_pts) else round(placement_pts, 2),
+            "total_points": int(total_pts) if total_pts == int(total_pts) else round(total_pts, 2),
+            "qualified": bool(entry.get("qualified", False)),
+            "_explicit_rank": explicit_rank,
+            "_orig_idx": idx,
+        })
+
+    # If any standing has non-zero points/kills, sort by points/kills unless explicit distinct ranks override
+    has_scores = any(r["total_points"] != 0 or r["kills"] != 0 or r["placement_points"] != 0 for r in normalized)
+    all_have_explicit = len(normalized) > 0 and all(r["_explicit_rank"] is not None for r in normalized)
+    if has_scores:
+        normalized.sort(
+            key=lambda r: (
+                -float(r["total_points"]),
+                -float(r["kills"]),
+                -float(r["placement_points"]),
+                r["_explicit_rank"] if r["_explicit_rank"] is not None else 999999,
+                r["team_name"].lower(),
+            )
+        )
+    elif all_have_explicit:
+        normalized.sort(key=lambda r: (r["_explicit_rank"], r["_orig_idx"]))
+
+    out: List[Dict[str, Any]] = []
+    for pos, row in enumerate(normalized, start=1):
+        exp_r = row.pop("_explicit_rank", None)
+        row.pop("_orig_idx", None)
+        row["rank"] = pos if has_scores or exp_r is None else exp_r
+        out.append(row)
+    return out
+
+
 async def load_eligible_participants(
     db: AsyncIOMotorDatabase, tourn_doc: Dict[str, Any]
 ) -> List[Dict[str, Any]]:
@@ -549,22 +644,26 @@ async def load_eligible_participants(
                         roster_ids.append(ck)
 
                 participants.append({
+                    "participant_key": f"team:{canon_team_id}",
                     "team_id": canon_team_id,
                     "user_id": canonical_owner or canon_team_id,
                     "roster_user_ids": roster_ids or [canonical_owner or canon_team_id],
                     "team_name": str(t_doc.get("name") or reg.get("team_name") or f"Team {canon_team_id}"),
                     "username": str(cap_uname),
+                    "is_solo": False,
                     "seed": int(seed),
                 })
             else:
                 seen_keys.add(f"team:{t_str}")
                 cap_id = str(reg.get("captain_id") or player_id or t_str)
                 participants.append({
+                    "participant_key": f"team:{t_str}",
                     "team_id": t_str,
                     "user_id": cap_id,
                     "roster_user_ids": [cap_id],
                     "team_name": str(reg.get("team_name") or f"Team {t_str}"),
                     "username": str(reg.get("username") or reg.get("team_name") or cap_id),
+                    "is_solo": False,
                     "seed": int(seed),
                 })
         elif player_id:
@@ -595,11 +694,13 @@ async def load_eligible_participants(
                 or uname
             )
             participants.append({
+                "participant_key": f"user:{canon_uid}",
                 "team_id": None,
                 "user_id": canon_uid,
                 "roster_user_ids": roster_ids,
                 "team_name": str(display),
                 "username": str(uname),
+                "is_solo": True,
                 "seed": int(seed),
             })
 
@@ -1316,6 +1417,56 @@ async def get_tournament_leaderboards(
         }).to_list(length=5000)
 
     standings = _aggregate_br_standings(part_docs, tiebreakers)
+    if not approved_matches:
+        # Support format-driven Battle Royale Rounds stored directly on db.rounds (zero sub-matches)
+        round_rows: List[Dict[str, Any]] = []
+        if clean_scope == "round":
+            r_doc = await db.rounds.find_one({"tournament_id": tid, "round_id": round_id})
+            raw_st = (r_doc.get("standings") or []) if r_doc else []
+            for idx_s, item in enumerate(_compute_sorted_br_standings(raw_st), start=1):
+                round_rows.append({
+                    "rank": int(item.get("rank") or idx_s),
+                    "participant_id": item.get("participant_key"),
+                    "team_id": item.get("team_id"),
+                    "user_id": item.get("user_id"),
+                    "team_name": item.get("team_name"),
+                    "username": item.get("username"),
+                    "roster_user_ids": item.get("roster_user_ids") or [],
+                    "matches_played": 1,
+                    "wins": 1 if int(item.get("rank") or idx_s) == 1 else 0,
+                    "total_eliminations": item.get("kills", 0),
+                    "total_placement_points": item.get("placement_points", 0),
+                    "total_kill_points": item.get("kills", 0),
+                    "total_bonus_points": 0,
+                    "total_points": item.get("total_points", 0),
+                    "is_eliminated": False,
+                    "qualification_status": "qualified" if item.get("qualified") else "active",
+                })
+        else:
+            r_docs = await db.rounds.find({"tournament_id": tid}).sort("round_number", -1).to_list(length=50)
+            target_r = next((r for r in r_docs if r.get("standings")), None)
+            if target_r:
+                for idx_s, item in enumerate(_compute_sorted_br_standings(target_r.get("standings") or []), start=1):
+                    round_rows.append({
+                        "rank": int(item.get("rank") or idx_s),
+                        "participant_id": item.get("participant_key"),
+                        "team_id": item.get("team_id"),
+                        "user_id": item.get("user_id"),
+                        "team_name": item.get("team_name"),
+                        "username": item.get("username"),
+                        "roster_user_ids": item.get("roster_user_ids") or [],
+                        "matches_played": 1,
+                        "wins": 1 if int(item.get("rank") or idx_s) == 1 else 0,
+                        "total_eliminations": item.get("kills", 0),
+                        "total_placement_points": item.get("placement_points", 0),
+                        "total_kill_points": item.get("kills", 0),
+                        "total_bonus_points": 0,
+                        "total_points": item.get("total_points", 0),
+                        "is_eliminated": False,
+                        "qualification_status": "qualified" if item.get("qualified") else "active",
+                    })
+        standings = round_rows
+
     return {
         "tournament_id": tid,
         "format": "battle_royale",
@@ -2669,7 +2820,12 @@ async def get_public_structure(
     parts_by_match: Dict[str, List[Dict[str, Any]]] = {}
     for p in participants:
         mid = str(p.get("match_id"))
-        parts_by_match.setdefault(mid, []).append(_clean_doc(p) or {})
+        cleaned_p = _clean_doc(p) or {}
+        cleaned_p["participant_key"] = (
+            f"team:{cleaned_p['team_id']}" if cleaned_p.get("team_id") else f"user:{cleaned_p.get('user_id')}"
+        )
+        cleaned_p["is_solo"] = not bool(cleaned_p.get("team_id"))
+        parts_by_match.setdefault(mid, []).append(cleaned_p)
     for mid in parts_by_match:
         parts_by_match[mid].sort(key=lambda x: str(x.get("slot")))
 
@@ -2700,13 +2856,32 @@ async def get_public_structure(
     if not featured_match:
         featured_match = next((m for m in safe_matches if m.get("status") == MATCH_STATUS_LIVE), None)
 
+    is_solo_doc = bool(
+        tourn_doc.get("is_solo")
+        or str(tourn_doc.get("participation_mode") or "").upper() == "SOLO"
+        or int(tourn_doc.get("team_size") or tourn_doc.get("max_team_size") or 0) == 1
+    )
     eligible = await load_eligible_participants(db, tourn_doc)
+    enriched_rounds: List[Dict[str, Any]] = []
+    for r in rounds:
+        r_clean = _clean_doc(r) or {}
+        canon_rid = str(r_clean.get("round_id") or r_clean.get("id") or "")
+        if fmt == "battle_royale":
+            if r_clean.get("standings"):
+                r_clean["standings"] = _compute_sorted_br_standings(r_clean.get("standings") or [])
+            r_clean["matches"] = []
+        else:
+            r_clean["matches"] = [m for m in safe_matches if m.get("round_id") == canon_rid]
+        enriched_rounds.append(r_clean)
+
     return {
         "tournament": {
             "tournament_id": tid,
             "id": tid,
             "parent_tournament_id": tourn_doc.get("parent_tournament_id") or tid,
             "live_tournament_scheduled": bool(tourn_doc.get("live_tournament_scheduled", False)),
+            "is_solo": is_solo_doc,
+            "default_lobby_capacity": default_br_lobby_capacity(tourn_doc, is_solo=is_solo_doc),
             "registered_teams_count": len(eligible),
             "slug": tourn_doc.get("slug", tid),
             "name": tourn_doc.get("name") or tourn_doc.get("title"),
@@ -2730,9 +2905,937 @@ async def get_public_structure(
             "featured_match": featured_match,
         },
         "stages": [_clean_doc(s) for s in stages],
-        "rounds": [_clean_doc(r) for r in rounds],
+        "rounds": enriched_rounds,
         "matches": safe_matches,
     }
+
+
+async def _ensure_default_stage(
+    db: AsyncIOMotorDatabase, tid: str, fmt: str
+) -> Dict[str, Any]:
+    existing = await db.stages.find_one({"tournament_id": tid}, sort=[("order_index", 1)])
+    if existing:
+        return existing
+    stage = StageDoc(
+        tournament_id=tid,
+        name="Main Stage" if fmt == "battle_royale" else "Main Bracket",
+        order_index=1,
+        stage_type=fmt,
+        status="scheduled",
+    )
+    doc = stage.to_mongo()
+    await db.stages.insert_one(doc)
+    return doc
+
+
+def _match_participant_by_key(
+    eligible: List[Dict[str, Any]], key: str
+) -> Optional[Dict[str, Any]]:
+    k = str(key or "").strip()
+    if not k:
+        return None
+    for p in eligible:
+        if k in {
+            str(p.get("participant_key") or ""),
+            str(p.get("team_id") or ""),
+            str(p.get("user_id") or ""),
+            str(p.get("username") or ""),
+        }:
+            return p
+    return None
+
+
+async def create_format_round(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    *,
+    admin_id: str,
+    name: Optional[str] = None,
+    lobby_capacity: Optional[int] = None,
+    notes: Optional[str] = None,
+    status_str: str = "Scheduled",
+    participant_keys: Optional[List[str]] = None,
+    assign_all_parent: bool = False,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    is_solo_doc = bool(
+        tourn_doc.get("is_solo")
+        or str(tourn_doc.get("participation_mode") or "").upper() == "SOLO"
+        or int(tourn_doc.get("team_size") or tourn_doc.get("max_team_size") or 0) == 1
+    )
+
+    async with _get_lock(tid):
+        stage_doc = await _ensure_default_stage(db, tid, fmt)
+        existing_rounds = await db.rounds.find({"tournament_id": tid}).sort("round_number", 1).to_list(length=200)
+        next_num = (max([int(r.get("round_number") or 0) for r in existing_rounds]) + 1) if existing_rounds else 1
+        r_name = (name or "").strip() or f"Round {next_num}"
+        r_status = normalize_round_status_display(status_str)
+
+        eligible = await load_eligible_participants(db, tourn_doc)
+        assigned: List[Dict[str, Any]] = []
+        if assign_all_parent and not participant_keys:
+            assigned = list(eligible)
+        elif participant_keys:
+            for k in participant_keys:
+                found = _match_participant_by_key(eligible, k)
+                if found and all(a["participant_key"] != found["participant_key"] for a in assigned):
+                    assigned.append(found)
+
+        resolved_cap = (
+            int(lobby_capacity)
+            if lobby_capacity is not None and int(lobby_capacity) > 0
+            else (default_br_lobby_capacity(tourn_doc, is_solo=is_solo_doc) if fmt == "battle_royale" else None)
+        )
+        initial_standings: List[Dict[str, Any]] = []
+        if fmt == "battle_royale":
+            initial_standings = _compute_sorted_br_standings([
+                {
+                    "participant_key": p["participant_key"],
+                    "user_id": p["user_id"],
+                    "team_id": p.get("team_id"),
+                    "team_name": p["team_name"],
+                    "username": p["username"],
+                    "roster_user_ids": p.get("roster_user_ids") or [],
+                    "kills": 0,
+                    "placement_points": 0,
+                    "total_points": 0,
+                    "qualified": False,
+                }
+                for p in assigned
+            ])
+
+        now_dt = get_utc_now()
+        r_doc = RoundDoc(
+            tournament_id=tid,
+            stage_id=str(stage_doc["stage_id"]),
+            name=r_name,
+            round_number=next_num,
+            matches_required=0,
+            status=r_status,
+            lobby_capacity=resolved_cap,
+            notes=(notes or "").strip() or None,
+            participants=assigned,
+            standings=initial_standings,
+            created_at=now_dt,
+            updated_at=now_dt,
+        ).to_mongo()
+        await db.rounds.insert_one(r_doc)
+
+        if r_status == "Live":
+            await db.tournaments.update_one(
+                {"_id": tourn_doc["_id"]},
+                {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
+            )
+
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=r_doc["round_id"],
+            action="CREATE_ROUND",
+            actor_admin_id=admin_id,
+            new_value={"name": r_name, "format": fmt, "status": r_status, "participants_count": len(assigned)},
+            reason=f"Created {fmt} round without sub-matches",
+        )
+        await emit_tournament_event(
+            "ROUND_CREATED",
+            tid,
+            round_id=r_doc["round_id"],
+            payload={"name": r_name, "format": fmt, "status": r_status},
+        )
+        return _clean_doc(r_doc) or {}
+
+
+async def update_format_round(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    round_id: str,
+    *,
+    admin_id: str,
+    name: Optional[str] = None,
+    status_str: Optional[str] = None,
+    lobby_capacity: Optional[int] = None,
+    notes: Optional[str] = None,
+    participant_keys: Optional[List[str]] = None,
+    standings: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    cfg = tourn_doc.get("format_config") or {}
+    ppk = float(cfg.get("points_per_kill") if cfg.get("points_per_kill") is not None else 1.0)
+
+    async with _get_lock(tid):
+        r_doc = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": round_id}, {"round_id": round_id}]})
+        if not r_doc:
+            raise HTTPException(status_code=404, detail="Round not found")
+
+        now_dt = get_utc_now()
+        updates: Dict[str, Any] = {"updated_at": now_dt}
+        if name is not None:
+            clean_name = name.strip()
+            if not clean_name:
+                raise HTTPException(status_code=422, detail="Round name cannot be empty.")
+            updates["name"] = clean_name
+        if status_str is not None:
+            updates["status"] = normalize_round_status_display(status_str)
+        if lobby_capacity is not None:
+            updates["lobby_capacity"] = max(2, int(lobby_capacity))
+        if notes is not None:
+            updates["notes"] = notes.strip() or None
+
+        cur_participants = list(r_doc.get("participants") or [])
+        cur_standings = list(r_doc.get("standings") or [])
+
+        if participant_keys is not None:
+            eligible = await load_eligible_participants(db, tourn_doc)
+            existing_pool = {p["participant_key"]: p for p in cur_participants if p.get("participant_key")}
+            for ep in eligible:
+                existing_pool.setdefault(ep["participant_key"], ep)
+            new_participants: List[Dict[str, Any]] = []
+            for k in participant_keys:
+                matched = _match_participant_by_key(list(existing_pool.values()), k)
+                if matched and all(x["participant_key"] != matched["participant_key"] for x in new_participants):
+                    new_participants.append(matched)
+            updates["participants"] = new_participants
+            cur_participants = new_participants
+
+            if fmt == "battle_royale" and standings is None:
+                old_by_key = {str(row.get("participant_key")): row for row in cur_standings}
+                rebuilt = []
+                for p in new_participants:
+                    pk = p["participant_key"]
+                    if pk in old_by_key:
+                        rebuilt.append(old_by_key[pk])
+                    else:
+                        rebuilt.append({
+                            "participant_key": pk,
+                            "user_id": p["user_id"],
+                            "team_id": p.get("team_id"),
+                            "team_name": p["team_name"],
+                            "username": p["username"],
+                            "roster_user_ids": p.get("roster_user_ids") or [],
+                            "kills": 0,
+                            "placement_points": 0,
+                            "total_points": 0,
+                            "qualified": False,
+                        })
+                updates["standings"] = _compute_sorted_br_standings(rebuilt, points_per_kill=ppk)
+
+        if standings is not None:
+            if fmt != "battle_royale":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Direct round standings apply to Battle Royale rounds only.",
+                )
+            sorted_st = _compute_sorted_br_standings(standings, points_per_kill=ppk)
+            updates["standings"] = sorted_st
+            # Sync participants list cleanly from standings entries
+            if participant_keys is None:
+                updates["participants"] = [
+                    {
+                        "participant_key": row["participant_key"],
+                        "user_id": row["user_id"],
+                        "team_id": row.get("team_id"),
+                        "team_name": row["team_name"],
+                        "username": row["username"],
+                        "roster_user_ids": row.get("roster_user_ids") or [],
+                    }
+                    for row in sorted_st
+                ]
+
+        await db.rounds.update_one({"_id": r_doc["_id"]}, {"$set": updates})
+        if updates.get("status") == "Live":
+            await db.tournaments.update_one(
+                {"_id": tourn_doc["_id"]},
+                {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
+            )
+
+        updated = await db.rounds.find_one({"_id": r_doc["_id"]})
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=str(r_doc["round_id"]),
+            action="UPDATE_ROUND",
+            actor_admin_id=admin_id,
+            new_value=_clean_doc(updates),
+            reason="Updated round configuration / standings",
+        )
+        await emit_tournament_event(
+            "STANDINGS_RECALCULATED" if standings is not None else "ROUND_UPDATED",
+            tid,
+            round_id=str(r_doc["round_id"]),
+            payload={"status": (updated or {}).get("status"), "format": fmt},
+        )
+        return _clean_doc(updated) or {}
+
+
+async def delete_format_round(
+    db: AsyncIOMotorDatabase, tournament_id: str, round_id: str, *, admin_id: str
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+
+    async with _get_lock(tid):
+        r_doc = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": round_id}, {"round_id": round_id}]})
+        if not r_doc:
+            raise HTTPException(status_code=404, detail="Round not found")
+        canon_rid = str(r_doc.get("round_id") or r_doc["_id"])
+        round_matches = await db.matches.find({"tournament_id": tid, "round_id": canon_rid}).to_list(length=500)
+        m_ids = [str(m.get("match_id") or m["_id"]) for m in round_matches]
+        if m_ids:
+            await db.match_participants.delete_many({"tournament_id": tid, "match_id": {"$in": m_ids}})
+            await db.matches.delete_many({"tournament_id": tid, "round_id": canon_rid})
+        await db.rounds.delete_one({"_id": r_doc["_id"]})
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=canon_rid,
+            action="DELETE_ROUND",
+            actor_admin_id=admin_id,
+            previous_value={"name": r_doc.get("name")},
+            reason="Deleted round",
+        )
+        await emit_tournament_event("ROUND_DELETED", tid, round_id=canon_rid, payload={})
+        return {"status": "deleted", "tournament_id": tid, "round_id": canon_rid}
+
+
+async def advance_round_competitors(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    source_round_id: str,
+    *,
+    admin_id: str,
+    top_n: Optional[int] = None,
+    qualified_only: bool = True,
+    target_round_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    is_solo_doc = bool(
+        tourn_doc.get("is_solo")
+        or str(tourn_doc.get("participation_mode") or "").upper() == "SOLO"
+        or int(tourn_doc.get("team_size") or tourn_doc.get("max_team_size") or 0) == 1
+    )
+
+    async with _get_lock(tid):
+        src_round = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": source_round_id}, {"round_id": source_round_id}]})
+        if not src_round:
+            raise HTTPException(status_code=404, detail="Source round not found")
+        src_rid = str(src_round["round_id"])
+        now_dt = get_utc_now()
+
+        if fmt == "battle_royale":
+            sorted_rows = _compute_sorted_br_standings(src_round.get("standings") or [])
+            if not sorted_rows:
+                raise HTTPException(status_code=400, detail="Source Battle Royale round has no standings entries to advance.")
+            if top_n is not None and int(top_n) > 0:
+                chosen = sorted_rows[: int(top_n)]
+                chosen_keys = {r["participant_key"] for r in chosen}
+                for row in sorted_rows:
+                    row["qualified"] = row["participant_key"] in chosen_keys
+                await db.rounds.update_one(
+                    {"_id": src_round["_id"]},
+                    {"$set": {"standings": sorted_rows, "updated_at": now_dt}},
+                )
+            elif qualified_only:
+                chosen = [r for r in sorted_rows if r.get("qualified")]
+            else:
+                chosen = sorted_rows
+
+            if not chosen:
+                raise HTTPException(status_code=400, detail="No qualified participants selected or available to advance.")
+
+            next_participants = [
+                {
+                    "participant_key": r["participant_key"],
+                    "user_id": r["user_id"],
+                    "team_id": r.get("team_id"),
+                    "team_name": r["team_name"],
+                    "username": r["username"],
+                    "roster_user_ids": r.get("roster_user_ids") or [],
+                }
+                for r in chosen
+            ]
+            next_standings = _compute_sorted_br_standings([
+                {**p, "kills": 0, "placement_points": 0, "total_points": 0, "qualified": False}
+                for p in next_participants
+            ])
+
+            if target_round_id:
+                tgt = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": target_round_id}, {"round_id": target_round_id}]})
+                if not tgt:
+                    raise HTTPException(status_code=404, detail="Target round not found")
+                await db.rounds.update_one(
+                    {"_id": tgt["_id"]},
+                    {"$set": {"participants": next_participants, "standings": next_standings, "updated_at": now_dt}},
+                )
+                target_out = await db.rounds.find_one({"_id": tgt["_id"]})
+            else:
+                stage_doc = await _ensure_default_stage(db, tid, fmt)
+                all_rounds = await db.rounds.find({"tournament_id": tid}).sort("round_number", 1).to_list(length=200)
+                next_num = (max([int(r.get("round_number") or 0) for r in all_rounds]) + 1) if all_rounds else 2
+                target_doc = RoundDoc(
+                    tournament_id=tid,
+                    stage_id=str(stage_doc["stage_id"]),
+                    name=f"Round {next_num}",
+                    round_number=next_num,
+                    matches_required=0,
+                    status="Scheduled",
+                    lobby_capacity=src_round.get("lobby_capacity") or default_br_lobby_capacity(tourn_doc, is_solo=is_solo_doc),
+                    participants=next_participants,
+                    standings=next_standings,
+                    created_at=now_dt,
+                    updated_at=now_dt,
+                ).to_mongo()
+                await db.rounds.insert_one(target_doc)
+                target_out = target_doc
+
+            await write_audit_log(
+                db,
+                tournament_id=tid,
+                round_id=str(target_out["round_id"]),
+                action="ADVANCE_ROUND",
+                actor_admin_id=admin_id,
+                new_value={"source_round_id": src_rid, "advanced_count": len(next_participants)},
+                reason="Advanced Battle Royale participants to next round (no sub-matches)",
+            )
+            await emit_tournament_event(
+                "ROUND_ADVANCED",
+                tid,
+                round_id=str(target_out["round_id"]),
+                payload={"source_round_id": src_rid, "advanced_count": len(next_participants)},
+            )
+            return {
+                "status": "advanced",
+                "format": "battle_royale",
+                "advanced_count": len(next_participants),
+                "target_round": _clean_doc(target_out),
+            }
+
+        # Elimination advancement from winners in source round
+        src_matches = await db.matches.find({"tournament_id": tid, "round_id": src_rid}).sort("match_number", 1).to_list(length=500)
+        if not src_matches:
+            raise HTTPException(status_code=400, detail="Source Elimination round has no matches.")
+
+        src_parts = await db.match_participants.find({"tournament_id": tid, "round_id": src_rid}).to_list(length=2000)
+        parts_by_mid: Dict[str, List[Dict[str, Any]]] = {}
+        for p in src_parts:
+            parts_by_mid.setdefault(str(p.get("match_id")), []).append(p)
+
+        winners: List[Dict[str, Any]] = []
+        for m in src_matches:
+            mid = str(m.get("match_id") or m["_id"])
+            w_pid = m.get("winner_participant_id")
+            m_parts = parts_by_mid.get(mid, [])
+            w_doc = next((p for p in m_parts if p.get("participant_id") == w_pid), None) if w_pid else None
+            if w_doc:
+                p_key = f"team:{w_doc['team_id']}" if w_doc.get("team_id") else f"user:{w_doc['user_id']}"
+                winners.append({
+                    "participant_key": p_key,
+                    "user_id": w_doc["user_id"],
+                    "team_id": w_doc.get("team_id"),
+                    "team_name": w_doc["team_name"],
+                    "username": w_doc["username"],
+                    "roster_user_ids": list(w_doc.get("roster_user_ids") or [w_doc["user_id"]]),
+                })
+
+        if not winners:
+            raise HTTPException(status_code=400, detail="No match winners recorded in source round yet.")
+
+        if target_round_id:
+            tgt = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": target_round_id}, {"round_id": target_round_id}]})
+            if not tgt:
+                raise HTTPException(status_code=404, detail="Target round not found")
+            # Clear existing matches inside target round before pairing advanced winners
+            old_ms = await db.matches.find({"tournament_id": tid, "round_id": str(tgt["round_id"])}).to_list(length=500)
+            old_mids = [str(m.get("match_id") or m["_id"]) for m in old_ms]
+            if old_mids:
+                await db.match_participants.delete_many({"tournament_id": tid, "match_id": {"$in": old_mids}})
+                await db.matches.delete_many({"tournament_id": tid, "round_id": str(tgt["round_id"])})
+            target_doc = tgt
+        else:
+            stage_doc = await _ensure_default_stage(db, tid, fmt)
+            all_rounds = await db.rounds.find({"tournament_id": tid}).sort("round_number", 1).to_list(length=200)
+            next_num = (max([int(r.get("round_number") or 0) for r in all_rounds]) + 1) if all_rounds else 2
+            next_name = "Final" if len(winners) <= 2 else f"Round {next_num}"
+            target_doc = RoundDoc(
+                tournament_id=tid,
+                stage_id=str(stage_doc["stage_id"]),
+                name=next_name,
+                round_number=next_num,
+                matches_required=math.ceil(len(winners) / 2),
+                status="Scheduled",
+                created_at=now_dt,
+                updated_at=now_dt,
+            ).to_mongo()
+            await db.rounds.insert_one(target_doc)
+
+        created_matches = await _insert_paired_elimination_matches(
+            db,
+            tid=tid,
+            stage_id=str(target_doc["stage_id"]),
+            round_id=str(target_doc["round_id"]),
+            competitors=winners,
+            now_dt=now_dt,
+        )
+        await db.rounds.update_one(
+            {"_id": target_doc["_id"]},
+            {"$set": {"matches_required": len(created_matches), "updated_at": now_dt}},
+        )
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=str(target_doc["round_id"]),
+            action="ADVANCE_ROUND",
+            actor_admin_id=admin_id,
+            new_value={"source_round_id": src_rid, "winners_count": len(winners), "matches_created": len(created_matches)},
+            reason="Advanced Elimination match winners to next round",
+        )
+        await emit_tournament_event(
+            "ROUND_ADVANCED",
+            tid,
+            round_id=str(target_doc["round_id"]),
+            payload={"source_round_id": src_rid, "winners_count": len(winners)},
+        )
+        return {
+            "status": "advanced",
+            "format": "elimination",
+            "advanced_count": len(winners),
+            "target_round": _clean_doc(target_doc),
+            "matches": [sanitize_match_for_public(m) for m in created_matches],
+        }
+
+
+async def _insert_paired_elimination_matches(
+    db: AsyncIOMotorDatabase,
+    *,
+    tid: str,
+    stage_id: str,
+    round_id: str,
+    competitors: List[Dict[str, Any]],
+    now_dt: datetime,
+    start_match_number: int = 1,
+) -> List[Dict[str, Any]]:
+    created_matches: List[Dict[str, Any]] = []
+    match_num = start_match_number
+    for idx in range(0, len(competitors), 2):
+        c_a = competitors[idx]
+        c_b = competitors[idx + 1] if (idx + 1) < len(competitors) else None
+        is_bye = c_b is None
+        m_doc = EngineMatchDoc(
+            tournament_id=tid,
+            stage_id=stage_id,
+            round_id=round_id,
+            match_number=match_num,
+            label=f"Match {match_num}",
+            status="Approved" if is_bye else MATCH_STATUS_SCHEDULED,
+            is_bye=is_bye,
+            created_at=now_dt,
+            updated_at=now_dt,
+        )
+        part_a = MatchParticipantDoc(
+            tournament_id=tid,
+            stage_id=stage_id,
+            round_id=round_id,
+            match_id=m_doc.match_id,
+            slot="slot_a",
+            user_id=c_a["user_id"],
+            roster_user_ids=list(c_a.get("roster_user_ids") or [c_a["user_id"]]),
+            team_id=c_a.get("team_id"),
+            team_name=c_a["team_name"],
+            username=c_a["username"],
+        )
+        parts_to_insert = [part_a.to_mongo()]
+        if c_b is not None:
+            part_b = MatchParticipantDoc(
+                tournament_id=tid,
+                stage_id=stage_id,
+                round_id=round_id,
+                match_id=m_doc.match_id,
+                slot="slot_b",
+                user_id=c_b["user_id"],
+                roster_user_ids=list(c_b.get("roster_user_ids") or [c_b["user_id"]]),
+                team_id=c_b.get("team_id"),
+                team_name=c_b["team_name"],
+                username=c_b["username"],
+            )
+            parts_to_insert.append(part_b.to_mongo())
+        else:
+            m_doc.winner_participant_id = part_a.participant_id
+
+        m_dict = m_doc.to_mongo()
+        await db.matches.insert_one(m_dict)
+        await db.match_participants.insert_many(parts_to_insert)
+        m_dict["participants"] = parts_to_insert
+        created_matches.append(m_dict)
+        match_num += 1
+    return created_matches
+
+
+async def create_elimination_match_in_round(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    round_id: str,
+    *,
+    admin_id: str,
+    competitor_a_id: Optional[str] = None,
+    competitor_b_id: Optional[str] = None,
+    is_bye: bool = False,
+    label: Optional[str] = None,
+    status_str: str = "Scheduled",
+    auto_pair: bool = False,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    if fmt != "elimination":
+        raise HTTPException(
+            status_code=400,
+            detail="Battle Royale tournaments consist of Rounds only and cannot contain sub-matches.",
+        )
+
+    async with _get_lock(tid):
+        r_doc = await db.rounds.find_one({"tournament_id": tid, "$or": [{"_id": round_id}, {"round_id": round_id}]})
+        if not r_doc:
+            raise HTTPException(status_code=404, detail="Round not found")
+        canon_rid = str(r_doc["round_id"])
+        stage_id = str(r_doc.get("stage_id") or (await _ensure_default_stage(db, tid, fmt))["stage_id"])
+        eligible = await load_eligible_participants(db, tourn_doc)
+        now_dt = get_utc_now()
+
+        existing_in_round = await db.matches.find({"tournament_id": tid, "round_id": canon_rid}).sort("match_number", 1).to_list(length=500)
+        next_match_num = (max([int(m.get("match_number") or 0) for m in existing_in_round]) + 1) if existing_in_round else 1
+
+        if auto_pair:
+            if not eligible:
+                raise HTTPException(status_code=400, detail="No registered participants available to pair.")
+            created = await _insert_paired_elimination_matches(
+                db,
+                tid=tid,
+                stage_id=stage_id,
+                round_id=canon_rid,
+                competitors=eligible,
+                now_dt=now_dt,
+                start_match_number=next_match_num,
+            )
+            await db.rounds.update_one(
+                {"_id": r_doc["_id"]},
+                {"$set": {"matches_required": len(existing_in_round) + len(created), "updated_at": now_dt}},
+            )
+            await write_audit_log(
+                db,
+                tournament_id=tid,
+                round_id=canon_rid,
+                action="AUTO_PAIR_ELIMINATION_MATCHES",
+                actor_admin_id=admin_id,
+                new_value={"matches_created": len(created)},
+                reason="Auto-paired Elimination matches in round",
+            )
+            await emit_tournament_event("MATCH_CREATED", tid, round_id=canon_rid, payload={"count": len(created)})
+            return {"status": "created", "matches": [sanitize_match_for_public(m) for m in created]}
+
+        c_a = _match_participant_by_key(eligible, competitor_a_id) if competitor_a_id else None
+        c_b = _match_participant_by_key(eligible, competitor_b_id) if (competitor_b_id and not is_bye) else None
+        if c_a and c_b and c_a["participant_key"] == c_b["participant_key"]:
+            raise HTTPException(status_code=422, detail="Competitor A and Competitor B cannot be the same participant.")
+
+        clean_status = normalize_round_status_display(status_str)
+        if is_bye and c_a:
+            clean_status = "Approved"
+        m_label = (label or "").strip() or f"Match {next_match_num}"
+        m_doc = EngineMatchDoc(
+            tournament_id=tid,
+            stage_id=stage_id,
+            round_id=canon_rid,
+            match_number=next_match_num,
+            label=m_label,
+            status=clean_status,
+            is_bye=bool(is_bye),
+            created_at=now_dt,
+            updated_at=now_dt,
+        )
+        parts_to_insert: List[Dict[str, Any]] = []
+        if c_a is not None:
+            pa = MatchParticipantDoc(
+                tournament_id=tid,
+                stage_id=stage_id,
+                round_id=canon_rid,
+                match_id=m_doc.match_id,
+                slot="slot_a",
+                user_id=c_a["user_id"],
+                roster_user_ids=list(c_a.get("roster_user_ids") or [c_a["user_id"]]),
+                team_id=c_a.get("team_id"),
+                team_name=c_a["team_name"],
+                username=c_a["username"],
+            )
+            parts_to_insert.append(pa.to_mongo())
+            if is_bye:
+                m_doc.winner_participant_id = pa.participant_id
+        if c_b is not None:
+            pb = MatchParticipantDoc(
+                tournament_id=tid,
+                stage_id=stage_id,
+                round_id=canon_rid,
+                match_id=m_doc.match_id,
+                slot="slot_b",
+                user_id=c_b["user_id"],
+                roster_user_ids=list(c_b.get("roster_user_ids") or [c_b["user_id"]]),
+                team_id=c_b.get("team_id"),
+                team_name=c_b["team_name"],
+                username=c_b["username"],
+            )
+            parts_to_insert.append(pb.to_mongo())
+
+        m_dict = m_doc.to_mongo()
+        await db.matches.insert_one(m_dict)
+        if parts_to_insert:
+            await db.match_participants.insert_many(parts_to_insert)
+        await db.rounds.update_one(
+            {"_id": r_doc["_id"]},
+            {"$set": {"matches_required": len(existing_in_round) + 1, "updated_at": now_dt}},
+        )
+        if clean_status == "Live":
+            await db.tournaments.update_one(
+                {"_id": tourn_doc["_id"]},
+                {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
+            )
+
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=canon_rid,
+            match_id=m_doc.match_id,
+            action="CREATE_ELIMINATION_MATCH",
+            actor_admin_id=admin_id,
+            new_value={"label": m_label, "status": clean_status, "slots": len(parts_to_insert)},
+            reason="Created head-to-head Elimination match",
+        )
+        await emit_tournament_event("MATCH_CREATED", tid, round_id=canon_rid, match_id=m_doc.match_id, payload={"label": m_label})
+        out = sanitize_match_for_public(m_dict)
+        out["participants"] = [_clean_doc(p) for p in parts_to_insert]
+        return out
+
+
+async def update_elimination_match_details(
+    db: AsyncIOMotorDatabase,
+    tournament_id: str,
+    match_id: str,
+    *,
+    admin_id: str,
+    status_str: Optional[str] = None,
+    score_a: Optional[int] = None,
+    score_b: Optional[int] = None,
+    winner_id: Optional[str] = None,
+    competitor_a_id: Optional[str] = None,
+    competitor_b_id: Optional[str] = None,
+    is_bye: Optional[bool] = None,
+    label: Optional[str] = None,
+    room_id: Optional[str] = None,
+    room_password: Optional[str] = None,
+    stream_url: Optional[str] = None,
+    clear_competitor_a: bool = False,
+    clear_competitor_b: bool = False,
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+    fmt = normalize_format_string(tourn_doc.get("format") or tourn_doc.get("match_structure"))
+    if fmt != "elimination":
+        raise HTTPException(
+            status_code=400,
+            detail="Battle Royale tournaments do not support individual head-to-head matches.",
+        )
+
+    async with _get_lock(tid):
+        m_doc = await db.matches.find_one({
+            "tournament_id": tid,
+            "$or": [{"_id": match_id}, {"match_id": match_id}],
+        })
+        if not m_doc:
+            raise HTTPException(status_code=404, detail="Match not found")
+        m_id_canon = str(m_doc.get("match_id") or m_doc["_id"])
+        round_id = str(m_doc.get("round_id"))
+        stage_id = str(m_doc.get("stage_id"))
+        now_dt = get_utc_now()
+
+        updates: Dict[str, Any] = {"updated_at": now_dt}
+        if label is not None and label.strip():
+            updates["label"] = label.strip()
+        if score_a is not None:
+            updates["score_a"] = int(score_a)
+        if score_b is not None:
+            updates["score_b"] = int(score_b)
+        if is_bye is not None:
+            updates["is_bye"] = bool(is_bye)
+        if room_id is not None or room_password is not None:
+            existing_creds = dict(m_doc.get("room_credentials") or {})
+            updates["room_credentials"] = {
+                "room_id": room_id if room_id is not None else existing_creds.get("room_id"),
+                "room_password": room_password if room_password is not None else existing_creds.get("room_password"),
+            }
+        if stream_url is not None:
+            validated_url = validate_broadcast_url(stream_url) if stream_url.strip() else None
+            bcast = dict(tourn_doc.get("broadcast") or {"overlay_enabled": True})
+            bcast["stream_url"] = validated_url
+            bcast["featured_match_id"] = m_id_canon
+            await db.tournaments.update_one(
+                {"_id": tourn_doc["_id"]},
+                {"$set": {"broadcast": bcast, "live_stream_url": validated_url, "updated_at": now_dt}},
+            )
+
+        eligible = await load_eligible_participants(db, tourn_doc)
+        if clear_competitor_a:
+            await db.match_participants.delete_many({"tournament_id": tid, "match_id": m_id_canon, "slot": "slot_a"})
+        elif competitor_a_id is not None:
+            c_a = _match_participant_by_key(eligible, competitor_a_id)
+            if not c_a:
+                raise HTTPException(status_code=404, detail="Competitor A not found in tournament participants.")
+            await db.match_participants.delete_many({"tournament_id": tid, "match_id": m_id_canon, "slot": "slot_a"})
+            await db.match_participants.insert_one(
+                MatchParticipantDoc(
+                    tournament_id=tid,
+                    stage_id=stage_id,
+                    round_id=round_id,
+                    match_id=m_id_canon,
+                    slot="slot_a",
+                    user_id=c_a["user_id"],
+                    roster_user_ids=list(c_a.get("roster_user_ids") or [c_a["user_id"]]),
+                    team_id=c_a.get("team_id"),
+                    team_name=c_a["team_name"],
+                    username=c_a["username"],
+                ).to_mongo()
+            )
+
+        if clear_competitor_b:
+            await db.match_participants.delete_many({"tournament_id": tid, "match_id": m_id_canon, "slot": "slot_b"})
+        elif competitor_b_id is not None:
+            c_b = _match_participant_by_key(eligible, competitor_b_id)
+            if not c_b:
+                raise HTTPException(status_code=404, detail="Competitor B not found in tournament participants.")
+            await db.match_participants.delete_many({"tournament_id": tid, "match_id": m_id_canon, "slot": "slot_b"})
+            await db.match_participants.insert_one(
+                MatchParticipantDoc(
+                    tournament_id=tid,
+                    stage_id=stage_id,
+                    round_id=round_id,
+                    match_id=m_id_canon,
+                    slot="slot_b",
+                    user_id=c_b["user_id"],
+                    roster_user_ids=list(c_b.get("roster_user_ids") or [c_b["user_id"]]),
+                    team_id=c_b.get("team_id"),
+                    team_name=c_b["team_name"],
+                    username=c_b["username"],
+                ).to_mongo()
+            )
+
+        parts = await db.match_participants.find({"tournament_id": tid, "match_id": m_id_canon}).to_list(length=10)
+        parts.sort(key=lambda p: str(p.get("slot")))
+        if len(parts) > 2:
+            raise HTTPException(status_code=422, detail="Elimination match supports strictly 2 competitor slots.")
+
+        resolved_winner_doc = None
+        if winner_id is not None:
+            clean_wid = winner_id.strip()
+            if clean_wid == "":
+                updates["winner_participant_id"] = None
+            else:
+                for p in parts:
+                    p_key = f"team:{p['team_id']}" if p.get("team_id") else f"user:{p['user_id']}"
+                    if clean_wid in {str(p["participant_id"]), str(p.get("team_id") or ""), str(p["user_id"]), p_key, str(p["slot"])}:
+                        resolved_winner_doc = p
+                        break
+                if not resolved_winner_doc:
+                    raise HTTPException(status_code=422, detail="Winner must be one of the two assigned match competitors.")
+                updates["winner_participant_id"] = resolved_winner_doc["participant_id"]
+                for p in parts:
+                    res_st = "approved" if p["participant_id"] == resolved_winner_doc["participant_id"] else "eliminated"
+                    q_st = "qualified" if res_st == "approved" else "eliminated"
+                    await db.match_participants.update_one(
+                        {"_id": p["_id"]},
+                        {"$set": {"result_status": res_st, "qualification_status": q_st, "is_eliminated": res_st == "eliminated", "updated_at": now_dt}},
+                    )
+
+        if status_str is not None:
+            norm_st = normalize_round_status_display(status_str)
+            updates["status"] = norm_st
+            if norm_st == "Live":
+                await db.tournaments.update_one(
+                    {"_id": tourn_doc["_id"]},
+                    {"$set": {"status": "LIVE", "engine_status": "live", "updated_at": now_dt}},
+                )
+
+        await db.matches.update_one({"_id": m_doc["_id"]}, {"$set": updates})
+        updated_m = await db.matches.find_one({"_id": m_doc["_id"]}) or m_doc
+        updated_parts = await db.match_participants.find({"tournament_id": tid, "match_id": m_id_canon}).to_list(length=10)
+        updated_parts.sort(key=lambda p: str(p.get("slot")))
+
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=round_id,
+            match_id=m_id_canon,
+            action="UPDATE_ELIMINATION_MATCH",
+            actor_admin_id=admin_id,
+            new_value=_clean_doc(updates),
+            reason="Updated head-to-head match details",
+        )
+        await emit_tournament_event(
+            "MATCH_UPDATED",
+            tid,
+            round_id=round_id,
+            match_id=m_id_canon,
+            payload={"status": updated_m.get("status"), "score_a": updated_m.get("score_a"), "score_b": updated_m.get("score_b")},
+        )
+        out = sanitize_match_for_public(updated_m)
+        out["participants"] = [_clean_doc(p) for p in updated_parts]
+        out["room_credentials"] = updated_m.get("room_credentials")
+        return out
+
+
+async def delete_elimination_match(
+    db: AsyncIOMotorDatabase, tournament_id: str, match_id: str, *, admin_id: str
+) -> Dict[str, Any]:
+    tourn_doc = await find_tournament_doc(db, tournament_id)
+    if not tourn_doc:
+        raise HTTPException(status_code=404, detail="Tournament not found")
+    tid = str(tourn_doc.get("_id", tourn_doc.get("id")))
+
+    async with _get_lock(tid):
+        m_doc = await db.matches.find_one({
+            "tournament_id": tid,
+            "$or": [{"_id": match_id}, {"match_id": match_id}],
+        })
+        if not m_doc:
+            raise HTTPException(status_code=404, detail="Match not found")
+        m_id_canon = str(m_doc.get("match_id") or m_doc["_id"])
+        await db.match_participants.delete_many({"tournament_id": tid, "match_id": m_id_canon})
+        await db.matches.delete_one({"_id": m_doc["_id"]})
+        await write_audit_log(
+            db,
+            tournament_id=tid,
+            round_id=str(m_doc.get("round_id")),
+            match_id=m_id_canon,
+            action="DELETE_ELIMINATION_MATCH",
+            actor_admin_id=admin_id,
+            previous_value={"label": m_doc.get("label")},
+            reason="Deleted match",
+        )
+        await emit_tournament_event("MATCH_DELETED", tid, round_id=str(m_doc.get("round_id")), match_id=m_id_canon, payload={})
+        return {"status": "deleted", "tournament_id": tid, "match_id": m_id_canon}
 
 
 async def get_participant_matches(

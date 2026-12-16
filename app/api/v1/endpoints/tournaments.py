@@ -642,35 +642,75 @@ async def get_tournament_by_slug(slug: str, db: AsyncIOMotorDatabase = Depends(g
                 for r, matches in sorted(rounds_map.items())
             ]
 
-    # 2. Registered rosters from database registrations
+    # 2. Registered rosters from database registrations (supports both Team and Solo registrations)
     registered_rosters = []
+    tid_variants: List[Any] = [tid, t.get("slug")]
+    parent_tid = str(t.get("parent_tournament_id") or "").strip()
+    if parent_tid and parent_tid not in tid_variants:
+        tid_variants.append(parent_tid)
+        if ObjectId.is_valid(parent_tid):
+            tid_variants.append(ObjectId(parent_tid))
+    if ObjectId.is_valid(tid):
+        tid_variants.append(ObjectId(tid))
+
     reg_cursor = db.tournament_registrations.find({
-        "$or": [{"tournament_id": tid}, {"tournament_id": t.get("slug")}],
+        "$or": [{"tournament_id": {"$in": tid_variants}}, {"tournament_id": tid}, {"tournament_id": t.get("slug")}],
         "payment_status": {"$in": ["PAID", "FREE"]},
         "status": {"$nin": ["CANCELLED", "WITHDRAWN", "REJECTED", "DELETED"]},
     })
-    registrations = await reg_cursor.to_list(length=100)
+    registrations = await reg_cursor.to_list(length=500)
+    seen_roster_keys = set()
     for reg in registrations:
-        if reg.get("team_id"):
-            team_doc = await db.teams.find_one({"$or": [{"_id": reg["team_id"]}, {"id": reg["team_id"]}]})
+        team_id = reg.get("team_id")
+        player_id = reg.get("player_id") or reg.get("user_id")
+        if team_id:
+            t_key = f"team:{team_id}"
+            if t_key in seen_roster_keys:
+                continue
+            seen_roster_keys.add(t_key)
+            t_or: List[Any] = [{"_id": team_id}, {"id": team_id}]
+            if ObjectId.is_valid(str(team_id)):
+                t_or.append({"_id": ObjectId(str(team_id))})
+            team_doc = await db.teams.find_one({"$or": t_or})
             if team_doc:
                 members_handles = [m.get("game_handle", m.get("username", "player")) if isinstance(m, dict) else getattr(m, "game_handle", "player") for m in team_doc.get("members", [])]
-                cap_user = await db.users.find_one({"$or": [{"_id": team_doc.get("captain_id")}, {"id": team_doc.get("captain_id")}]})
+                cap_id = team_doc.get("captain_id") or player_id
+                cap_user = await db.users.find_one({"$or": [{"_id": cap_id}, {"id": cap_id}, {"clerk_user_id": cap_id}]}) if cap_id else None
                 registered_rosters.append({
                     "tag": team_doc.get("tag", "TEAM"),
-                    "name": team_doc.get("name", "Team"),
-                    "captain": cap_user.get("username", "Captain") if cap_user else "Captain",
+                    "name": team_doc.get("name") or reg.get("team_name") or "Team",
+                    "captain": (cap_user.get("username") if cap_user else None) or team_doc.get("captain_username") or "Captain",
                     "members": members_handles,
                     "logo_url": team_doc.get("logo_url"),
                 })
-        elif reg.get("player_id"):
-            p_user = await db.users.find_one({"$or": [{"_id": reg["player_id"]}, {"id": reg["player_id"]}]})
-            p_name = p_user.get("display_name") or p_user.get("username", "Contender") if p_user else "Contender"
+            else:
+                registered_rosters.append({
+                    "tag": "TEAM",
+                    "name": reg.get("team_name") or f"Team {team_id}",
+                    "captain": reg.get("username") or "Captain",
+                    "members": [],
+                })
+        elif player_id:
+            u_key = f"user:{player_id}"
+            if u_key in seen_roster_keys:
+                continue
+            seen_roster_keys.add(u_key)
+            u_or: List[Any] = [{"_id": player_id}, {"id": player_id}, {"clerk_user_id": player_id}]
+            if ObjectId.is_valid(str(player_id)):
+                u_or.append({"_id": ObjectId(str(player_id))})
+            p_user = await db.users.find_one({"$or": u_or})
+            p_name = (
+                (p_user.get("display_name") or p_user.get("username") if p_user else None)
+                or reg.get("team_name")
+                or reg.get("username")
+                or "Contender"
+            )
+            p_uname = (p_user.get("username") if p_user else None) or reg.get("username") or p_name
             registered_rosters.append({
                 "tag": "SOLO",
                 "name": p_name,
-                "captain": p_name,
-                "members": [p_name],
+                "captain": p_uname,
+                "members": [p_uname],
                 "avatar_url": p_user.get("avatar_url") if p_user else None,
             })
 

@@ -915,3 +915,358 @@ async def test_registration_closed_gate_public_visibility_and_minimal_creation(c
     )
     assert gen_res.status_code == 200
     assert gen_res.json()["participant_count"] == 4
+
+
+@pytest.mark.asyncio
+async def test_format_driven_battle_royale_rounds_no_sub_matches_and_advancement(client, mock_db, monkeypatch):
+    users = await _seed_admin_game_and_players(mock_db, 5, prefix="fdbr")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+
+    parent_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_fdbr_squad",
+        title="BGMI Squad Series",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=25,
+        team_size=4,
+    )
+    # Seed Squad teams linked to tournament_registrations
+    for i, u in enumerate(users, start=1):
+        team_id = f"team_fdbr_{i}"
+        await mock_db.teams.insert_one({
+            "_id": team_id,
+            "id": team_id,
+            "name": f"Squad Alpha {i}",
+            "captain_id": u["id"],
+            "members": [{"user_id": u["id"]}],
+        })
+        await mock_db.tournament_registrations.insert_one({
+            "_id": f"reg_fdbr_{i}",
+            "tournament_id": parent_tid,
+            "team_id": team_id,
+            "player_id": u["id"],
+            "user_id": u["id"],
+            "payment_status": "PAID",
+            "status": "CONFIRMED",
+            "seed": i,
+        })
+
+    sched = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": parent_tid, "format": "battle_royale"},
+        headers=admin_hdr,
+    )
+    assert sched.status_code == 201, sched.text
+    assert sched.json()["default_lobby_capacity"] == 25
+
+    # Create Round 1 inheriting all parent participants; zero sub-matches allowed
+    r1_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds",
+        json={"name": "Round 1", "status": "Live", "assign_all_parent": True, "notes": "Erangel"},
+        headers=admin_hdr,
+    )
+    assert r1_res.status_code == 201, r1_res.text
+    r1 = r1_res.json()
+    r1_id = r1["round_id"]
+    assert r1["lobby_capacity"] == 25
+    assert r1["status"] == "Live"
+    assert len(r1["standings"]) == 5
+    assert await mock_db.matches.count_documents({"tournament_id": parent_tid}) == 0
+
+    # Creating a sub-match on a Battle Royale round must fail closed (400)
+    bad_match = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}/matches",
+        json={"auto_pair": True},
+        headers=admin_hdr,
+    )
+    assert bad_match.status_code == 400
+
+    # Update standings (kills, placement_points, total_points auto-computed & sorted)
+    updated_rows = []
+    for idx, row in enumerate(r1["standings"], start=1):
+        # Reverse points so team 5 finishes Rank 1, team 1 Rank 5
+        kills = idx * 2
+        place = idx * 5
+        updated_rows.append({
+            "participant_key": row["participant_key"],
+            "kills": kills,
+            "placement_points": place,
+            "auto_compute_total": True,
+            "qualified": idx >= 3,
+        })
+
+    upd_res = await client.patch(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}",
+        json={"status": "Completed", "standings": updated_rows},
+        headers=admin_hdr,
+    )
+    assert upd_res.status_code == 200, upd_res.text
+    r1_updated = upd_res.json()
+    assert r1_updated["status"] == "Completed"
+    assert r1_updated["standings"][0]["rank"] == 1
+    assert r1_updated["standings"][0]["total_points"] == 35  # 5*2 kills + 5*5 placement
+
+    # Public /structure returns Rounds without sub-matches and sorted standings
+    pub_struct = await client.get(f"/api/v1/tournaments/{parent_tid}/structure")
+    assert pub_struct.status_code == 200
+    s_data = pub_struct.json()
+    assert s_data["tournament"]["format"] == "battle_royale"
+    assert len(s_data["rounds"]) == 1
+    assert s_data["rounds"][0]["matches"] == []
+    assert s_data["rounds"][0]["standings"][0]["rank"] == 1
+
+    pub_lb = await client.get(f"/api/v1/tournaments/{parent_tid}/leaderboards")
+    assert pub_lb.status_code == 200
+    assert pub_lb.json()["standings"][0]["total_points"] == 35
+
+    # Advance Top 3 to Round 2 (creates Round 2 automatically, still 0 sub-matches)
+    adv_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}/advance",
+        json={"top_n": 3},
+        headers=admin_hdr,
+    )
+    assert adv_res.status_code == 200, adv_res.text
+    r2 = adv_res.json()["target_round"]
+    assert len(r2["standings"]) == 3
+    assert await mock_db.matches.count_documents({"tournament_id": parent_tid}) == 0
+    assert any(ev[0] == "STANDINGS_RECALCULATED" for ev in ws_events)
+    assert any(ev[0] == "ROUND_ADVANCED" for ev in ws_events)
+
+    # Delete Round 2
+    del_res = await client.delete(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r2['round_id']}",
+        headers=admin_hdr,
+    )
+    assert del_res.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_format_driven_elimination_rounds_matches_scores_and_winner_advancement(client, mock_db, monkeypatch):
+    users = await _seed_admin_game_and_players(mock_db, 4, prefix="fdel")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+    ws_events = []
+
+    async def _capture_ws(event_type: str, tournament_id: str, **kwargs):
+        ws_events.append((event_type, tournament_id, kwargs))
+
+    import app.services.tournament_engine as svc_te
+    monkeypatch.setattr(svc_te, "emit_tournament_event", _capture_ws)
+
+    parent_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_fdel_val",
+        title="Valorant 5v5 Open",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=8,
+        team_size=5,
+    )
+    team_keys = []
+    for i, u in enumerate(users, start=1):
+        team_id = f"team_fdel_{i}"
+        await mock_db.teams.insert_one({
+            "_id": team_id,
+            "id": team_id,
+            "name": f"Roster {i}",
+            "captain_id": u["id"],
+            "members": [{"user_id": u["id"]}],
+        })
+        await mock_db.tournament_registrations.insert_one({
+            "_id": f"reg_fdel_{i}",
+            "tournament_id": parent_tid,
+            "team_id": team_id,
+            "player_id": u["id"],
+            "user_id": u["id"],
+            "payment_status": "PAID",
+            "status": "CONFIRMED",
+            "seed": i,
+        })
+        team_keys.append(f"team:{team_id}")
+
+    sched = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": parent_tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+    assert sched.status_code == 201
+
+    r1_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds",
+        json={"name": "Semi-finals", "status": "Live"},
+        headers=admin_hdr,
+    )
+    assert r1_res.status_code == 201
+    r1_id = r1_res.json()["round_id"]
+
+    # Reject identical competitor slots
+    dup_slot = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}/matches",
+        json={"competitor_a_id": team_keys[0], "competitor_b_id": team_keys[0]},
+        headers=admin_hdr,
+    )
+    assert dup_slot.status_code in (400, 422)
+
+    # Create 2 manual head-to-head matches (strictly 2 competitor slots)
+    m1_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}/matches",
+        json={"competitor_a_id": team_keys[0], "competitor_b_id": team_keys[1], "status": "Live"},
+        headers=admin_hdr,
+    )
+    assert m1_res.status_code == 201, m1_res.text
+    m1_id = m1_res.json()["match_id"]
+
+    m2_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}/matches",
+        json={"competitor_a_id": team_keys[2], "competitor_b_id": team_keys[3], "status": "Live"},
+        headers=admin_hdr,
+    )
+    assert m2_res.status_code == 201, m2_res.text
+    m2_id = m2_res.json()["match_id"]
+
+    # Update scores & winners on Match 1 and Match 2
+    u1 = await client.patch(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/matches/{m1_id}",
+        json={"status": "Completed", "score_a": 13, "score_b": 7, "winner_id": team_keys[0]},
+        headers=admin_hdr,
+    )
+    assert u1.status_code == 200, u1.text
+    u2 = await client.patch(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/matches/{m2_id}",
+        json={"status": "Completed", "score_a": 10, "score_b": 13, "winner_id": team_keys[3]},
+        headers=admin_hdr,
+    )
+    assert u2.status_code == 200, u2.text
+
+    # Advance winners to Round 2 (Final) automatically creating paired 2-competitor match
+    adv_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds/{r1_id}/advance",
+        json={},
+        headers=admin_hdr,
+    )
+    assert adv_res.status_code == 200, adv_res.text
+    adv_data = adv_res.json()
+    assert adv_data["advanced_count"] == 2
+    assert len(adv_data["matches"]) == 1
+
+    pub_struct = await client.get(f"/api/v1/tournaments/{parent_tid}/structure")
+    assert pub_struct.status_code == 200
+    rounds = pub_struct.json()["rounds"]
+    assert len(rounds) == 2
+    final_match = rounds[1]["matches"][0]
+    assert {p["participant_key"] for p in final_match["participants"]} == {
+        team_keys[0],
+        team_keys[3],
+    }
+    assert any(ev[0] == "MATCH_UPDATED" for ev in ws_events)
+
+    # Delete a match cleanly
+    del_m = await client.delete(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/matches/{final_match['match_id']}",
+        headers=admin_hdr,
+    )
+    assert del_m.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_solo_parent_inheritance_zero_teams_loads_all_solo_players(client, mock_db):
+    users = await _seed_admin_game_and_players(mock_db, 5, prefix="solop")
+    admin_hdr = _headers("admin_master", "SUPER_ADMIN")
+
+    parent_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_solo_bgmi",
+        title="BGMI Solo Showdown",
+        game="BGMI",
+        game_id="game_bgmi",
+        status="REGISTRATION_CLOSED",
+        max_teams=100,
+        team_size=1,
+    )
+    # Zero docs in mock_db.teams! Pure solo individual player registrations.
+    await _register_players(mock_db, parent_tid, users)
+
+    elig = await client.get("/api/v1/admin/live-tournaments/eligible", headers=admin_hdr)
+    assert elig.status_code == 200
+    match_entry = next(t for t in elig.json()["tournaments"] if t["tournament_id"] == parent_tid)
+    assert match_entry["is_solo"] is True
+    assert match_entry["registered_team_rosters_count"] == 0
+    assert match_entry["registered_players_count"] == 5
+    assert len(match_entry["participants"]) == 5
+    assert match_entry["default_lobby_capacity"] == 100
+
+    # Tournament detail registered_rosters also lists all 5 solo players
+    detail_res = await client.get(f"/api/v1/tournaments/{parent_tid}")
+    assert detail_res.status_code == 200
+    assert len(detail_res.json()["registered_rosters"]) == 5
+
+    # Schedule Solo Battle Royale Live Tournament
+    sched = await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": parent_tid, "format": "battle_royale"},
+        headers=admin_hdr,
+    )
+    assert sched.status_code == 201
+    assert len(sched.json()["participants"]) == 5
+
+    # Admin inherited participants endpoint exposes all 5 solo players
+    parts_res = await client.get(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/participants",
+        headers=admin_hdr,
+    )
+    assert parts_res.status_code == 200
+    assert parts_res.json()["is_solo"] is True
+    assert parts_res.json()["total_participants"] == 5
+
+    # Create Round 1 assigning all solo players
+    r1_res = await client.post(
+        f"/api/v1/admin/live-tournaments/{parent_tid}/rounds",
+        json={"name": "Round 1", "assign_all_parent": True},
+        headers=admin_hdr,
+    )
+    assert r1_res.status_code == 201
+    assert len(r1_res.json()["standings"]) == 5
+
+    # Schedule a second Solo Elimination tournament & auto-pair 4 solo contenders
+    solo_elim_tid = await _seed_parent_tournament(
+        mock_db,
+        "parent_solo_elim",
+        title="Valorant Solo 1v1",
+        game="Valorant",
+        game_id="game_val",
+        status="REGISTRATION_CLOSED",
+        max_teams=16,
+        team_size=1,
+    )
+    await _register_players(mock_db, solo_elim_tid, users[:4])
+    await client.post(
+        "/api/v1/admin/live-tournaments",
+        json={"tournament_id": solo_elim_tid, "format": "elimination"},
+        headers=admin_hdr,
+    )
+    er1 = await client.post(
+        f"/api/v1/admin/live-tournaments/{solo_elim_tid}/rounds",
+        json={"name": "Quarter-finals"},
+        headers=admin_hdr,
+    )
+    assert er1.status_code == 201
+    er1_id = er1.json()["round_id"]
+    auto_m = await client.post(
+        f"/api/v1/admin/live-tournaments/{solo_elim_tid}/rounds/{er1_id}/matches",
+        json={"auto_pair": True},
+        headers=admin_hdr,
+    )
+    assert auto_m.status_code == 201
+    assert len(auto_m.json()["matches"]) == 2
+    for m in auto_m.json()["matches"]:
+        assert len(m["participants"]) == 2
+        assert all(not p.get("team_id") for p in m["participants"])
