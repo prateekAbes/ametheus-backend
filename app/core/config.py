@@ -104,6 +104,8 @@ class Settings(BaseSettings):
     ATTACHMENT_SCANNER_MEMORY: str = "1536m"
     ATTACHMENT_SCANNER_PIDS_LIMIT: int = 64
     ATTACHMENT_SCANNER_TMPFS_SIZE: str = "64m"
+    ATTACHMENT_CLEANUP_USE_SUDO: bool = False
+    ATTACHMENT_CLEANUP_HELPER_PATH: str = "/usr/local/sbin/ametheus-cleanup-test-attachment"
 
     @model_validator(mode="before")
     @classmethod

@@ -1,0 +1,570 @@
+#!/usr/bin/python3 -IBS
+"""Privileged Ametheus test-attachment cleanup entrypoint.
+
+Installed root-only on Ubuntu VPS at:
+  /usr/local/sbin/ametheus-cleanup-test-attachment (0755 root:root)
+
+Dependencies installed root-only on Ubuntu VPS at:
+  /usr/local/lib/ametheus-cleanup/ (0755 root:root, files 0644 root:root)
+
+Security model:
+- Runs under Python isolated, no-bytecode, no-site mode (`-IBS`) using OS
+  `/usr/bin/python3` (`root:root`).
+- Never imports modules from the `ubuntu`-writable application repository.
+- Hardcodes canonical production paths (`/usr/local/sbin/...`, `/usr/local/lib/ametheus-cleanup`,
+  `/var/lib/ametheus-attachments`); never accepts storage/lib paths from env vars or CLI args.
+- Validates root-only non-writable ownership/permissions across the executable, its parent
+  directories, and every imported library dependency before and after importing.
+- Accepts ONLY canonical lowercase UUIDv4 `--attachment-id` and fixed `--scope all-root` (+ `--json`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+TRUSTED_EXECUTABLE_PATH = Path("/usr/local/sbin/ametheus-cleanup-test-attachment")
+TRUSTED_LIB_DIR = Path("/usr/local/lib/ametheus-cleanup")
+TRUSTED_STORAGE_ROOT = Path("/var/lib/ametheus-attachments")
+TRUSTED_SOCKET_PATH = Path("/run/ametheus-scanner/scanner.sock")
+TRUSTED_SCOPE = "all-root"
+
+REQUIRED_DEPENDENCY_DIRS: tuple[str, ...] = (
+    "app",
+    "app/workers",
+)
+REQUIRED_DEPENDENCY_FILES: tuple[str, ...] = (
+    "app/__init__.py",
+    "app/workers/__init__.py",
+    "app/workers/attachment_scanner_worker.py",
+    "app/workers/attachment_cleanup_helper.py",
+)
+
+_CANONICAL_LOWER_UUID4_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+)
+
+
+class BoundarySecurityError(RuntimeError):
+    """Fail-closed exception when the privileged execution boundary is invalid."""
+
+    def __init__(self, reason_code: str, detail: str) -> None:
+        self.reason_code = reason_code
+        self.detail = detail
+        super().__init__(f"{reason_code}: {detail}")
+
+
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
+def _default_geteuid() -> int:
+    geteuid_fn = getattr(os, "geteuid", None)
+    if callable(geteuid_fn):
+        return int(geteuid_fn())
+    return 0
+
+
+def _stdlib_roots() -> tuple[Path, ...]:
+    os_dir = Path(os.__file__).resolve().parent
+    roots = [os_dir]
+    dynload = os_dir / "lib-dynload"
+    if dynload.exists():
+        roots.append(dynload)
+    base_lib = Path(sys.base_prefix).resolve() / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if base_lib not in roots and base_lib.exists():
+        roots.append(base_lib)
+    if os.name == "nt":
+        dlls = Path(sys.base_prefix).resolve() / "DLLs"
+        if dlls.exists():
+            roots.append(dlls)
+    return tuple(roots)
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _ancestor_chain(path: Path, stop_at: Optional[Path] = None) -> list[Path]:
+    """Return paths from stop_at/root down to `path` inclusive, without following symlinks."""
+    chain: list[Path] = []
+    cur = path
+    while True:
+        chain.append(cur)
+        if stop_at is not None and cur == stop_at:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    chain.reverse()
+    return chain
+
+
+def verify_path_chain_root_only(
+    target_path: Path,
+    *,
+    expect_dir: bool,
+    require_executable: bool = False,
+    expected_owner_uid: int = 0,
+    ancestor_stop_at: Optional[Path] = None,
+    allow_root_owned_ancestors_writable_mode: bool = False,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> None:
+    """Verify target_path and every ancestor directory are root-owned, non-writable, and symlink-free."""
+    if not target_path.is_absolute():
+        raise BoundarySecurityError(
+            "HELPER_PATH_INVALID",
+            f"Trusted path must be absolute: {target_path}",
+        )
+
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    chain = _ancestor_chain(target_path, stop_at=ancestor_stop_at)
+    for idx, node in enumerate(chain):
+        is_target = idx == len(chain) - 1
+        try:
+            st = stat_fn(str(node))
+        except FileNotFoundError as exc:
+            raise BoundarySecurityError(
+                "HELPER_PATH_MISSING",
+                f"Required trusted path does not exist: {node}",
+            ) from exc
+        except OSError as exc:
+            raise BoundarySecurityError(
+                "HELPER_PATH_STAT_FAILED",
+                f"Cannot stat trusted path {node}: {exc}",
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            raise BoundarySecurityError(
+                "HELPER_SYMLINK_REJECTED",
+                f"Symlink rejected on trusted boundary path: {node}",
+            )
+
+        if is_target and not expect_dir:
+            if not stat.S_ISREG(st.st_mode):
+                raise BoundarySecurityError(
+                    "HELPER_NOT_REGULAR_FILE",
+                    f"Trusted executable/dependency is not a regular file: {node}",
+                )
+            if posix_checks and require_executable and (st.st_mode & 0o111) == 0:
+                raise BoundarySecurityError(
+                    "HELPER_NOT_EXECUTABLE",
+                    f"Trusted executable lacks execute permissions: {node}",
+                )
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise BoundarySecurityError(
+                    "HELPER_ANCESTOR_NOT_DIR",
+                    f"Trusted boundary ancestor is not a directory: {node}",
+                )
+
+        if posix_checks:
+            if int(st.st_uid) != int(expected_owner_uid):
+                raise BoundarySecurityError(
+                    "HELPER_TAMPERED_OWNER",
+                    f"Untrusted owner UID {st.st_uid} (expected {expected_owner_uid}) on {node}",
+                )
+            if not allow_root_owned_ancestors_writable_mode or is_target:
+                if (st.st_mode & 0o022) != 0:
+                    raise BoundarySecurityError(
+                        "HELPER_TAMPERED_PERMISSIONS",
+                        f"Group/world writable mode {oct(stat.S_IMODE(st.st_mode))} rejected on {node}",
+                    )
+            if int(geteuid_fn()) != int(expected_owner_uid):
+                try:
+                    if access_fn(str(node), os.W_OK):
+                        raise BoundarySecurityError(
+                            "HELPER_WRITABLE_BY_CALLER",
+                            f"Trusted boundary path is writable by non-root caller: {node}",
+                        )
+                except OSError:
+                    pass
+
+
+def sanitize_sys_path(
+    trusted_lib_dir: Path,
+    *,
+    stdlib_roots: Optional[Sequence[Path]] = None,
+) -> list[str]:
+    """Restrict sys.path strictly to trusted_lib_dir and verified OS stdlib directories."""
+    allowed_stdlib = tuple(stdlib_roots) if stdlib_roots is not None else _stdlib_roots()
+    cleaned: list[str] = [str(trusted_lib_dir)]
+    seen: set[str] = {str(trusted_lib_dir)}
+
+    for entry in sys.path:
+        if not entry or entry in (".", "./"):
+            continue
+        try:
+            resolved = Path(entry).resolve()
+        except OSError:
+            continue
+        if any(resolved == root or _is_relative_to(resolved, root) for root in allowed_stdlib):
+            entry_str = str(entry)
+            if entry_str not in seen:
+                cleaned.append(entry_str)
+                seen.add(entry_str)
+
+    sys.path[:] = cleaned
+    return list(cleaned)
+
+
+def verify_trusted_boundary(
+    *,
+    executable_path: Path = TRUSTED_EXECUTABLE_PATH,
+    trusted_lib_dir: Path = TRUSTED_LIB_DIR,
+    expected_owner_uid: int = 0,
+    ancestor_stop_at: Optional[Path] = None,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> None:
+    """Verify the privileged helper binary and every root-owned library file before import."""
+    verify_path_chain_root_only(
+        executable_path,
+        expect_dir=False,
+        require_executable=True,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=ancestor_stop_at,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+    )
+    verify_path_chain_root_only(
+        trusted_lib_dir,
+        expect_dir=True,
+        require_executable=False,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=ancestor_stop_at,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+    )
+
+    for rel_dir in REQUIRED_DEPENDENCY_DIRS:
+        verify_path_chain_root_only(
+            trusted_lib_dir / rel_dir,
+            expect_dir=True,
+            require_executable=False,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=trusted_lib_dir,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+        )
+
+    for rel_file in REQUIRED_DEPENDENCY_FILES:
+        verify_path_chain_root_only(
+            trusted_lib_dir / rel_file,
+            expect_dir=False,
+            require_executable=False,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=trusted_lib_dir,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+        )
+
+
+def verify_loaded_module_boundaries(
+    *,
+    trusted_lib_dir: Path = TRUSTED_LIB_DIR,
+    stdlib_roots: Optional[Sequence[Path]] = None,
+    modules: Optional[Mapping[str, Any]] = None,
+    expected_owner_uid: int = 0,
+    stdlib_owner_uid: int = 0,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> None:
+    """Verify every loaded module file resolves inside trusted_lib_dir or root-owned stdlib."""
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    loaded = sys.modules if modules is None else modules
+    allowed_stdlib = tuple(
+        Path(p).resolve() for p in (stdlib_roots if stdlib_roots is not None else _stdlib_roots())
+    )
+    trusted_root = trusted_lib_dir.resolve()
+
+    for mod_name, mod in list(loaded.items()):
+        if mod is None:
+            continue
+
+        # Reject namespace packages or modules importing paths from outside trusted boundaries.
+        mod_paths = getattr(mod, "__path__", None)
+        if mod_paths is not None:
+            for p_item in list(mod_paths):
+                p_obj = Path(str(p_item))
+                resolved_dir = p_obj.resolve()
+                in_trusted = _is_relative_to(resolved_dir, trusted_root) or resolved_dir == trusted_root
+                in_stdlib = any(_is_relative_to(resolved_dir, root) or resolved_dir == root for root in allowed_stdlib)
+                if not in_trusted and not in_stdlib:
+                    raise BoundarySecurityError(
+                        "HELPER_DEPENDENCY_TAMPERED",
+                        f"Module path for '{mod_name}' points outside trusted roots: {p_item}",
+                    )
+                if in_trusted:
+                    verify_path_chain_root_only(
+                        p_obj,
+                        expect_dir=True,
+                        expected_owner_uid=expected_owner_uid,
+                        ancestor_stop_at=trusted_lib_dir,
+                        enforce_posix=enforce_posix,
+                        stat_fn=stat_fn,
+                        access_fn=access_fn,
+                        geteuid_fn=geteuid_fn,
+                    )
+
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+
+        file_path = Path(str(mod_file))
+        resolved_file = file_path.resolve()
+        in_trusted = _is_relative_to(resolved_file, trusted_root)
+        in_stdlib = any(_is_relative_to(resolved_file, root) for root in allowed_stdlib)
+        if not in_trusted and not in_stdlib:
+            raise BoundarySecurityError(
+                "HELPER_DEPENDENCY_TAMPERED",
+                f"Loaded module '{mod_name}' originates outside trusted boundaries: {mod_file}",
+            )
+
+        if in_trusted:
+            verify_path_chain_root_only(
+                file_path,
+                expect_dir=False,
+                expected_owner_uid=expected_owner_uid,
+                ancestor_stop_at=trusted_lib_dir,
+                enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
+            )
+        elif posix_checks:
+            # Verify stdlib file itself is root-owned and non-writable (allowing OS top-level
+            # distro symlinks like /lib -> usr/lib).
+            try:
+                st = stat_fn(str(file_path))
+            except OSError as exc:
+                raise BoundarySecurityError(
+                    "HELPER_DEPENDENCY_TAMPERED",
+                    f"Cannot stat stdlib dependency {file_path} for '{mod_name}': {exc}",
+                ) from exc
+            if int(st.st_uid) != int(stdlib_owner_uid) or (st.st_mode & 0o022) != 0:
+                raise BoundarySecurityError(
+                    "HELPER_DEPENDENCY_TAMPERED",
+                    f"Stdlib dependency {file_path} for '{mod_name}' has untrusted owner/mode",
+                )
+
+
+def _validate_canonical_uuid4_lower(raw_id: Any) -> str:
+    if not isinstance(raw_id, str) or not _CANONICAL_LOWER_UUID4_RE.fullmatch(raw_id):
+        raise BoundarySecurityError(
+            "INVALID_ATTACHMENT_ID",
+            "attachment-id must be a canonical lowercase UUIDv4 string",
+        )
+    return raw_id
+
+
+def _load_cleanup_dependencies(
+    *,
+    trusted_lib_dir: Path,
+    expected_owner_uid: int,
+    ancestor_stop_at: Optional[Path],
+    stat_fn: Callable[[str], os.stat_result],
+    access_fn: Callable[[str, int], bool],
+    geteuid_fn: Callable[[], int],
+    modules_override: Optional[dict[str, Any]] = None,
+) -> tuple[Any, Any]:
+    """Import worker modules strictly from trusted_lib_dir after sanitizing sys.path."""
+    # Reject any preloaded app.* module pointing outside trusted_lib_dir.
+    trusted_root = trusted_lib_dir.resolve()
+    check_map = sys.modules if modules_override is None else modules_override
+    for existing_name in list(check_map.keys()):
+        if existing_name == "app" or existing_name.startswith("app."):
+            existing_mod = check_map[existing_name]
+            existing_file = getattr(existing_mod, "__file__", None)
+            existing_paths = list(getattr(existing_mod, "__path__", []) or [])
+            if existing_file and not _is_relative_to(Path(str(existing_file)).resolve(), trusted_root):
+                raise BoundarySecurityError(
+                    "HELPER_DEPENDENCY_TAMPERED",
+                    f"Preloaded module '{existing_name}' comes from untrusted path: {existing_file}",
+                )
+            for p_item in existing_paths:
+                if not _is_relative_to(Path(str(p_item)).resolve(), trusted_root):
+                    raise BoundarySecurityError(
+                        "HELPER_DEPENDENCY_TAMPERED",
+                        f"Preloaded package '{existing_name}' comes from untrusted path: {p_item}",
+                    )
+
+    sanitize_sys_path(trusted_lib_dir)
+    importlib.invalidate_caches()
+
+    scanner_mod = importlib.import_module("app.workers.attachment_scanner_worker")
+    helper_mod = importlib.import_module("app.workers.attachment_cleanup_helper")
+
+    verify_loaded_module_boundaries(
+        trusted_lib_dir=trusted_lib_dir,
+        modules=modules_override,
+        expected_owner_uid=expected_owner_uid,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+    )
+    return scanner_mod, helper_mod
+
+
+class _StrictArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise BoundarySecurityError("INVALID_ARGUMENTS", message)
+
+    def exit(self, status: int = 0, message: Optional[str] = None) -> None:  # type: ignore[override]
+        raise BoundarySecurityError("INVALID_ARGUMENTS", (message or "Invalid arguments").strip())
+
+
+def parse_strict_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    seen_flags: set[str] = set()
+    for token in raw_argv:
+        if token.startswith("-"):
+            flag_name = token.split("=", 1)[0]
+            if flag_name in seen_flags:
+                raise BoundarySecurityError(
+                    "INVALID_ARGUMENTS",
+                    f"Duplicate flag rejected: {flag_name}",
+                )
+            seen_flags.add(flag_name)
+
+    parser = _StrictArgumentParser(
+        prog="ametheus-cleanup-test-attachment",
+        add_help=False,
+        allow_abbrev=False,
+    )
+    parser.add_argument("--attachment-id", required=True)
+    parser.add_argument("--scope", required=True, choices=(TRUSTED_SCOPE,))
+    parser.add_argument("--json", action="store_true", dest="as_json")
+
+    ns = parser.parse_args(raw_argv)
+    ns.attachment_id = _validate_canonical_uuid4_lower(ns.attachment_id)
+    if ns.scope != TRUSTED_SCOPE:
+        raise BoundarySecurityError(
+            "INVALID_CLEANUP_SCOPE",
+            f"Only '{TRUSTED_SCOPE}' scope is permitted by the privileged helper",
+        )
+    return ns
+
+
+def run_privileged_entrypoint(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    executable_path: Path = TRUSTED_EXECUTABLE_PATH,
+    trusted_lib_dir: Path = TRUSTED_LIB_DIR,
+    storage_root: Path = TRUSTED_STORAGE_ROOT,
+    expected_owner_uid: int = 0,
+    ancestor_stop_at: Optional[Path] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+    stat_uid_override_fn: Optional[Callable[[os.stat_result], int]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """Validate CLI arguments, verify root-owned boundary, and execute all-root cleanup."""
+    try:
+        args = parse_strict_args(argv)
+    except BoundarySecurityError as exc:
+        return 2, {
+            "status": "error",
+            "ok": False,
+            "reason_code": exc.reason_code,
+            "detail": exc.detail,
+        }
+
+    try:
+        verify_trusted_boundary(
+            executable_path=executable_path,
+            trusted_lib_dir=trusted_lib_dir,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=ancestor_stop_at,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+        )
+        scanner_mod, helper_mod = _load_cleanup_dependencies(
+            trusted_lib_dir=trusted_lib_dir,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=ancestor_stop_at,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+        )
+        # Double-check dependency locations even after import.
+        for mod in (scanner_mod, helper_mod):
+            mod_file = getattr(mod, "__file__", None)
+            if not mod_file or not _is_relative_to(Path(str(mod_file)).resolve(), trusted_lib_dir.resolve()):
+                raise BoundarySecurityError(
+                    "HELPER_DEPENDENCY_TAMPERED",
+                    f"Imported dependency resolved outside trusted lib dir: {mod_file}",
+                )
+
+        config = scanner_mod.WorkerConfig(
+            storage_root=storage_root,
+            socket_path=TRUSTED_SOCKET_PATH,
+            clamav_db_dir=storage_root / "clamav-db",
+        )
+        result = helper_mod.run_root_cleanup(
+            config,
+            attachment_id=args.attachment_id,
+            scope=TRUSTED_SCOPE,
+            request_id=None,
+            expected_uid=expected_owner_uid if _is_posix() else None,
+            stat_uid_override_fn=stat_uid_override_fn,
+        )
+        return 0, result
+    except BoundarySecurityError as exc:
+        return 1, {
+            "status": "error",
+            "ok": False,
+            "reason_code": exc.reason_code,
+            "detail": exc.detail,
+            "attachment_id": args.attachment_id,
+            "scope": args.scope,
+        }
+    except Exception as exc:
+        reason = getattr(exc, "reason_code", "ROOT_CLEANUP_FAILED")
+        detail = getattr(exc, "detail", str(exc))
+        return 1, {
+            "status": "error",
+            "ok": False,
+            "reason_code": str(reason),
+            "detail": str(detail),
+            "attachment_id": args.attachment_id,
+            "scope": args.scope,
+        }
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    exit_code, payload = run_privileged_entrypoint(argv)
+    print(json.dumps(payload, sort_keys=True))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

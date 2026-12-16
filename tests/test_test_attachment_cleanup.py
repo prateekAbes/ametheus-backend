@@ -1239,3 +1239,696 @@ async def test_remediation_linux_real_symlinks_locks_and_descriptor_traversal(tm
     with pytest.raises(CleanupSecurityError) as exc_nd:
         run_root_cleanup(cfg_file_dir, attachment_id=str(uuid.uuid4()), scope="clean")
     assert exc_nd.value.reason_code == "INVALID_TARGET_DIRECTORY"
+
+
+# ---------------------------------------------------------------------------
+# Privileged helper execution boundary, sudoers & isolated-entrypoint tests
+# ---------------------------------------------------------------------------
+
+def _load_privileged_entrypoint_module():
+    import importlib.util
+
+    backend_root = Path(__file__).resolve().parents[1]
+    script_path = backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment"
+    loader = importlib.machinery.SourceFileLoader("ametheus_cleanup_test_attachment", str(script_path))
+    spec = importlib.util.spec_from_loader("ametheus_cleanup_test_attachment", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def _stage_isolated_boundary_tree(base_dir: Path, *, mode_dir: int = 0o755, mode_bin: int = 0o755, mode_py: int = 0o644) -> tuple[Path, Path]:
+    import shutil
+
+    backend_root = Path(__file__).resolve().parents[1]
+    sbin_dir = base_dir / "usr_local" / "sbin"
+    lib_dir = base_dir / "usr_local" / "lib" / "ametheus-cleanup"
+    workers_dir = lib_dir / "app" / "workers"
+
+    sbin_dir.mkdir(parents=True, exist_ok=True)
+    workers_dir.mkdir(parents=True, exist_ok=True)
+
+    exe_path = sbin_dir / "ametheus-cleanup-test-attachment"
+    shutil.copy2(backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment", exe_path)
+    (lib_dir / "app" / "__init__.py").write_text("", encoding="utf-8")
+    shutil.copy2(backend_root / "app" / "workers" / "__init__.py", workers_dir / "__init__.py")
+    shutil.copy2(
+        backend_root / "app" / "workers" / "attachment_scanner_worker.py",
+        workers_dir / "attachment_scanner_worker.py",
+    )
+    shutil.copy2(
+        backend_root / "app" / "workers" / "attachment_cleanup_helper.py",
+        workers_dir / "attachment_cleanup_helper.py",
+    )
+
+    if os.name == "posix":
+        for d in (base_dir / "usr_local", sbin_dir, base_dir / "usr_local" / "lib", lib_dir, lib_dir / "app", workers_dir):
+            os.chmod(d, mode_dir)
+        for pyf in (
+            lib_dir / "app" / "__init__.py",
+            workers_dir / "__init__.py",
+            workers_dir / "attachment_scanner_worker.py",
+            workers_dir / "attachment_cleanup_helper.py",
+        ):
+            os.chmod(pyf, mode_py)
+        os.chmod(exe_path, mode_bin)
+
+    return exe_path, lib_dir
+
+
+def _fake_stat_result(mode: int, uid: int = 0, gid: int = 0) -> os.stat_result:
+    return os.stat_result((mode, 1001, 1, 1, uid, gid, 4096, 0, 0, 0))
+
+
+def test_privileged_helper_defaults_and_executable_tampering_checks(monkeypatch, tmp_path):
+    import stat as stat_mod
+    from app.core.config import settings
+    from app.services.test_attachment_cleanup import (
+        DEFAULT_PRIVILEGED_HELPER_PATH,
+        is_cleanup_sudo_enabled,
+        run_privileged_helper_subprocess,
+        verify_privileged_helper_executable,
+    )
+
+    assert settings.ATTACHMENT_CLEANUP_USE_SUDO is False
+    assert settings.ATTACHMENT_CLEANUP_HELPER_PATH == DEFAULT_PRIVILEGED_HELPER_PATH
+    monkeypatch.delenv("ATTACHMENT_CLEANUP_USE_SUDO", raising=False)
+    monkeypatch.delenv("ATTACHMENT_CLEANUP_HELPER_PATH", raising=False)
+    assert is_cleanup_sudo_enabled() is False
+
+    uid = str(uuid.uuid4())
+    with pytest.raises(CleanupSecurityError) as exc_req:
+        run_privileged_helper_subprocess(uid)
+    assert exc_req.value.reason_code == "PRIVILEGED_HELPER_REQUIRED"
+    assert DEFAULT_PRIVILEGED_HELPER_PATH in exc_req.value.detail
+    assert "-m app.workers.attachment_cleanup_helper" not in exc_req.value.detail
+
+    # Helper inside writable backend repo MUST always be rejected.
+    backend_root = Path(__file__).resolve().parents[1]
+    repo_script = backend_root / "deploy" / "bin" / "ametheus-cleanup-test-attachment"
+    with pytest.raises(CleanupSecurityError) as exc_repo:
+        verify_privileged_helper_executable(repo_script)
+    assert exc_repo.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    # Relative path or shell/whitespace injection MUST fail closed.
+    for bad_path in ("ametheus-cleanup-test-attachment", "/usr/local/sbin/helper --evil", ""):
+        with pytest.raises(CleanupSecurityError) as exc_bad:
+            verify_privileged_helper_executable(bad_path)
+        assert exc_bad.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    # POSIX full ancestor/file ownership, symlink, mode, and W_OK tampering checks (mocked lstat).
+    from pathlib import PurePosixPath
+
+    prod_path = PurePosixPath(DEFAULT_PRIVILEGED_HELPER_PATH)
+
+    def _norm(node: str) -> str:
+        s = str(node).replace("\\", "/")
+        if len(s) >= 2 and s[1] == ":":
+            s = s[2:]
+        return s
+
+    def _clean_stat(node: str) -> os.stat_result:
+        if _norm(node) == DEFAULT_PRIVILEGED_HELPER_PATH:
+            return _fake_stat_result(stat_mod.S_IFREG | 0o755, uid=0)
+        return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0)
+
+    verified = verify_privileged_helper_executable(
+        prod_path,
+        expected_owner_uid=0,
+        enforce_posix=True,
+        stat_fn=_clean_stat,
+        access_fn=lambda _p, _m: False,
+        geteuid_fn=lambda: 1000,
+    )
+    assert verified.as_posix().endswith(DEFAULT_PRIVILEGED_HELPER_PATH)
+
+    # Missing executable fails closed.
+    with pytest.raises(CleanupSecurityError) as exc_missing:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=lambda _p: (_ for _ in ()).throw(FileNotFoundError(_p)),
+        )
+    assert exc_missing.value.reason_code == "PRIVILEGED_HELPER_MISSING"
+
+    # Symlink on binary or parent dir rejected.
+    with pytest.raises(CleanupSecurityError) as exc_sym_bin:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(
+                (stat_mod.S_IFLNK | 0o777) if _norm(p) == DEFAULT_PRIVILEGED_HELPER_PATH else (stat_mod.S_IFDIR | 0o755)
+            ),
+        )
+    assert exc_sym_bin.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    with pytest.raises(CleanupSecurityError) as exc_sym_parent:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(
+                (stat_mod.S_IFLNK | 0o777)
+                if _norm(p) == "/usr/local/sbin"
+                else (stat_mod.S_IFREG | 0o755 if _norm(p) == DEFAULT_PRIVILEGED_HELPER_PATH else stat_mod.S_IFDIR | 0o755)
+            ),
+        )
+    assert exc_sym_parent.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    # Wrong owner UID on executable OR ancestor dir rejected.
+    with pytest.raises(CleanupSecurityError) as exc_uid:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(
+                (stat_mod.S_IFREG | 0o755) if _norm(p) == DEFAULT_PRIVILEGED_HELPER_PATH else (stat_mod.S_IFDIR | 0o755),
+                uid=1000 if _norm(p) == DEFAULT_PRIVILEGED_HELPER_PATH else 0,
+            ),
+        )
+    assert exc_uid.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    # Group/world writable binary (0775) rejected.
+    with pytest.raises(CleanupSecurityError) as exc_perm:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(
+                (stat_mod.S_IFREG | 0o775) if _norm(p) == DEFAULT_PRIVILEGED_HELPER_PATH else (stat_mod.S_IFDIR | 0o755),
+            ),
+        )
+    assert exc_perm.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    # Non-executable file (0644) rejected.
+    with pytest.raises(CleanupSecurityError) as exc_noexec:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=lambda p: _fake_stat_result(
+                (stat_mod.S_IFREG | 0o644) if _norm(p) == DEFAULT_PRIVILEGED_HELPER_PATH else (stat_mod.S_IFDIR | 0o755),
+            ),
+        )
+    assert exc_noexec.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+    # Non-root service user holding W_OK (e.g., via ACL) rejected.
+    with pytest.raises(CleanupSecurityError) as exc_wok:
+        verify_privileged_helper_executable(
+            prod_path,
+            enforce_posix=True,
+            stat_fn=_clean_stat,
+            access_fn=lambda _p, _m: True,
+            geteuid_fn=lambda: 1000,
+        )
+    assert exc_wok.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+
+
+def test_privileged_entrypoint_cli_validation_and_scope_lockdown():
+    ep = _load_privileged_entrypoint_module()
+    valid_uid = str(uuid.uuid4()).lower()
+
+    ns = ep.parse_strict_args(["--attachment-id", valid_uid, "--scope", "all-root", "--json"])
+    assert ns.attachment_id == valid_uid
+    assert ns.scope == "all-root"
+    assert ns.as_json is True
+
+    # Invalid UUID variants (including uppercase, UUIDv1, traversal, shell injection).
+    invalid_argvs = [
+        ["--attachment-id", valid_uid.upper(), "--scope", "all-root", "--json"],
+        ["--attachment-id", str(uuid.uuid1()), "--scope", "all-root", "--json"],
+        ["--attachment-id", "../../etc/passwd", "--scope", "all-root", "--json"],
+        ["--attachment-id", f"{valid_uid};id", "--scope", "all-root", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "clean", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "blocked", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "worker-artifacts", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--request-id", valid_uid, "--json"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--storage-root", "/tmp/x", "--json"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "--help"],
+        ["--attachment-id", valid_uid, "--attachment-id", str(uuid.uuid4()), "--scope", "all-root"],
+        ["--attachment-id", valid_uid, "--scope", "all-root", "/bin/sh"],
+    ]
+    for argv in invalid_argvs:
+        code, payload = ep.run_privileged_entrypoint(argv)
+        assert code == 2
+        assert payload["status"] == "error"
+        assert payload["reason_code"] in ("INVALID_ATTACHMENT_ID", "INVALID_ARGUMENTS", "INVALID_CLEANUP_SCOPE")
+
+
+def test_privileged_entrypoint_boundary_and_dependency_tampering(monkeypatch, tmp_path):
+    import stat as stat_mod
+    import types
+
+    ep = _load_privileged_entrypoint_module()
+    exe_path, lib_dir = _stage_isolated_boundary_tree(tmp_path)
+
+    # Check POSIX dependency verification across bin, lib dir, and every required module file.
+    def _ok_stat(node: str) -> os.stat_result:
+        norm = node.replace("\\", "/")
+        if norm.endswith("/ametheus-cleanup-test-attachment"):
+            return _fake_stat_result(stat_mod.S_IFREG | 0o755, uid=0)
+        if norm.endswith(".py"):
+            return _fake_stat_result(stat_mod.S_IFREG | 0o644, uid=0)
+        return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0)
+
+    ep.verify_trusted_boundary(
+        executable_path=exe_path,
+        trusted_lib_dir=lib_dir,
+        expected_owner_uid=0,
+        ancestor_stop_at=tmp_path,
+        enforce_posix=True,
+        stat_fn=_ok_stat,
+        access_fn=lambda _p, _m: False,
+        geteuid_fn=lambda: 0,
+    )
+
+    # Tampered dependency owner UID -> HELPER_TAMPERED_OWNER.
+    helper_py = (lib_dir / "app" / "workers" / "attachment_cleanup_helper.py").resolve()
+    with pytest.raises(ep.BoundarySecurityError) as exc_dep_uid:
+        ep.verify_trusted_boundary(
+            executable_path=exe_path,
+            trusted_lib_dir=lib_dir,
+            expected_owner_uid=0,
+            ancestor_stop_at=tmp_path,
+            enforce_posix=True,
+            stat_fn=lambda n: _fake_stat_result(
+                stat_mod.S_IFREG | 0o644,
+                uid=1000 if Path(n).resolve() == helper_py else 0,
+            )
+            if n.endswith(".py")
+            else _ok_stat(n),
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_dep_uid.value.reason_code == "HELPER_TAMPERED_OWNER"
+
+    # Tampered writable permission on imported scanner dependency -> HELPER_TAMPERED_PERMISSIONS.
+    scanner_py = (lib_dir / "app" / "workers" / "attachment_scanner_worker.py").resolve()
+    with pytest.raises(ep.BoundarySecurityError) as exc_dep_mode:
+        ep.verify_trusted_boundary(
+            executable_path=exe_path,
+            trusted_lib_dir=lib_dir,
+            expected_owner_uid=0,
+            ancestor_stop_at=tmp_path,
+            enforce_posix=True,
+            stat_fn=lambda n: _fake_stat_result(
+                stat_mod.S_IFREG | (0o664 if Path(n).resolve() == scanner_py else 0o644),
+                uid=0,
+            )
+            if n.endswith(".py")
+            else _ok_stat(n),
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_dep_mode.value.reason_code == "HELPER_TAMPERED_PERMISSIONS"
+
+    # Post-import check rejects any loaded module outside trusted_lib_dir & stdlib (e.g. repo module!).
+    repo_worker = Path(__file__).resolve().parents[1] / "app" / "workers" / "attachment_cleanup_helper.py"
+    evil_mod = types.ModuleType("app.workers.attachment_cleanup_helper")
+    evil_mod.__file__ = str(repo_worker)
+    with pytest.raises(ep.BoundarySecurityError) as exc_loaded_mod:
+        ep.verify_loaded_module_boundaries(
+            trusted_lib_dir=lib_dir,
+            modules={"app.workers.attachment_cleanup_helper": evil_mod},
+            expected_owner_uid=0,
+            enforce_posix=True,
+            stat_fn=_ok_stat,
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_loaded_mod.value.reason_code == "HELPER_DEPENDENCY_TAMPERED"
+
+    # Symlinked dependency module inside trusted_lib_dir also rejected post-import.
+    trusted_fake = types.ModuleType("app.workers.attachment_scanner_worker")
+    trusted_fake.__file__ = str(scanner_py)
+    with pytest.raises(ep.BoundarySecurityError) as exc_loaded_sym:
+        ep.verify_loaded_module_boundaries(
+            trusted_lib_dir=lib_dir,
+            modules={"app.workers.attachment_scanner_worker": trusted_fake},
+            expected_owner_uid=0,
+            enforce_posix=True,
+            stat_fn=lambda n: _fake_stat_result(
+                stat_mod.S_IFLNK | 0o777, uid=0
+            )
+            if Path(n).resolve() == scanner_py
+            else _ok_stat(n),
+            access_fn=lambda _p, _m: False,
+            geteuid_fn=lambda: 0,
+        )
+    assert exc_loaded_sym.value.reason_code == "HELPER_SYMLINK_REJECTED"
+
+
+@pytest.mark.asyncio
+async def test_production_style_sudo_subprocess_invocation_and_env_scrubbing(mock_db, monkeypatch, tmp_path):
+    import stat as stat_mod
+    import subprocess
+    from app.services.test_attachment_cleanup import (
+        DEFAULT_PRIVILEGED_HELPER_PATH,
+        cleanup_verification_attachment,
+        run_privileged_helper_subprocess,
+    )
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: _fake_stat_result(
+            (stat_mod.S_IFREG | 0o755)
+            if str(p).replace("\\", "/").endswith("/ametheus-cleanup-test-attachment")
+            else (stat_mod.S_IFDIR | 0o755),
+            uid=0,
+        ),
+    )
+    monkeypatch.setattr(os, "access", lambda _p, _m: False)
+
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_USE_SUDO", "true")
+    monkeypatch.delenv("ATTACHMENT_CLEANUP_HELPER_PATH", raising=False)
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setenv("PYTHONHOME", "/tmp/evil_pythonhome")
+
+    uid = str(uuid.uuid4()).lower()
+    req_uid = str(uuid.uuid4()).lower()
+    captured: dict = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=json.dumps({"status": "ok", "actions": {"clean": "deleted", "receipt": "deleted"}}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    res = run_privileged_helper_subprocess(
+        uid,
+        request_id=req_uid,
+        enforce_posix=True,
+        expected_owner_uid=0,
+        access_fn=lambda _p, _m: False,
+        geteuid_fn=lambda: 1000,
+    )
+    assert res["status"] == "ok"
+    assert captured["cmd"] == [
+        "sudo",
+        "-n",
+        DEFAULT_PRIVILEGED_HELPER_PATH,
+        "--attachment-id",
+        uid,
+        "--scope",
+        "all-root",
+        "--json",
+    ]
+    assert captured["kwargs"]["shell"] is False
+    scrubbed_env = captured["kwargs"]["env"]
+    assert not any(k.upper().startswith("PYTHON") for k in scrubbed_env)
+
+    # Full service cleanup flow uses the exact sudo helper invocation cleanly.
+    monkeypatch.setenv("ATTACHMENTS_ROOT_DIR", str(tmp_path))
+    monkeypatch.delenv("ATTACHMENT_CLEANUP_USE_SUDO", raising=False)
+    att = await create_authorized_verification_attachment(
+        mock_db,
+        raw_bytes_or_chunks=MINIMAL_PNG,
+        original_filename="sudo_ok.png",
+        purpose="clean_scan_verify",
+        created_by="superadmin-1",
+    )
+    aid = att["id"]
+    await mock_db.support_attachments.update_one({"_id": aid}, {"$set": {"scan_status": "clean"}})
+
+    # Default off -> fails closed even if DB says clean.
+    with pytest.raises(TestAttachmentCleanupError) as exc_off:
+        await cleanup_verification_attachment(mock_db, attachment_id=aid, actor_id="superadmin-1")
+    assert exc_off.value.reason_code == "PRIVILEGED_HELPER_REQUIRED"
+
+    # Opt-in enabled -> recovers via exact sudo subprocess invocation and removes DB row.
+    local_helper = tmp_path / "sbin" / "ametheus-cleanup-test-attachment"
+    local_helper.parent.mkdir(parents=True, exist_ok=True)
+    local_helper.write_text("#!/usr/bin/python3 -IBS\n", encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(local_helper, 0o755)
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_USE_SUDO", "true")
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_HELPER_PATH", str(local_helper))
+    if os.name == "posix":
+        # On Linux, test the real non-mocked sudo_shim contract or patched verify_privileged_helper_executable
+        # for root UID check.
+        monkeypatch.setattr(os, "lstat", lambda p: _fake_stat_result(
+            (stat_mod.S_IFREG | 0o755) if str(p) == str(local_helper) else (stat_mod.S_IFDIR | 0o755),
+            uid=0,
+        ))
+    done = await cleanup_verification_attachment(mock_db, attachment_id=aid, actor_id="superadmin-1")
+    assert done["status"] == "cleaned"
+    assert captured["cmd"] == [
+        "sudo",
+        "-n",
+        str(local_helper),
+        "--attachment-id",
+        aid,
+        "--scope",
+        "all-root",
+        "--json",
+    ]
+    assert await mock_db.support_attachments.find_one({"_id": aid}) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux isolated python3 -IB, real permissions, symlinks, and fcntl.flock")
+def test_linux_isolated_entrypoint_tampering_symlinks_staging_and_lock_contention(tmp_path):
+    import fcntl
+    import shutil
+    import subprocess
+
+    exe_path, lib_dir = _stage_isolated_boundary_tree(tmp_path)
+    storage_base = tmp_path / "storage"
+    cfg = _worker_cfg(storage_base)
+    backend_root = Path(__file__).resolve().parents[1]
+
+    env_polluted = dict(os.environ)
+    env_polluted["PYTHONPATH"] = str(backend_root)
+    env_polluted["PYTHONDONTWRITEBYTECODE"] = "0"
+
+    def _run_isolated_entrypoint(att_uid: str, store_root: Path) -> tuple[int, dict]:
+        runner_code = (
+            "import importlib.machinery, importlib.util, json, os, sys; "
+            "from pathlib import Path; "
+            "p, lib, store, stop_at, aid = map(str, sys.argv[1:6]); "
+            "loader = importlib.machinery.SourceFileLoader('ep_bin', p); "
+            "spec = importlib.util.spec_from_loader('ep_bin', loader); "
+            "ep = importlib.util.module_from_spec(spec); loader.exec_module(ep); "
+            "code, payload = ep.run_privileged_entrypoint("
+            "['--attachment-id', aid, '--scope', 'all-root', '--json'], "
+            "executable_path=Path(p), trusted_lib_dir=Path(lib), storage_root=Path(store), "
+            "expected_owner_uid=os.getuid(), ancestor_stop_at=Path(stop_at)); "
+            "payload['_isolated'] = sys.flags.isolated; "
+            "payload['_no_site'] = sys.flags.no_site; "
+            "payload['_scanner_file'] = getattr(sys.modules.get('app.workers.attachment_scanner_worker'), '__file__', None); "
+            "payload['_helper_file'] = getattr(sys.modules.get('app.workers.attachment_cleanup_helper'), '__file__', None); "
+            "print(json.dumps(payload)); sys.exit(code)"
+        )
+        proc = subprocess.run(
+            ["/usr/bin/python3", "-IBS", "-c", runner_code, str(exe_path), str(lib_dir), str(store_root), str(tmp_path), att_uid],
+            capture_output=True,
+            text=True,
+            env=env_polluted,
+            check=False,
+        )
+        return proc.returncode, json.loads(proc.stdout.strip())
+
+    # Direct kernel shebang (`#!/usr/bin/python3 -IBS`) execution check on Linux.
+    shebang_proc = subprocess.run(
+        [str(exe_path), "--attachment-id", "INVALID-UUID", "--scope", "all-root", "--json"],
+        capture_output=True,
+        text=True,
+        env=env_polluted,
+        check=False,
+    )
+    assert shebang_proc.returncode == 2
+    shebang_err = json.loads(shebang_proc.stdout.strip())
+    assert shebang_err["reason_code"] == "INVALID_ATTACHMENT_ID"
+
+    # 1 & 2) Direct OS /usr/bin/python3 -IB execution proves isolated mode + sanitized sys.path
+    #    never imports from polluted PYTHONPATH/repo, and cleans clean/, blocked/, unverified_*,
+    #    recovered tmp/staging/<req_id>, and receipt while keeping persistent .lock file!
+    uid_sub = str(uuid.uuid4()).lower()
+    req_id = str(uuid.uuid4()).lower()
+    (cfg.clean_dir / uid_sub).write_bytes(MINIMAL_PNG)
+    (cfg.blocked_dir / uid_sub).write_bytes(b"blk")
+    (cfg.blocked_dir / f"unverified_{uid_sub}").write_bytes(b"unv")
+    (cfg.staging_dir / req_id).mkdir(parents=True, exist_ok=True)
+    (cfg.staging_dir / req_id / "payload").write_bytes(MINIMAL_PNG)
+    (cfg.receipts_dir / f"{uid_sub}.json").write_text(
+        json.dumps(
+            {
+                "protocol_version": 1,
+                "attachment_id": uid_sub,
+                "request_id": req_id,
+                "verdict": "clean",
+                "sha256": "a" * 64,
+                "size_bytes": len(MINIMAL_PNG),
+                "scanner_image_digest": PINNED_TEST_IMAGE,
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, res = _run_isolated_entrypoint(uid_sub, cfg.storage_root)
+    assert code == 0, res
+    assert res["status"] == "ok"
+    assert res["_isolated"] == 1
+    assert Path(res["_scanner_file"]).resolve() == (lib_dir / "app" / "workers" / "attachment_scanner_worker.py").resolve()
+    assert Path(res["_helper_file"]).resolve() == (lib_dir / "app" / "workers" / "attachment_cleanup_helper.py").resolve()
+    assert not (lib_dir / "app" / "__pycache__").exists()
+    assert not (lib_dir / "app" / "workers" / "__pycache__").exists()
+    assert not (cfg.clean_dir / uid_sub).exists()
+    assert not (cfg.blocked_dir / uid_sub).exists()
+    assert not (cfg.blocked_dir / f"unverified_{uid_sub}").exists()
+    assert not (cfg.staging_dir / req_id).exists()
+    assert not (cfg.receipts_dir / f"{uid_sub}.json").exists()
+    assert (cfg.locks_dir / f"{uid_sub}.lock").exists()  # Persistent .lock MUST remain!
+
+    # 3) Lock contention: external flock on tmp/locks/<uid>.lock causes fail-closed rejection!
+    busy_uid = str(uuid.uuid4()).lower()
+    lock_file = cfg.locks_dir / f"{busy_uid}.lock"
+    (cfg.clean_dir / busy_uid).write_bytes(MINIMAL_PNG)
+    with open(lock_file, "a+", encoding="utf-8") as lfh:
+        fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            code_busy, payload_busy = _run_isolated_entrypoint(busy_uid, cfg.storage_root)
+            assert code_busy == 1
+            assert payload_busy["reason_code"] == "ACTIVE_SCAN_LOCK_HELD"
+            assert (cfg.clean_dir / busy_uid).exists()
+        finally:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    assert lock_file.exists()
+
+    # 4) Unexpected staging file inside tmp/staging/<req_id> causes fail-closed UNEXPECTED_STAGING_ENTRIES
+    #    and preserves receipt intact.
+    stg_uid = str(uuid.uuid4()).lower()
+    stg_req = str(uuid.uuid4()).lower()
+    (cfg.staging_dir / stg_req).mkdir(parents=True, exist_ok=True)
+    (cfg.staging_dir / stg_req / "payload").write_bytes(MINIMAL_PNG)
+    (cfg.staging_dir / stg_req / "rogue.txt").write_bytes(b"extra")
+    (cfg.receipts_dir / f"{stg_uid}.json").write_text(
+        json.dumps(
+            {
+                "protocol_version": 1,
+                "attachment_id": stg_uid,
+                "request_id": stg_req,
+                "verdict": "clean",
+                "sha256": "b" * 64,
+                "size_bytes": len(MINIMAL_PNG),
+                "scanner_image_digest": PINNED_TEST_IMAGE,
+            }
+        ),
+        encoding="utf-8",
+    )
+    code_stg, payload_stg = _run_isolated_entrypoint(stg_uid, cfg.storage_root)
+    assert code_stg == 1
+    assert payload_stg["reason_code"] == "UNEXPECTED_STAGING_ENTRIES"
+    assert (cfg.receipts_dir / f"{stg_uid}.json").exists()
+
+    # 5) Real Linux symlink inside storage clean/ rejects without touching external decoy.
+    sym_storage = _worker_cfg(tmp_path / "sym_store")
+    decoy_dir = tmp_path / "decoy_out"
+    decoy_dir.mkdir()
+    decoy_file = decoy_dir / "keep.txt"
+    decoy_file.write_text("safe", encoding="utf-8")
+    sym_storage.clean_dir.rmdir()
+    os.symlink(decoy_dir, sym_storage.clean_dir)
+    code_sym, payload_sym = _run_isolated_entrypoint(str(uuid.uuid4()).lower(), sym_storage.storage_root)
+    assert code_sym == 1
+    assert payload_sym["reason_code"] == "SYMLINK_REJECTED"
+    assert decoy_file.exists()
+
+    # 6) Real Linux symlinked executable, writable executable, writable dependency, and symlinked dependency fail closed.
+    from app.services.test_attachment_cleanup import verify_privileged_helper_executable
+
+    os.chmod(exe_path, 0o775)
+    code_exew, payload_exew = _run_isolated_entrypoint(uid_sub, cfg.storage_root)
+    assert code_exew == 1
+    assert payload_exew["reason_code"] == "HELPER_TAMPERED_PERMISSIONS"
+    with pytest.raises(CleanupSecurityError) as exc_svc_exew:
+        verify_privileged_helper_executable(
+            exe_path,
+            expected_owner_uid=os.getuid(),
+            ancestor_stop_at=tmp_path,
+        )
+    assert exc_svc_exew.value.reason_code == "PRIVILEGED_HELPER_TAMPERED"
+    os.chmod(exe_path, 0o755)
+
+    dep_file = lib_dir / "app" / "workers" / "attachment_cleanup_helper.py"
+    os.chmod(dep_file, 0o664)
+    code_w, payload_w = _run_isolated_entrypoint(uid_sub, cfg.storage_root)
+    assert code_w == 1
+    assert payload_w["reason_code"] == "HELPER_TAMPERED_PERMISSIONS"
+    os.chmod(dep_file, 0o644)
+
+    dep_backup = tmp_path / "helper_bak.py"
+    shutil.copy2(dep_file, dep_backup)
+    dep_file.unlink()
+    os.symlink(dep_backup, dep_file)
+    code_s, payload_s = _run_isolated_entrypoint(uid_sub, cfg.storage_root)
+    assert code_s == 1
+    assert payload_s["reason_code"] == "HELPER_SYMLINK_REJECTED"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux visudo validation and sudoers/subprocess checks")
+def test_linux_sudoers_visudo_validation_and_exact_sudo_contract(monkeypatch, tmp_path):
+    import re
+    import shutil
+    import subprocess
+    from app.services.test_attachment_cleanup import run_privileged_helper_subprocess
+
+    backend_root = Path(__file__).resolve().parents[1]
+    sudoers_file = backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
+    sudoers_text = sudoers_file.read_text(encoding="utf-8")
+
+    # Sudoers file MUST NEVER allow writable repo execution or wildcard args.
+    assert "/home/ubuntu/backend" not in sudoers_text
+    assert ".venv" not in sudoers_text
+    assert "attachment_cleanup_helper" not in sudoers_text
+    assert "*" not in sudoers_text
+    assert "/usr/local/sbin/ametheus-cleanup-test-attachment" in sudoers_text
+    assert "--scope all-root --json" in sudoers_text
+
+    # Real visudo syntax verification (when visudo binary is available on Linux host).
+    visudo_bin = shutil.which("visudo") or ("/usr/sbin/visudo" if Path("/usr/sbin/visudo").exists() else None)
+    if visudo_bin is not None:
+        vproc = subprocess.run([visudo_bin, "-cf", str(sudoers_file)], capture_output=True, text=True, check=False)
+        assert vproc.returncode == 0, vproc.stderr or vproc.stdout
+
+    # Exact production-style `sudo -n` subprocess check on Linux using a PATH-injected sudo verifier
+    # that rejects any command not matching the exact sudoers rule regex and dispatches /usr/bin/python3 -IB.
+    uid = str(uuid.uuid4()).lower()
+    exe_path, _lib_dir = _stage_isolated_boundary_tree(tmp_path)
+    storage_cfg = _worker_cfg(tmp_path / "sudo_store")
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    sudo_shim = fake_bin / "sudo"
+    sudo_shim.write_text(
+        f"""#!/usr/bin/python3
+import json, re, sys
+from pathlib import Path
+args = sys.argv[1:]
+assert args[0] == "-n", f"expected -n, got {{args}}"
+assert args[1] == "{exe_path}", f"unexpected binary: {{args[1]}}"
+assert args[2] == "--attachment-id"
+assert re.fullmatch(r"^[0-9a-f]{{8}}-[0-9a-f]{{4}}-4[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}$", args[3])
+assert args[4:] == ["--scope", "all-root", "--json"], f"unexpected args: {{args[4:]}}"
+print(json.dumps({{"status": "ok", "actions": {{"clean": "deleted"}}}}))
+""",
+        encoding="utf-8",
+    )
+    os.chmod(sudo_shim, 0o755)
+    assert not os.access(storage_cfg.blocked_dir, os.R_OK) or os.getuid() == os.stat(exe_path).st_uid
+
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("ATTACHMENT_CLEANUP_USE_SUDO", "true")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000 if os.getuid() != 1000 else 1001, raising=False)
+
+    res = run_privileged_helper_subprocess(
+        uid,
+        helper_path=exe_path,
+        expected_owner_uid=os.getuid(),
+        ancestor_stop_at=tmp_path,
+        access_fn=lambda _p, _m: False,
+    )
+    assert res["status"] == "ok"
+

@@ -23,15 +23,18 @@ import inspect
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterable, Callable, Dict, Iterable, Optional, Union
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import ReturnDocument
+
+from app.core.config import settings
 
 from app.services.attachment_storage import (
     ALLOWED_VERIFICATION_PURPOSES,
@@ -290,20 +293,177 @@ def _lexists_status(path: Path) -> Optional[bool]:
         return None
 
 
+DEFAULT_PRIVILEGED_HELPER_PATH = "/usr/local/sbin/ametheus-cleanup-test-attachment"
+_BACKEND_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _default_geteuid() -> int:
+    geteuid_fn = getattr(os, "geteuid", None)
+    if callable(geteuid_fn):
+        return int(geteuid_fn())
+    return 0
+
+
+def is_cleanup_sudo_enabled() -> bool:
+    """Return whether sudo-based privileged cleanup execution is explicitly enabled (disabled by default)."""
+    raw_env = os.environ.get("ATTACHMENT_CLEANUP_USE_SUDO")
+    if raw_env is not None:
+        return raw_env.strip().lower() in ("1", "true", "yes")
+    return bool(getattr(settings, "ATTACHMENT_CLEANUP_USE_SUDO", False))
+
+
+def get_privileged_helper_path() -> str:
+    """Return configured path to the standalone root-owned privileged cleanup helper."""
+    raw_env = os.environ.get("ATTACHMENT_CLEANUP_HELPER_PATH")
+    if raw_env is not None and raw_env.strip():
+        return raw_env.strip()
+    configured = str(getattr(settings, "ATTACHMENT_CLEANUP_HELPER_PATH", "") or "").strip()
+    return configured or DEFAULT_PRIVILEGED_HELPER_PATH
+
+
+def verify_privileged_helper_executable(
+    helper_path: Union[str, Path, PurePosixPath],
+    *,
+    expected_owner_uid: int = 0,
+    ancestor_stop_at: Optional[Path] = None,
+    repo_root: Optional[Path] = _BACKEND_REPO_ROOT,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> Union[Path, PurePosixPath]:
+    """Verify the privileged helper binary and its parent directory chain are root-owned and non-writable."""
+    raw = str(helper_path).strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise CleanupSecurityError(
+            "PRIVILEGED_HELPER_TAMPERED",
+            "Privileged helper path must be a non-empty path without whitespace.",
+        )
+
+    is_posix = (os.name == "posix") if enforce_posix is None else bool(enforce_posix)
+    use_pure_posix = is_posix and os.name != "posix" and (
+        isinstance(helper_path, PurePosixPath) or raw.startswith("/")
+    )
+    target: Union[Path, PurePosixPath] = PurePosixPath(raw) if use_pure_posix else Path(raw)
+    if not target.is_absolute():
+        raise CleanupSecurityError(
+            "PRIVILEGED_HELPER_TAMPERED",
+            f"Privileged helper path must be absolute: {raw}",
+        )
+
+    if repo_root is not None and isinstance(target, Path):
+        repo_resolved = repo_root.resolve()
+        if _is_relative_to(target, repo_root) or _is_relative_to(target.resolve(), repo_resolved):
+            raise CleanupSecurityError(
+                "PRIVILEGED_HELPER_TAMPERED",
+                f"Privileged helper MUST NOT reside inside the writable application repository: {target}",
+            )
+
+    chain: list[Union[Path, PurePosixPath]] = []
+    cur = target
+    while True:
+        chain.append(cur)
+        if ancestor_stop_at is not None and isinstance(cur, Path) and cur == ancestor_stop_at:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    chain.reverse()
+    for idx, node in enumerate(chain):
+        is_target = idx == len(chain) - 1
+        try:
+            st = stat_fn(str(node))
+        except FileNotFoundError as exc:
+            raise CleanupSecurityError(
+                "PRIVILEGED_HELPER_MISSING",
+                f"Privileged helper boundary path does not exist: {node}",
+            ) from exc
+        except OSError as exc:
+            raise CleanupSecurityError(
+                "PRIVILEGED_HELPER_TAMPERED",
+                f"Cannot stat privileged helper boundary path {node}: {exc}",
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            raise CleanupSecurityError(
+                "PRIVILEGED_HELPER_TAMPERED",
+                f"Symlink rejected along privileged helper path: {node}",
+            )
+
+        if is_target:
+            if not stat.S_ISREG(st.st_mode):
+                raise CleanupSecurityError(
+                    "PRIVILEGED_HELPER_TAMPERED",
+                    f"Privileged helper is not a regular file: {node}",
+                )
+            if is_posix and (st.st_mode & 0o111) == 0:
+                raise CleanupSecurityError(
+                    "PRIVILEGED_HELPER_TAMPERED",
+                    f"Privileged helper lacks execute permission: {node}",
+                )
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise CleanupSecurityError(
+                    "PRIVILEGED_HELPER_TAMPERED",
+                    f"Privileged helper ancestor is not a directory: {node}",
+                )
+
+        if is_posix:
+            if int(st.st_uid) != int(expected_owner_uid):
+                raise CleanupSecurityError(
+                    "PRIVILEGED_HELPER_TAMPERED",
+                    f"Privileged helper path {node} owned by UID {st.st_uid}, expected {expected_owner_uid}.",
+                )
+            if (st.st_mode & 0o022) != 0:
+                raise CleanupSecurityError(
+                    "PRIVILEGED_HELPER_TAMPERED",
+                    f"Group/world writable mode {oct(stat.S_IMODE(st.st_mode))} rejected on {node}.",
+                )
+            if int(geteuid_fn()) != int(expected_owner_uid):
+                try:
+                    if access_fn(str(node), os.W_OK):
+                        raise CleanupSecurityError(
+                            "PRIVILEGED_HELPER_TAMPERED",
+                            f"Privileged helper boundary path is writable by non-root service user: {node}",
+                        )
+                except OSError:
+                    pass
+
+    return target
+
+
 def run_privileged_helper_subprocess(
     attachment_id: str,
     *,
     request_id: Optional[str] = None,
     timeout_seconds: float = 15.0,
+    helper_path: Optional[Union[str, Path]] = None,
+    expected_owner_uid: int = 0,
+    ancestor_stop_at: Optional[Path] = None,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Optional[Callable[[str], os.stat_result]] = None,
+    access_fn: Optional[Callable[[str, int], bool]] = None,
+    geteuid_fn: Optional[Callable[[], int]] = None,
 ) -> dict[str, Any]:
     """
-    Invoke standalone root-owned cleanup helper using a fixed argument array
-    (never shell=True and never passing arbitrary filesystem paths).
+    Invoke the standalone root-owned cleanup executable using a fixed argument array
+    (never shell=True, never executing a repository module, never passing arbitrary paths).
     """
-    uid = validate_uuid4_attachment_id(attachment_id)
-    req_uid: Optional[str] = validate_uuid4_attachment_id(request_id) if request_id else None
+    uid = validate_uuid4_attachment_id(attachment_id).lower()
+    if request_id is not None:
+        validate_uuid4_attachment_id(request_id)
 
-    use_sudo = os.getenv("ATTACHMENT_CLEANUP_USE_SUDO", "false").strip().lower() in ("1", "true", "yes")
+    resolved_helper_str = str(helper_path) if helper_path is not None else get_privileged_helper_path()
+    use_sudo = is_cleanup_sudo_enabled()
     is_root = sys.platform != "win32" and hasattr(os, "geteuid") and os.geteuid() == 0
 
     if not is_root and not use_sudo:
@@ -311,26 +471,33 @@ def run_privileged_helper_subprocess(
             "PRIVILEGED_HELPER_REQUIRED",
             (
                 "Root-owned storage cleanup requires root helper execution: "
-                f"sudo {sys.executable} -m app.workers.attachment_cleanup_helper "
-                f"--attachment-id {uid} --scope all-root"
+                f"sudo {resolved_helper_str} --attachment-id {uid} --scope all-root --json"
             ),
         )
+
+    verified_helper = verify_privileged_helper_executable(
+        resolved_helper_str,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=ancestor_stop_at,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn or os.lstat,
+        access_fn=access_fn or os.access,
+        geteuid_fn=geteuid_fn or _default_geteuid,
+    )
 
     cmd: list[str] = []
     if not is_root and use_sudo:
         cmd.extend(["sudo", "-n"])
     cmd.extend([
-        sys.executable,
-        "-m",
-        "app.workers.attachment_cleanup_helper",
+        str(verified_helper),
         "--attachment-id",
         uid,
         "--scope",
         "all-root",
+        "--json",
     ])
-    if req_uid:
-        cmd.extend(["--request-id", req_uid])
-    cmd.append("--json")
+
+    clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
 
     proc = subprocess.run(
         cmd,
@@ -339,6 +506,7 @@ def run_privileged_helper_subprocess(
         timeout=timeout_seconds,
         shell=False,
         check=False,
+        env=clean_env,
     )
     stdout_txt = (proc.stdout or "").strip()
     stderr_txt = (proc.stderr or "").strip()
@@ -421,8 +589,7 @@ async def _execute_root_cleanup_step(
             request_id=last_req_id,
         )
 
-    use_sudo = os.getenv("ATTACHMENT_CLEANUP_USE_SUDO", "false").strip().lower() in ("1", "true", "yes")
-    if use_sudo:
+    if is_cleanup_sudo_enabled():
         return await asyncio.to_thread(
             run_privileged_helper_subprocess,
             uid,
@@ -446,8 +613,8 @@ async def _execute_root_cleanup_step(
         "PRIVILEGED_HELPER_REQUIRED",
         (
             "Attachment has or may have root-owned artifacts in clean/, blocked/, or tmp/. "
-            f"Run privileged helper cleanly as root: sudo {sys.executable} "
-            f"-m app.workers.attachment_cleanup_helper --attachment-id {uid} --scope all-root"
+            f"Run privileged helper cleanly as root: sudo {get_privileged_helper_path()} "
+            f"--attachment-id {uid} --scope all-root --json"
         ),
     )
 

@@ -1,27 +1,17 @@
-# Optional, narrowly scoped sudoers template for API-triggered test-attachment cleanup.
-# DO NOT weaken /var/lib/ametheus-attachments permissions or allow shell execution.
-#
-# Recommended installation (only if operator wants API cleanup to clear root-owned
-# clean/, blocked/, and tmp/ files automatically without manual root CLI execution):
-#   1. Copy/adapt to /etc/sudoers.d/ametheus-attachment-cleanup (mode 0440 root:root)
-#   2. Validate with: sudo visudo -cf /etc/sudoers.d/ametheus-attachment-cleanup
-#   3. Set ATTACHMENT_CLEANUP_USE_SUDO=true in backend systemd EnvironmentFile
+# Narrowly scoped sudoers rule for automated Ametheus verification-attachment cleanup.
+# Target path on VPS: /etc/sudoers.d/ametheus-attachment-cleanup (mode 0440, owner root:root)
 #
 # Security guarantees:
-# - Helper accepts ONLY --attachment-id <uuid4>, --scope {clean,blocked,worker-artifacts,all-root},
-#   optional --request-id <uuid4>, and --json (unknown args fail closed in argparse).
-# - Helper NEVER imports MongoDB/FastAPI, NEVER accepts arbitrary filesystem paths,
-#   and verifies O_DIRECTORY / O_NOFOLLOW / S_ISREG / UID ownership / flock / inode before unlinkat.
-#
-# Option A (least privilege without wildcard args if wrapping via a root-owned wrapper script):
-# ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/ametheus-cleanup-test-attachment
-#
-# Option B (exact fixed-argument pattern with NO trailing `*` wildcard — review before enabling):
-# Defaults!/home/ubuntu/backend/.venv/bin/python !requiretty, env_reset
-# ubuntu ALL=(root) NOPASSWD: /home/ubuntu/backend/.venv/bin/python -m app.workers.attachment_cleanup_helper --attachment-id [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-4[0-9a-f][0-9a-f][0-9a-f]-[89ab][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] --scope all-root --json
-#
-# Manual Alternative (zero passwordless sudoers required; leave ATTACHMENT_CLEANUP_USE_SUDO=false):
-# After running API tests on VPS, run manually over SSH as root/sudo:
-#   sudo /home/ubuntu/backend/.venv/bin/python -m app.workers.attachment_cleanup_helper --attachment-id <UUID> --scope all-root --json
-# Then finalize DB/quarantine via API or:
-#   sudo /home/ubuntu/backend/.venv/bin/python -m app.services.test_attachment_cleanup --attachment-id <UUID> --actor <admin> --confirm
+# - Never runs Python modules from the ubuntu-writable application repository.
+# - Runs ONLY the root-owned standalone binary /usr/local/sbin/ametheus-cleanup-test-attachment
+#   using OS isolated Python (`#!/usr/bin/python3 -IBS`) and root-owned deps in
+#   /usr/local/lib/ametheus-cleanup/ (`0755`/`0644 root:root`).
+# - Restricts arguments to canonical lowercase UUIDv4 `--attachment-id <uuid4>`,
+#   fixed `--scope all-root`, and `--json` (no wildcards, no paths, no extra flags).
+# - Keep `ATTACHMENT_CLEANUP_USE_SUDO=false` by default in `.env`; set `=true` explicitly
+#   only when automated verification cleanup via API is desired.
+
+# Note: `!requiretty` is omitted because Ubuntu 26.04 uses sudo-rs, which rejects
+# `requiretty` as an unknown setting (and sudo-rs does not require a TTY by default).
+Defaults!/usr/local/sbin/ametheus-cleanup-test-attachment env_reset
+ubuntu ALL=(root) NOPASSWD: /usr/local/sbin/ametheus-cleanup-test-attachment --attachment-id [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-4[0-9a-f][0-9a-f][0-9a-f]-[89ab][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f] --scope all-root --json
