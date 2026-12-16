@@ -1,0 +1,1166 @@
+#!/usr/bin/python3 -IBS
+"""Privileged root-owned installer for the Ametheus test-attachment cleanup helper.
+
+Installed root-only on Ubuntu VPS at:
+  /usr/local/sbin/ametheus-install-cleanup-helper (0755 root:root)
+
+Security model:
+- Executes under isolated no-bytecode no-site Python (`#!/usr/bin/python3 -IBS`) from a
+  root-owned non-writable path (`/usr/local/sbin/ametheus-install-cleanup-helper`).
+- Never executes scripts, Python modules, or external tools from writable repositories.
+- Verifies all loaded Python modules come strictly from root-owned base stdlib.
+- Requires an independently trusted SHA-256 release manifest (either a root-owned, non-writable
+  file such as `/etc/ametheus/cleanup-helper.manifest.json`, or a manifest verified against
+  an operator-supplied `--expected-manifest-sha256` digest).
+- Reads every source file ONCE via `O_RDONLY | O_NOFOLLOW` into memory, verifies SHA-256
+  against the trusted manifest, and writes ONLY verified in-memory bytes into a private
+  `0700 root:root` staging tree—making source TOCTOU substitution impossible.
+- Atomically swaps targets and rolls back to prior backups (or removes partial artifacts
+  on failed fresh installs) without touching unrelated files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+TRUSTED_INSTALLER_PATH = Path("/usr/local/sbin/ametheus-install-cleanup-helper")
+TRUSTED_DEFAULT_SOURCE_DIR = Path("/home/ubuntu/backend")
+TRUSTED_DEFAULT_MANIFEST_PATH = Path("/etc/ametheus/cleanup-helper.manifest.json")
+TRUSTED_INSTALL_PREFIX = Path("/usr/local")
+TRUSTED_SUDOERS_DIR = Path("/etc/sudoers.d")
+TRUSTED_SUDOERS_NAME = "ametheus-attachment-cleanup"
+TRUSTED_PYTHON_BIN = Path("/usr/bin/python3")
+TRUSTED_VISUDO_BIN = Path("/usr/sbin/visudo")
+
+MAX_MANIFEST_BYTES = 64 * 1024
+MAX_SOURCE_FILE_BYTES = 1024 * 1024
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Exact fixed mapping from repository source path -> target layout inside install prefix / sudoers.d.
+ALLOWED_HELPER_FILES: tuple[str, ...] = (
+    "deploy/bin/ametheus-cleanup-test-attachment",
+    "app/workers/__init__.py",
+    "app/workers/attachment_scanner_worker.py",
+    "app/workers/attachment_cleanup_helper.py",
+)
+ALLOWED_SUDOERS_FILE = "deploy/sudoers/ametheus-attachment-cleanup.sudoers"
+ALL_MANIFEST_FILES: tuple[str, ...] = ALLOWED_HELPER_FILES + (ALLOWED_SUDOERS_FILE,)
+
+
+class InstallerSecurityError(RuntimeError):
+    """Fail-closed exception when installer boundary, manifest, source, or activation checks fail."""
+
+    def __init__(self, reason_code: str, detail: str) -> None:
+        self.reason_code = reason_code
+        self.detail = detail
+        super().__init__(f"{reason_code}: {detail}")
+
+
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
+def _default_geteuid() -> int:
+    geteuid_fn = getattr(os, "geteuid", None)
+    if callable(geteuid_fn):
+        return int(geteuid_fn())
+    return 0
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _stdlib_roots() -> tuple[Path, ...]:
+    os_dir = Path(os.__file__).resolve().parent
+    roots = [os_dir]
+    dynload = os_dir / "lib-dynload"
+    if dynload.exists():
+        roots.append(dynload)
+    base_lib = Path(sys.base_prefix).resolve() / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    if base_lib not in roots and base_lib.exists():
+        roots.append(base_lib)
+    if os.name == "nt":
+        dlls = Path(sys.base_prefix).resolve() / "DLLs"
+        if dlls.exists():
+            roots.append(dlls)
+    return tuple(roots)
+
+
+def _ancestor_chain(path: Path, stop_at: Optional[Path] = None) -> list[Path]:
+    chain: list[Path] = []
+    cur = path
+    while True:
+        chain.append(cur)
+        if stop_at is not None and cur == stop_at:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    chain.reverse()
+    return chain
+
+
+def verify_path_chain_root_only(
+    target_path: Path,
+    *,
+    expect_dir: bool,
+    require_executable: bool = False,
+    expected_owner_uid: int = 0,
+    ancestor_stop_at: Optional[Path] = None,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+    error_prefix: str = "INSTALLER",
+) -> None:
+    """Verify target_path and every ancestor directory are root-owned, non-writable, and symlink-free."""
+    if not target_path.is_absolute():
+        raise InstallerSecurityError(
+            f"{error_prefix}_PATH_INVALID",
+            f"Trusted path must be absolute: {target_path}",
+        )
+
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    chain = _ancestor_chain(target_path, stop_at=ancestor_stop_at)
+    for idx, node in enumerate(chain):
+        is_target = idx == len(chain) - 1
+        try:
+            st = stat_fn(str(node))
+        except FileNotFoundError as exc:
+            raise InstallerSecurityError(
+                f"{error_prefix}_PATH_MISSING",
+                f"Required trusted path does not exist: {node}",
+            ) from exc
+        except OSError as exc:
+            raise InstallerSecurityError(
+                f"{error_prefix}_PATH_STAT_FAILED",
+                f"Cannot stat trusted path {node}: {exc}",
+            ) from exc
+
+        if stat.S_ISLNK(st.st_mode):
+            raise InstallerSecurityError(
+                f"{error_prefix}_SYMLINK_REJECTED",
+                f"Symlink rejected on trusted boundary path: {node}",
+            )
+
+        if is_target and not expect_dir:
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_NOT_REGULAR_FILE",
+                    f"Trusted boundary path is not a regular file: {node}",
+                )
+            if posix_checks and require_executable and (st.st_mode & 0o111) == 0:
+                raise InstallerSecurityError(
+                    f"{error_prefix}_NOT_EXECUTABLE",
+                    f"Trusted executable lacks execute permission: {node}",
+                )
+        else:
+            if not stat.S_ISDIR(st.st_mode):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_NOT_DIRECTORY",
+                    f"Trusted boundary directory is not a directory: {node}",
+                )
+
+        if posix_checks:
+            if int(st.st_uid) != int(expected_owner_uid):
+                raise InstallerSecurityError(
+                    f"{error_prefix}_TAMPERED_OWNER",
+                    f"Untrusted owner UID {st.st_uid} (expected {expected_owner_uid}) on {node}",
+                )
+            if (st.st_mode & 0o022) != 0:
+                raise InstallerSecurityError(
+                    f"{error_prefix}_TAMPERED_PERMISSIONS",
+                    f"Group/world writable mode {oct(stat.S_IMODE(st.st_mode))} rejected on {node}",
+                )
+            if int(geteuid_fn()) != int(expected_owner_uid):
+                try:
+                    if access_fn(str(node), os.W_OK):
+                        raise InstallerSecurityError(
+                            f"{error_prefix}_WRITABLE_BY_CALLER",
+                            f"Trusted boundary path is writable by non-root user: {node}",
+                        )
+                except OSError:
+                    pass
+
+
+def verify_loaded_stdlib_only(
+    *,
+    stdlib_roots: Optional[Sequence[Path]] = None,
+    modules: Optional[Mapping[str, Any]] = None,
+    allowed_main_path: Optional[Path] = None,
+    stdlib_owner_uid: int = 0,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+) -> None:
+    """Ensure NO loaded module originates from any repo, venv, site-packages, or user path."""
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    loaded = sys.modules if modules is None else modules
+    allowed_stdlib = tuple(
+        Path(p).resolve() for p in (stdlib_roots if stdlib_roots is not None else _stdlib_roots())
+    )
+    resolved_main = allowed_main_path.resolve() if allowed_main_path is not None else None
+
+    for mod_name, mod in list(loaded.items()):
+        if mod is None:
+            continue
+        mod_paths = getattr(mod, "__path__", None)
+        if mod_paths is not None:
+            for p_item in list(mod_paths):
+                resolved_dir = Path(str(p_item)).resolve()
+                if not any(_is_relative_to(resolved_dir, root) or resolved_dir == root for root in allowed_stdlib):
+                    raise InstallerSecurityError(
+                        "INSTALLER_DEPENDENCY_TAMPERED",
+                        f"Loaded package '{mod_name}' points outside OS stdlib: {p_item}",
+                    )
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        file_path = Path(str(mod_file))
+        resolved_file = file_path.resolve()
+        is_allowed_main = mod_name == "__main__" and resolved_main is not None and resolved_file == resolved_main
+        if not is_allowed_main and not any(_is_relative_to(resolved_file, root) for root in allowed_stdlib):
+            raise InstallerSecurityError(
+                "INSTALLER_DEPENDENCY_TAMPERED",
+                f"Loaded module '{mod_name}' points outside OS stdlib: {mod_file}",
+            )
+        if posix_checks:
+            try:
+                st = stat_fn(str(file_path))
+            except OSError as exc:
+                raise InstallerSecurityError(
+                    "INSTALLER_DEPENDENCY_TAMPERED",
+                    f"Cannot stat stdlib dependency {file_path}: {exc}",
+                ) from exc
+            if int(st.st_uid) != int(stdlib_owner_uid) or (st.st_mode & 0o022) != 0:
+                raise InstallerSecurityError(
+                    "INSTALLER_DEPENDENCY_TAMPERED",
+                    f"Stdlib dependency {file_path} for '{mod_name}' has untrusted owner/mode",
+                )
+
+
+def _open_dir_nofollow(parent_fd: Optional[int], name: str, display_path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if parent_fd is None:
+            return os.open(str(display_path), flags)
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise InstallerSecurityError(
+                "SOURCE_SYMLINK_REJECTED",
+                f"Refusing symlinked directory in source tree: {display_path}",
+            ) from exc
+        if exc.errno == errno.ENOENT:
+            raise InstallerSecurityError(
+                "SOURCE_MISSING",
+                f"Missing required directory in source tree: {display_path}",
+            ) from exc
+        if exc.errno == errno.ENOTDIR:
+            raise InstallerSecurityError(
+                "SOURCE_NOT_DIRECTORY",
+                f"Expected directory but found non-directory: {display_path}",
+            ) from exc
+        raise InstallerSecurityError(
+            "SOURCE_OPEN_FAILED",
+            f"Cannot safely open directory {display_path}: {exc}",
+        ) from exc
+
+
+def _read_regular_file_once_nofollow(
+    root_dir: Path,
+    rel_path: str,
+    *,
+    max_bytes: int,
+    missing_code: str = "SOURCE_MISSING",
+    symlink_code: str = "SOURCE_SYMLINK_REJECTED",
+) -> bytes:
+    """
+    Open `root_dir / rel_path` ONCE via O_RDONLY | O_NOFOLLOW across every path segment,
+    verify S_ISREG + size limit on the open FD, and return exact raw bytes.
+    """
+    if not rel_path or "\\" in rel_path or rel_path.startswith("/"):
+        raise InstallerSecurityError("SOURCE_PATH_INVALID", f"Invalid relative source path: {rel_path}")
+    parts = [p for p in rel_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise InstallerSecurityError("SOURCE_PATH_INVALID", f"Path traversal rejected: {rel_path}")
+
+    open_fds: list[int] = []
+    try:
+        # Walk root_dir components without following symlinks on posix if dir_fd supported
+        cur_path = root_dir
+        parent_fd: Optional[int] = None
+        if os.name != "nt" and os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
+            dfd = _open_dir_nofollow(None, str(root_dir), root_dir)
+            open_fds.append(dfd)
+            parent_fd = dfd
+            for seg in parts[:-1]:
+                cur_path = cur_path / seg
+                nxt = _open_dir_nofollow(parent_fd, seg, cur_path)
+                open_fds.append(nxt)
+                parent_fd = nxt
+
+            target_name = parts[-1]
+            cur_path = cur_path / target_name
+            rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                ffd = os.open(target_name, rflags, dir_fd=parent_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise InstallerSecurityError(symlink_code, f"Refusing symlinked file: {cur_path}") from exc
+                if exc.errno == errno.ENOENT:
+                    raise InstallerSecurityError(missing_code, f"Missing required file: {cur_path}") from exc
+                raise InstallerSecurityError("SOURCE_OPEN_FAILED", f"Cannot open {cur_path}: {exc}") from exc
+            open_fds.append(ffd)
+        else:
+            # Windows / fallback: check each component via lstat then open
+            for idx, seg in enumerate(parts):
+                cur_path = cur_path / seg
+                try:
+                    st_seg = os.lstat(str(cur_path))
+                except FileNotFoundError as exc:
+                    raise InstallerSecurityError(missing_code, f"Missing required file: {cur_path}") from exc
+                if stat.S_ISLNK(st_seg.st_mode):
+                    raise InstallerSecurityError(symlink_code, f"Refusing symlinked path: {cur_path}")
+                if idx < len(parts) - 1 and not stat.S_ISDIR(st_seg.st_mode):
+                    raise InstallerSecurityError("SOURCE_NOT_DIRECTORY", f"Not a directory: {cur_path}")
+            rflags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            ffd = os.open(str(cur_path), rflags)
+            open_fds.append(ffd)
+
+        st_file = os.fstat(ffd)
+        if stat.S_ISLNK(st_file.st_mode):
+            raise InstallerSecurityError(symlink_code, f"Refusing symlink FD: {cur_path}")
+        if not stat.S_ISREG(st_file.st_mode):
+            raise InstallerSecurityError("SOURCE_NOT_REGULAR_FILE", f"Source entry is not a regular file: {cur_path}")
+        if st_file.st_size > max_bytes:
+            raise InstallerSecurityError(
+                "SOURCE_TOO_LARGE",
+                f"Source file exceeds maximum size ({st_file.st_size} > {max_bytes}): {cur_path}",
+            )
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(ffd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise InstallerSecurityError(
+                    "SOURCE_TOO_LARGE",
+                    f"Source stream exceeded maximum size ({max_bytes}): {cur_path}",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        for fd_to_close in reversed(open_fds):
+            with contextlib.suppress(OSError):
+                os.close(fd_to_close)
+
+
+def load_and_verify_manifest(
+    manifest_path: Path,
+    *,
+    source_dir: Path,
+    expected_manifest_sha256: Optional[str] = None,
+    expected_owner_uid: int = 0,
+    manifest_stop_at: Optional[Path] = None,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> tuple[dict[str, str], str]:
+    """
+    Load manifest ONCE via O_NOFOLLOW and verify independent trust:
+    - Either `expected_manifest_sha256` (pinned by root operator) matches exact manifest bytes, OR
+    - `manifest_path` lies outside `source_dir` and passes full root-owned non-writable chain validation.
+    """
+    if not manifest_path.is_absolute():
+        raise InstallerSecurityError("MANIFEST_PATH_INVALID", f"Manifest path must be absolute: {manifest_path}")
+
+    exp_hash_clean: Optional[str] = None
+    if expected_manifest_sha256 is not None:
+        exp_hash_clean = expected_manifest_sha256.strip().lower()
+        if not _SHA256_RE.fullmatch(exp_hash_clean):
+            raise InstallerSecurityError(
+                "MANIFEST_HASH_INVALID",
+                "--expected-manifest-sha256 must be a 64-character lowercase hex SHA-256 digest.",
+            )
+
+    try:
+        st_manifest = stat_fn(str(manifest_path))
+    except FileNotFoundError as exc:
+        raise InstallerSecurityError("MANIFEST_MISSING", f"Missing required manifest: {manifest_path}") from exc
+    if stat.S_ISLNK(st_manifest.st_mode):
+        raise InstallerSecurityError("MANIFEST_SYMLINK_REJECTED", f"Refusing symlinked manifest: {manifest_path}")
+
+    in_source_dir = _is_relative_to(manifest_path, source_dir) or _is_relative_to(
+        manifest_path.resolve(), source_dir.resolve()
+    )
+
+    if exp_hash_clean is None:
+        if in_source_dir:
+            raise InstallerSecurityError(
+                "MANIFEST_UNTRUSTED",
+                (
+                    "Refusing unpinned manifest inside writable source directory without "
+                    "--expected-manifest-sha256; copy verified manifest to root-owned "
+                    "/etc/ametheus/cleanup-helper.manifest.json first."
+                ),
+            )
+        verify_path_chain_root_only(
+            manifest_path,
+            expect_dir=False,
+            require_executable=False,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=manifest_stop_at,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+            error_prefix="MANIFEST",
+        )
+
+    if _is_relative_to(manifest_path, source_dir):
+        rel_manifest = manifest_path.relative_to(source_dir).as_posix()
+        raw_bytes = _read_regular_file_once_nofollow(
+            source_dir,
+            rel_manifest,
+            max_bytes=MAX_MANIFEST_BYTES,
+            missing_code="MANIFEST_MISSING",
+            symlink_code="MANIFEST_SYMLINK_REJECTED",
+        )
+    else:
+        raw_bytes = _read_regular_file_once_nofollow(
+            manifest_path.parent,
+            manifest_path.name,
+            max_bytes=MAX_MANIFEST_BYTES,
+            missing_code="MANIFEST_MISSING",
+            symlink_code="MANIFEST_SYMLINK_REJECTED",
+        )
+    actual_manifest_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+
+    if exp_hash_clean is not None and not hmac.compare_digest(actual_manifest_sha256, exp_hash_clean):
+        raise InstallerSecurityError(
+            "MANIFEST_HASH_MISMATCH",
+            f"Manifest SHA-256 mismatch: actual={actual_manifest_sha256} expected={exp_hash_clean}",
+        )
+
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InstallerSecurityError("MANIFEST_CORRUPT", f"Invalid manifest JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict) or parsed.get("schema_version") != 1:
+        raise InstallerSecurityError("MANIFEST_INVALID", "Manifest must be JSON object with schema_version=1.")
+
+    files_map = parsed.get("files")
+    if not isinstance(files_map, dict):
+        raise InstallerSecurityError("MANIFEST_INVALID", "Manifest missing 'files' object.")
+
+    missing_keys = [k for k in ALL_MANIFEST_FILES if k not in files_map]
+    extra_keys = [k for k in files_map.keys() if k not in ALL_MANIFEST_FILES]
+    if missing_keys or extra_keys:
+        raise InstallerSecurityError(
+            "MANIFEST_INVALID",
+            f"Manifest files mismatch (missing={missing_keys}, unexpected={extra_keys}).",
+        )
+
+    normalized: dict[str, str] = {}
+    for rel_key in ALL_MANIFEST_FILES:
+        digest = files_map[rel_key]
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest.strip().lower()):
+            raise InstallerSecurityError("MANIFEST_INVALID", f"Invalid SHA-256 digest for {rel_key}.")
+        normalized[rel_key] = digest.strip().lower()
+
+    return normalized, actual_manifest_sha256
+
+
+def read_and_verify_sources(
+    source_dir: Path,
+    manifest_hashes: Mapping[str, str],
+    *,
+    include_sudoers: bool,
+    after_read_hook: Optional[Callable[[str, bytes], None]] = None,
+) -> dict[str, bytes]:
+    """
+    Read every required file from `source_dir` ONCE via O_NOFOLLOW into memory and
+    verify exact SHA-256 against `manifest_hashes`. Never executes repo content.
+    """
+    needed: list[str] = list(ALLOWED_HELPER_FILES)
+    if include_sudoers:
+        needed.append(ALLOWED_SUDOERS_FILE)
+
+    verified_blobs: dict[str, bytes] = {}
+    for rel_path in needed:
+        blob = _read_regular_file_once_nofollow(
+            source_dir,
+            rel_path,
+            max_bytes=MAX_SOURCE_FILE_BYTES,
+        )
+        if after_read_hook is not None:
+            after_read_hook(rel_path, blob)
+
+        expected = manifest_hashes[rel_path]
+        actual = hashlib.sha256(blob).hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            raise InstallerSecurityError(
+                "SOURCE_HASH_MISMATCH",
+                f"SHA-256 mismatch for {rel_path}: actual={actual} expected={expected}",
+            )
+
+        if rel_path == "deploy/bin/ametheus-cleanup-test-attachment":
+            first_line = blob.splitlines()[0] if blob else b""
+            if first_line != b"#!/usr/bin/python3 -IBS":
+                raise InstallerSecurityError(
+                    "SOURCE_CONTENT_INVALID",
+                    "Privileged cleanup executable must start with '#!/usr/bin/python3 -IBS'.",
+                )
+        if rel_path.endswith(".py") or rel_path == "deploy/bin/ametheus-cleanup-test-attachment":
+            try:
+                compile(blob.decode("utf-8"), rel_path, "exec")
+            except (UnicodeDecodeError, SyntaxError) as exc:
+                raise InstallerSecurityError(
+                    "SOURCE_CONTENT_INVALID",
+                    f"Python syntax check failed for {rel_path}: {exc}",
+                ) from exc
+
+        verified_blobs[rel_path] = blob
+
+    return verified_blobs
+
+
+def _write_fd_exact(fd: int, data: bytes, *, mode: int, owner_uid: int, owner_gid: int) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        view = view[written:]
+    if _is_posix() and hasattr(os, "fchown") and _default_geteuid() == 0:
+        os.fchown(fd, owner_uid, owner_gid)
+    if _is_posix() and hasattr(os, "fchmod"):
+        os.fchmod(fd, mode)
+    os.fsync(fd)
+
+
+def _create_and_write_mkstemp(
+    dir_path: Path,
+    prefix: str,
+    data: bytes,
+    *,
+    mode: int,
+    owner_uid: int,
+    owner_gid: int,
+) -> Path:
+    """Atomically create a private temp file via mkstemp (O_CREAT|O_EXCL), write exact bytes, chown/chmod/fsync."""
+    fd, tmp_str = tempfile.mkstemp(prefix=prefix, dir=str(dir_path))
+    tmp_path = Path(tmp_str)
+    try:
+        _write_fd_exact(fd, data, mode=mode, owner_uid=owner_uid, owner_gid=owner_gid)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    os.close(fd)
+    return tmp_path
+
+
+def _write_staged_file_exact(
+    dest_path: Path,
+    data: bytes,
+    *,
+    mode: int,
+    owner_uid: int,
+    owner_gid: int,
+) -> None:
+    """Create a brand-new regular file without following symlinks, write exact bytes, chown/chmod/fsync."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(dest_path), flags, mode)
+    try:
+        _write_fd_exact(fd, data, mode=mode, owner_uid=owner_uid, owner_gid=owner_gid)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(dir_path: Path) -> None:
+    if not _is_posix() or not hasattr(os, "fsync"):
+        return
+    dfd = os.open(str(dir_path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _validate_sudoers_file(visudo_bin: Path, sudoers_path: Path) -> None:
+    clean_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+    proc = subprocess.run(
+        [str(visudo_bin), "-cf", str(sudoers_path)],
+        capture_output=True,
+        text=True,
+        shell=False,
+        check=False,
+        env=clean_env,
+        timeout=15.0,
+    )
+    if proc.returncode != 0:
+        raise InstallerSecurityError(
+            "SUDOERS_VALIDATION_FAILED",
+            (proc.stderr or proc.stdout or f"visudo exited with code {proc.returncode}").strip(),
+        )
+
+
+def verify_visudo_executable(
+    visudo_bin: Path,
+    *,
+    expected_owner_uid: int = 0,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> Path:
+    """
+    Verify visudo executable (supporting Debian/Ubuntu `/usr/sbin/visudo -> /etc/alternatives/visudo -> /usr/bin/visudo-rs`
+    when every symlink/directory/binary along both lexical and resolved chains is root-owned and non-writable).
+    """
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    # Parent dir must be non-symlink root-owned non-writable
+    verify_path_chain_root_only(
+        visudo_bin.parent,
+        expect_dir=True,
+        expected_owner_uid=expected_owner_uid,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix="VISUDO",
+    )
+    try:
+        st_link = stat_fn(str(visudo_bin))
+    except FileNotFoundError as exc:
+        raise InstallerSecurityError("VISUDO_PATH_MISSING", f"visudo binary missing: {visudo_bin}") from exc
+    if posix_checks and int(st_link.st_uid) != int(expected_owner_uid):
+        raise InstallerSecurityError(
+            "VISUDO_TAMPERED_OWNER",
+            f"Untrusted owner UID {st_link.st_uid} on {visudo_bin}",
+        )
+    if stat.S_ISLNK(st_link.st_mode):
+        # Verify intermediate symlink hops (/etc/alternatives) and resolved final binary cleanly
+        cur_hop = visudo_bin
+        for _ in range(8):
+            try:
+                hop_st = stat_fn(str(cur_hop))
+            except FileNotFoundError as exc:
+                raise InstallerSecurityError("VISUDO_PATH_MISSING", f"visudo binary missing: {cur_hop}") from exc
+            if posix_checks and int(hop_st.st_uid) != int(expected_owner_uid):
+                raise InstallerSecurityError(
+                    "VISUDO_TAMPERED_OWNER",
+                    f"Untrusted owner UID {hop_st.st_uid} on {cur_hop}",
+                )
+            if not stat.S_ISLNK(hop_st.st_mode):
+                break
+            verify_path_chain_root_only(
+                cur_hop.parent,
+                expect_dir=True,
+                expected_owner_uid=expected_owner_uid,
+                enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
+                error_prefix="VISUDO",
+            )
+            link_target = os.readlink(str(cur_hop))
+            next_hop = Path(link_target)
+            cur_hop = next_hop if next_hop.is_absolute() else (cur_hop.parent / next_hop)
+        else:
+            raise InstallerSecurityError("VISUDO_SYMLINK_LOOP", f"Excessive symlink hops resolving {visudo_bin}")
+        resolved = visudo_bin.resolve()
+        verify_path_chain_root_only(
+            resolved,
+            expect_dir=False,
+            require_executable=True,
+            expected_owner_uid=expected_owner_uid,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+            error_prefix="VISUDO",
+        )
+        return resolved
+
+    verify_path_chain_root_only(
+        visudo_bin,
+        expect_dir=False,
+        require_executable=True,
+        expected_owner_uid=expected_owner_uid,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix="VISUDO",
+    )
+    return visudo_bin
+
+
+def _reject_existing_symlink(path: Path) -> None:
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise InstallerSecurityError("DEST_SYMLINK_REJECTED", f"Refusing to overwrite symlink: {path}")
+
+
+def install_from_verified_blobs(
+    verified_blobs: Mapping[str, bytes],
+    *,
+    install_prefix: Path = TRUSTED_INSTALL_PREFIX,
+    sudoers_dir: Path = TRUSTED_SUDOERS_DIR,
+    sudoers_name: str = TRUSTED_SUDOERS_NAME,
+    include_sudoers: bool = False,
+    expected_owner_uid: int = 0,
+    prefix_stop_at: Optional[Path] = None,
+    sudoers_stop_at: Optional[Path] = None,
+    visudo_bin: Path = TRUSTED_VISUDO_BIN,
+    verify_visudo_binary: bool = True,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+) -> dict[str, Any]:
+    """
+    Stage verified in-memory blobs into private root-owned staging directories,
+    validate staged artifacts & sudoers BEFORE touching live paths, back up existing
+    installations, swap atomically, and roll back cleanly on any failure.
+    """
+    dest_sbin = install_prefix / "sbin"
+    dest_lib_parent = install_prefix / "lib"
+    dest_bin = dest_sbin / "ametheus-cleanup-test-attachment"
+    dest_lib = dest_lib_parent / "ametheus-cleanup"
+    dest_sudoers = sudoers_dir / sudoers_name
+
+    # Validate existing destination directory trees before modifying anything.
+    verify_path_chain_root_only(
+        dest_sbin,
+        expect_dir=True,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=prefix_stop_at,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix="DEST",
+    )
+    verify_path_chain_root_only(
+        dest_lib_parent,
+        expect_dir=True,
+        expected_owner_uid=expected_owner_uid,
+        ancestor_stop_at=prefix_stop_at,
+        enforce_posix=enforce_posix,
+        stat_fn=stat_fn,
+        access_fn=access_fn,
+        geteuid_fn=geteuid_fn,
+        error_prefix="DEST",
+    )
+    for check_no_link in (dest_bin, dest_lib, dest_lib / "app", dest_lib / "app" / "workers"):
+        _reject_existing_symlink(check_no_link)
+
+    if include_sudoers:
+        verify_path_chain_root_only(
+            sudoers_dir,
+            expect_dir=True,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=sudoers_stop_at,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+            error_prefix="SUDOERS_DIR",
+        )
+        _reject_existing_symlink(dest_sudoers)
+        if verify_visudo_binary:
+            visudo_bin = verify_visudo_executable(
+                visudo_bin,
+                expected_owner_uid=0,
+                enforce_posix=enforce_posix,
+                stat_fn=stat_fn,
+                access_fn=access_fn,
+                geteuid_fn=geteuid_fn,
+            )
+
+    owner_gid = 0 if expected_owner_uid == 0 else os.getgid()
+    stage_work_dir = Path(tempfile.mkdtemp(prefix=".ametheus-cleanup-stage.", dir=str(dest_lib_parent)))
+    if _is_posix():
+        os.chmod(stage_work_dir, 0o700)
+        if _default_geteuid() == 0:
+            os.chown(stage_work_dir, expected_owner_uid, owner_gid)
+
+    stage_lib = stage_work_dir / "ametheus-cleanup-new"
+    backup_lib = stage_work_dir / "ametheus-cleanup-backup"
+    backup_bin = stage_work_dir / "ametheus-cleanup-test-attachment.backup"
+    backup_sudoers = stage_work_dir / "ametheus-attachment-cleanup.sudoers.backup"
+
+    stage_bin: Optional[Path] = None
+    stage_sudoers: Optional[Path] = None
+
+    had_old_lib = False
+    lib_backed_up = False
+    lib_activated = False
+    had_old_bin = False
+    bin_activated = False
+    had_old_sudoers = False
+    sudoers_activated = False
+
+    try:
+        # 1. Populate complete staged library tree inside private 0700 stage_work_dir
+        for d in (stage_lib, stage_lib / "app", stage_lib / "app" / "workers"):
+            d.mkdir(mode=0o755)
+            if _is_posix():
+                os.chmod(d, 0o755)
+                if _default_geteuid() == 0:
+                    os.chown(d, expected_owner_uid, owner_gid)
+
+        # Empty app/__init__.py prevents PEP 420 multi-directory namespace package resolution
+        _write_staged_file_exact(
+            stage_lib / "app" / "__init__.py",
+            b"",
+            mode=0o644,
+            owner_uid=expected_owner_uid,
+            owner_gid=owner_gid,
+        )
+        _write_staged_file_exact(
+            stage_lib / "app" / "workers" / "__init__.py",
+            verified_blobs["app/workers/__init__.py"],
+            mode=0o644,
+            owner_uid=expected_owner_uid,
+            owner_gid=owner_gid,
+        )
+        _write_staged_file_exact(
+            stage_lib / "app" / "workers" / "attachment_scanner_worker.py",
+            verified_blobs["app/workers/attachment_scanner_worker.py"],
+            mode=0o644,
+            owner_uid=expected_owner_uid,
+            owner_gid=owner_gid,
+        )
+        _write_staged_file_exact(
+            stage_lib / "app" / "workers" / "attachment_cleanup_helper.py",
+            verified_blobs["app/workers/attachment_cleanup_helper.py"],
+            mode=0o644,
+            owner_uid=expected_owner_uid,
+            owner_gid=owner_gid,
+        )
+        stage_bin = _create_and_write_mkstemp(
+            dest_sbin,
+            ".ametheus-cleanup-bin.",
+            verified_blobs["deploy/bin/ametheus-cleanup-test-attachment"],
+            mode=0o755,
+            owner_uid=expected_owner_uid,
+            owner_gid=owner_gid,
+        )
+
+        # 2. Pre-activation validation of all staged files and sudoers BEFORE changing live targets
+        verify_path_chain_root_only(
+            stage_bin,
+            expect_dir=False,
+            require_executable=True,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=dest_sbin,
+            enforce_posix=enforce_posix,
+            error_prefix="STAGED_BIN",
+        )
+        for py_rel in (
+            "app/__init__.py",
+            "app/workers/__init__.py",
+            "app/workers/attachment_scanner_worker.py",
+            "app/workers/attachment_cleanup_helper.py",
+        ):
+            verify_path_chain_root_only(
+                stage_lib / py_rel,
+                expect_dir=False,
+                expected_owner_uid=expected_owner_uid,
+                ancestor_stop_at=stage_lib,
+                enforce_posix=enforce_posix,
+                error_prefix="STAGED_LIB",
+            )
+
+        if include_sudoers:
+            stage_sudoers = _create_and_write_mkstemp(
+                sudoers_dir,
+                ".ametheus-sudoers.",
+                verified_blobs[ALLOWED_SUDOERS_FILE],
+                mode=0o440,
+                owner_uid=expected_owner_uid,
+                owner_gid=owner_gid,
+            )
+            _validate_sudoers_file(visudo_bin, stage_sudoers)
+
+        # 3. Back up existing valid installation (still unmodified until swaps begin)
+        if os.path.lexists(str(dest_lib)):
+            verify_path_chain_root_only(
+                dest_lib,
+                expect_dir=True,
+                expected_owner_uid=expected_owner_uid,
+                ancestor_stop_at=dest_lib_parent,
+                enforce_posix=enforce_posix,
+                error_prefix="DEST",
+            )
+            had_old_lib = True
+            os.replace(str(dest_lib), str(backup_lib))
+            lib_backed_up = True
+
+        if os.path.lexists(str(dest_bin)):
+            verify_path_chain_root_only(
+                dest_bin,
+                expect_dir=False,
+                expected_owner_uid=expected_owner_uid,
+                ancestor_stop_at=dest_sbin,
+                enforce_posix=enforce_posix,
+                error_prefix="DEST",
+            )
+            had_old_bin = True
+            shutil.copy2(str(dest_bin), str(backup_bin))
+
+        if include_sudoers and os.path.lexists(str(dest_sudoers)):
+            had_old_sudoers = True
+            shutil.copy2(str(dest_sudoers), str(backup_sudoers))
+
+        # 4. Atomic activations
+        os.replace(str(stage_lib), str(dest_lib))
+        lib_activated = True
+        _fsync_dir(dest_lib_parent)
+
+        os.replace(str(stage_bin), str(dest_bin))
+        bin_activated = True
+        _fsync_dir(dest_sbin)
+        verify_path_chain_root_only(
+            dest_bin,
+            expect_dir=False,
+            require_executable=True,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=dest_sbin,
+            enforce_posix=enforce_posix,
+            error_prefix="ACTIVATED_BIN",
+        )
+
+        if include_sudoers and stage_sudoers is not None:
+            os.replace(str(stage_sudoers), str(dest_sudoers))
+            sudoers_activated = True
+            _fsync_dir(sudoers_dir)
+            if _is_posix():
+                os.chmod(dest_sudoers, 0o440)
+            _validate_sudoers_file(visudo_bin, dest_sudoers)
+
+        return {
+            "status": "ok",
+            "dest_bin": str(dest_bin),
+            "dest_lib": str(dest_lib),
+            "dest_sudoers": str(dest_sudoers) if include_sudoers else None,
+            "verified_files": sorted(verified_blobs.keys()),
+        }
+    except Exception:
+        # Roll back live state atomically if any step fails during activation or post-check
+        with contextlib.suppress(Exception):
+            if sudoers_activated:
+                if had_old_sudoers and backup_sudoers.exists():
+                    os.replace(str(backup_sudoers), str(dest_sudoers))
+                    if _is_posix():
+                        os.chmod(dest_sudoers, 0o440)
+                else:
+                    dest_sudoers.unlink(missing_ok=True)
+                _fsync_dir(sudoers_dir)
+
+            if bin_activated:
+                if had_old_bin and backup_bin.exists():
+                    os.replace(str(backup_bin), str(dest_bin))
+                    if _is_posix():
+                        os.chmod(dest_bin, 0o755)
+                else:
+                    dest_bin.unlink(missing_ok=True)
+                _fsync_dir(dest_sbin)
+
+            if lib_activated and os.path.lexists(str(dest_lib)):
+                shutil.rmtree(str(dest_lib), ignore_errors=True)
+            if lib_backed_up and backup_lib.exists() and not os.path.lexists(str(dest_lib)):
+                os.replace(str(backup_lib), str(dest_lib))
+            elif had_old_lib and backup_lib.exists() and not os.path.lexists(str(dest_lib)):
+                os.replace(str(backup_lib), str(dest_lib))
+            _fsync_dir(dest_lib_parent)
+        raise
+    finally:
+        if stage_bin is not None:
+            with contextlib.suppress(Exception):
+                if stage_bin.exists():
+                    stage_bin.unlink(missing_ok=True)
+        if stage_sudoers is not None:
+            with contextlib.suppress(Exception):
+                if stage_sudoers.exists():
+                    stage_sudoers.unlink(missing_ok=True)
+        shutil.rmtree(str(stage_work_dir), ignore_errors=True)
+
+
+class _StrictArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise InstallerSecurityError("INVALID_ARGUMENTS", message)
+
+    def exit(self, status: int = 0, message: Optional[str] = None) -> None:  # type: ignore[override]
+        raise InstallerSecurityError("INVALID_ARGUMENTS", (message or "Invalid arguments").strip())
+
+
+def parse_installer_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = _StrictArgumentParser(
+        prog="ametheus-install-cleanup-helper",
+        add_help=False,
+        allow_abbrev=False,
+    )
+    parser.add_argument("--source-dir", default=str(TRUSTED_DEFAULT_SOURCE_DIR))
+    parser.add_argument("--manifest", default=str(TRUSTED_DEFAULT_MANIFEST_PATH))
+    parser.add_argument("--expected-manifest-sha256", default=None)
+    parser.add_argument("--with-sudoers", action="store_true")
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    return parser.parse_args(list(argv) if argv is not None else None)
+
+
+def run_installer_entrypoint(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    installer_path: Path = TRUSTED_INSTALLER_PATH,
+    install_prefix: Path = TRUSTED_INSTALL_PREFIX,
+    sudoers_dir: Path = TRUSTED_SUDOERS_DIR,
+    expected_owner_uid: int = 0,
+    installer_stop_at: Optional[Path] = None,
+    manifest_stop_at: Optional[Path] = None,
+    prefix_stop_at: Optional[Path] = None,
+    sudoers_stop_at: Optional[Path] = None,
+    visudo_bin: Path = TRUSTED_VISUDO_BIN,
+    verify_visudo_binary: bool = True,
+    enforce_posix: Optional[bool] = None,
+    stat_fn: Callable[[str], os.stat_result] = os.lstat,
+    access_fn: Callable[[str, int], bool] = os.access,
+    geteuid_fn: Callable[[], int] = _default_geteuid,
+    modules_override: Optional[Mapping[str, Any]] = None,
+    after_read_hook: Optional[Callable[[str, bytes], None]] = None,
+) -> tuple[int, dict[str, Any]]:
+    """Run self-verification, stdlib-only check, manifest/source SHA-256 verification, and staged install."""
+    try:
+        args = parse_installer_args(argv)
+    except InstallerSecurityError as exc:
+        return 2, {"status": "error", "ok": False, "reason_code": exc.reason_code, "detail": exc.detail}
+
+    source_dir = Path(args.source_dir)
+    manifest_path = Path(args.manifest)
+    if not source_dir.is_absolute():
+        return 2, {
+            "status": "error",
+            "ok": False,
+            "reason_code": "SOURCE_PATH_INVALID",
+            "detail": f"--source-dir must be absolute: {source_dir}",
+        }
+
+    posix_checks = _is_posix() if enforce_posix is None else bool(enforce_posix)
+    if posix_checks and int(geteuid_fn()) != int(expected_owner_uid):
+        return 1, {
+            "status": "error",
+            "ok": False,
+            "reason_code": "ROOT_REQUIRED",
+            "detail": f"Installer must execute as UID {expected_owner_uid}, got UID {geteuid_fn()}.",
+        }
+
+    try:
+        verify_loaded_stdlib_only(
+            stdlib_owner_uid=0,
+            modules=modules_override,
+            allowed_main_path=installer_path,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+        )
+        verify_path_chain_root_only(
+            installer_path,
+            expect_dir=False,
+            require_executable=True,
+            expected_owner_uid=expected_owner_uid,
+            ancestor_stop_at=installer_stop_at,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+            error_prefix="INSTALLER",
+        )
+        if _is_relative_to(installer_path, source_dir) or _is_relative_to(
+            installer_path.resolve(), source_dir.resolve()
+        ):
+            raise InstallerSecurityError(
+                "INSTALLER_IN_WRITABLE_SOURCE",
+                f"Privileged installer MUST NOT execute from source directory {source_dir}: {installer_path}",
+            )
+
+        manifest_hashes, manifest_sha256 = load_and_verify_manifest(
+            manifest_path,
+            source_dir=source_dir,
+            expected_manifest_sha256=args.expected_manifest_sha256,
+            expected_owner_uid=expected_owner_uid,
+            manifest_stop_at=manifest_stop_at,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+        )
+
+        verified_blobs = read_and_verify_sources(
+            source_dir,
+            manifest_hashes,
+            include_sudoers=bool(args.with_sudoers),
+            after_read_hook=after_read_hook,
+        )
+
+        res = install_from_verified_blobs(
+            verified_blobs,
+            install_prefix=install_prefix,
+            sudoers_dir=sudoers_dir,
+            include_sudoers=bool(args.with_sudoers),
+            expected_owner_uid=expected_owner_uid,
+            prefix_stop_at=prefix_stop_at,
+            sudoers_stop_at=sudoers_stop_at,
+            visudo_bin=visudo_bin,
+            verify_visudo_binary=verify_visudo_binary,
+            enforce_posix=enforce_posix,
+            stat_fn=stat_fn,
+            access_fn=access_fn,
+            geteuid_fn=geteuid_fn,
+        )
+        res["manifest_sha256"] = manifest_sha256
+        return 0, res
+    except InstallerSecurityError as exc:
+        return 1, {"status": "error", "ok": False, "reason_code": exc.reason_code, "detail": exc.detail}
+    except Exception as exc:
+        return 1, {"status": "error", "ok": False, "reason_code": "INSTALLER_FAILED", "detail": str(exc)}
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    code, payload = run_installer_entrypoint(argv)
+    print(json.dumps(payload, sort_keys=True))
+    return code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

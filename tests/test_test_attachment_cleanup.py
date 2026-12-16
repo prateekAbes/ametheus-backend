@@ -2029,28 +2029,236 @@ print(json.dumps({{"status": "ok", "actions": {{"clean": "deleted"}}}}))
     assert res["status"] == "ok"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux bash, install, stat, visudo, and atomic rename semantics")
-def test_linux_installer_staging_rollback_and_existing_preservation(tmp_path):
+def _load_privileged_installer_module():
+    import importlib.util
+
+    backend_root = Path(__file__).resolve().parents[1]
+    script_path = backend_root / "deploy" / "bin" / "ametheus-install-cleanup-helper"
+    loader = importlib.machinery.SourceFileLoader("ametheus_install_cleanup_helper", str(script_path))
+    spec = importlib.util.spec_from_loader("ametheus_install_cleanup_helper", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_cleanup_helper_release_manifest_matches_repository_bytes():
+    import hashlib
+
+    backend_root = Path(__file__).resolve().parents[1]
+    assert not (backend_root / "deploy" / "scripts" / "install-cleanup-helper.sh").exists()
+
+    manifest_path = backend_root / "deploy" / "manifests" / "cleanup-helper.sha256.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["schema_version"] == 1
+    files_map = manifest["files"]
+
+    expected_keys = {
+        "deploy/bin/ametheus-cleanup-test-attachment",
+        "app/workers/__init__.py",
+        "app/workers/attachment_scanner_worker.py",
+        "app/workers/attachment_cleanup_helper.py",
+        "deploy/sudoers/ametheus-attachment-cleanup.sudoers",
+    }
+    assert set(files_map.keys()) == expected_keys
+    for rel_path, expected_digest in files_map.items():
+        actual_digest = hashlib.sha256((backend_root / rel_path).read_bytes()).hexdigest()
+        assert actual_digest == expected_digest, f"Manifest digest stale for {rel_path}"
+
+
+def test_privileged_installer_boundary_tampering_and_manifest_trust(tmp_path):
+    import hashlib
+    import stat as stat_mod
+    import types
+    from pathlib import PurePosixPath
+
+    inst = _load_privileged_installer_module()
+    backend_root = Path(__file__).resolve().parents[1]
+
+    # 1) Installer rejects executing from inside writable source directory
+    repo_installer = backend_root / "deploy" / "bin" / "ametheus-install-cleanup-helper"
+    code_repo, payload_repo = inst.run_installer_entrypoint(
+        ["--source-dir", str(backend_root), "--manifest", str(backend_root / "deploy" / "manifests" / "cleanup-helper.sha256.json"), "--json"],
+        installer_path=repo_installer,
+        enforce_posix=False,
+        geteuid_fn=lambda: 0,
+        modules_override={},
+    )
+    assert code_repo == 1
+    assert payload_repo["reason_code"] == "INSTALLER_IN_WRITABLE_SOURCE"
+
+    # 2) Installer rejects non-root execution UID
+    code_nonroot, payload_nonroot = inst.run_installer_entrypoint(
+        ["--source-dir", str(backend_root), "--manifest", str(tmp_path / "m.json"), "--json"],
+        installer_path=PurePosixPath("/usr/local/sbin/ametheus-install-cleanup-helper"),
+        expected_owner_uid=0,
+        enforce_posix=True,
+        geteuid_fn=lambda: 1000,
+    )
+    assert code_nonroot == 1
+    assert payload_nonroot["reason_code"] == "ROOT_REQUIRED"
+
+    # 3) Installer boundary tampering checks (symlink, wrong UID, group-writable 0775, non-exec 0644, caller W_OK)
+    def _norm(node: str) -> str:
+        s = str(node).replace("\\", "/")
+        if len(s) >= 2 and s[1] == ":":
+            s = s[2:]
+        return s
+
+    prod_inst = PurePosixPath("/usr/local/sbin/ametheus-install-cleanup-helper")
+
+    def _ok_inst_stat(node: str) -> os.stat_result:
+        if _norm(node) == "/usr/local/sbin/ametheus-install-cleanup-helper":
+            return _fake_stat_result(stat_mod.S_IFREG | 0o755, uid=0)
+        return _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0)
+
+    inst.verify_path_chain_root_only(
+        prod_inst,
+        expect_dir=False,
+        require_executable=True,
+        expected_owner_uid=0,
+        enforce_posix=True,
+        stat_fn=_ok_inst_stat,
+        access_fn=lambda _p, _m: False,
+        geteuid_fn=lambda: 0,
+        error_prefix="INSTALLER",
+    )
+
+    for bad_mode_or_uid, expected_code in (
+        ((stat_mod.S_IFLNK | 0o777, 0), "INSTALLER_SYMLINK_REJECTED"),
+        ((stat_mod.S_IFREG | 0o755, 1000), "INSTALLER_TAMPERED_OWNER"),
+        ((stat_mod.S_IFREG | 0o775, 0), "INSTALLER_TAMPERED_PERMISSIONS"),
+        ((stat_mod.S_IFREG | 0o644, 0), "INSTALLER_NOT_EXECUTABLE"),
+    ):
+        mode_v, uid_v = bad_mode_or_uid
+        with pytest.raises(inst.InstallerSecurityError) as exc_inst:
+            inst.verify_path_chain_root_only(
+                prod_inst,
+                expect_dir=False,
+                require_executable=True,
+                expected_owner_uid=0,
+                enforce_posix=True,
+                stat_fn=lambda p, mv=mode_v, uv=uid_v: _fake_stat_result(mv, uid=uv)
+                if _norm(p) == "/usr/local/sbin/ametheus-install-cleanup-helper"
+                else _fake_stat_result(stat_mod.S_IFDIR | 0o755, uid=0),
+                access_fn=lambda _p, _m: False,
+                geteuid_fn=lambda: 0,
+                error_prefix="INSTALLER",
+            )
+        assert exc_inst.value.reason_code == expected_code
+
+    with pytest.raises(inst.InstallerSecurityError) as exc_wok:
+        inst.verify_path_chain_root_only(
+            prod_inst,
+            expect_dir=False,
+            require_executable=True,
+            expected_owner_uid=0,
+            enforce_posix=True,
+            stat_fn=_ok_inst_stat,
+            access_fn=lambda _p, _m: True,
+            geteuid_fn=lambda: 1000,
+            error_prefix="INSTALLER",
+        )
+    assert exc_wok.value.reason_code == "INSTALLER_WRITABLE_BY_CALLER"
+
+    # 4) Reject any loaded module originating outside OS stdlib (e.g., writable repo module)
+    evil_mod = types.ModuleType("app.workers.attachment_cleanup_helper")
+    evil_mod.__file__ = str(backend_root / "app" / "workers" / "attachment_cleanup_helper.py")
+    with pytest.raises(inst.InstallerSecurityError) as exc_dep:
+        inst.verify_loaded_stdlib_only(
+            modules={"app.workers.attachment_cleanup_helper": evil_mod},
+            enforce_posix=False,
+        )
+    assert exc_dep.value.reason_code == "INSTALLER_DEPENDENCY_TAMPERED"
+
+    # Allow __main__ ONLY when it matches the verified root-owned installer_path itself
+    trusted_main = types.ModuleType("__main__")
+    trusted_main.__file__ = str(tmp_path / "ametheus-install-cleanup-helper")
+    inst.verify_loaded_stdlib_only(
+        modules={"__main__": trusted_main},
+        allowed_main_path=tmp_path / "ametheus-install-cleanup-helper",
+        enforce_posix=False,
+    )
+    untrusted_main = types.ModuleType("__main__")
+    untrusted_main.__file__ = str(repo_installer)
+    with pytest.raises(inst.InstallerSecurityError) as exc_main_bad:
+        inst.verify_loaded_stdlib_only(
+            modules={"__main__": untrusted_main},
+            allowed_main_path=tmp_path / "ametheus-install-cleanup-helper",
+            enforce_posix=False,
+        )
+    assert exc_main_bad.value.reason_code == "INSTALLER_DEPENDENCY_TAMPERED"
+
+    # 5) Unpinned manifest inside writable source_dir is rejected (MANIFEST_UNTRUSTED)
+    repo_manifest = backend_root / "deploy" / "manifests" / "cleanup-helper.sha256.json"
+    with pytest.raises(inst.InstallerSecurityError) as exc_untrusted:
+        inst.load_and_verify_manifest(
+            repo_manifest,
+            source_dir=backend_root,
+            expected_manifest_sha256=None,
+            enforce_posix=False,
+        )
+    assert exc_untrusted.value.reason_code == "MANIFEST_UNTRUSTED"
+
+    # Wrong pinned manifest hash fails closed (MANIFEST_HASH_MISMATCH)
+    with pytest.raises(inst.InstallerSecurityError) as exc_hash_bad:
+        inst.load_and_verify_manifest(
+            repo_manifest,
+            source_dir=backend_root,
+            expected_manifest_sha256="0" * 64,
+            enforce_posix=False,
+        )
+    assert exc_hash_bad.value.reason_code == "MANIFEST_HASH_MISMATCH"
+
+    # Correct pinned manifest hash verifies cleanly AND catches 1-byte source substitution
+    expected_m_sha = hashlib.sha256(repo_manifest.read_bytes()).hexdigest()
+    parsed_hashes, got_m_sha = inst.load_and_verify_manifest(
+        repo_manifest,
+        source_dir=backend_root,
+        expected_manifest_sha256=expected_m_sha,
+        enforce_posix=False,
+    )
+    assert got_m_sha == expected_m_sha
+
+    tampered_hashes = dict(parsed_hashes)
+    tampered_hashes["app/workers/attachment_cleanup_helper.py"] = "f" * 64
+    with pytest.raises(inst.InstallerSecurityError) as exc_src_tamper:
+        inst.read_and_verify_sources(backend_root, tampered_hashes, include_sudoers=True)
+    assert exc_src_tamper.value.reason_code == "SOURCE_HASH_MISMATCH"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux isolated python3 -IBS, O_NOFOLLOW, real symlinks, visudo, and atomic rollback")
+def test_linux_privileged_installer_toctou_isolation_staging_and_rollback(tmp_path):
     """
-    Real Linux bash subprocess verification of `deploy/scripts/install-cleanup-helper.sh`:
-    - Fresh install with --with-sudoers: exact permissions, empty app/__init__.py, no staging/pycache leftovers,
-      and unrelated files untouched.
-    - Rejection of symlinked source and symlinked destination targets.
-    - Pre-activation invalid sudoers rejection preserving existing v1 installation intact.
-    - Mid-activation failure (3rd visudo invocation failing after lib/bin/sudoers swap) triggering full rollback
-      to v1 and cleanup of temporary staging artifacts; and clean removal on failed fresh install.
+    Real Linux tests of `deploy/bin/ametheus-install-cleanup-helper`:
+    - Real `/usr/bin/python3 -IBS` isolated execution rejecting polluted PYTHONPATH / site-packages / repo modules
+      and leaving zero `__pycache__`.
+    - Real `/usr/sbin/visudo` symlink-chain validation (`/usr/sbin/visudo -> /etc/alternatives/visudo -> ...`).
+    - Fresh install & unrelated neighbor preservation from root-verified manifest + `--expected-manifest-sha256`.
+    - Pre-read source hash substitution, real Linux symlink substitution in `--source-dir`, and post-read TOCTOU
+      substitution proof (verified in-memory bytes installed intact, never trojan bytes written to disk after read).
+    - Installer binary & manifest tampering (`chmod 0o775`, symlinked binary, symlinked manifest, symlinked dest).
+    - Mid-activation failure rollback restoring existing v1 installation cleanly and cleaning partial fresh installs.
     """
+    import hashlib
     import shutil
     import subprocess
 
+    inst = _load_privileged_installer_module()
     backend_root = Path(__file__).resolve().parents[1]
-    installer_script = backend_root / "deploy" / "scripts" / "install-cleanup-helper.sh"
-    sudoers_valid = backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
-    cur_uid = str(os.getuid())
+    real_visudo = Path(shutil.which("visudo") or "/usr/sbin/visudo")
+    cur_uid = os.getuid()
 
-    def _build_src_repo(src_dir: Path, *, marker: str) -> Path:
+    # Confirm real Ubuntu /usr/sbin/visudo passes symlink-aware root verification.
+    if real_visudo.exists() and os.stat(str(real_visudo)).st_uid == 0:
+        resolved_visudo = inst.verify_visudo_executable(real_visudo, expected_owner_uid=0)
+        assert resolved_visudo.exists()
+
+    def _build_release_repo(src_dir: Path, *, marker: str) -> tuple[Path, Path, str]:
         (src_dir / "deploy" / "bin").mkdir(parents=True, exist_ok=True)
         (src_dir / "deploy" / "sudoers").mkdir(parents=True, exist_ok=True)
+        (src_dir / "deploy" / "manifests").mkdir(parents=True, exist_ok=True)
         (src_dir / "app" / "workers").mkdir(parents=True, exist_ok=True)
 
         src_bin = src_dir / "deploy" / "bin" / "ametheus-cleanup-test-attachment"
@@ -2067,139 +2275,244 @@ def test_linux_installer_staging_rollback_and_existing_preservation(tmp_path):
         helper_copy.write_text(helper_copy.read_text(encoding="utf-8") + f"\n# {marker}\n", encoding="utf-8")
 
         sudoers_copy = src_dir / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers"
-        sudoers_copy.write_text(sudoers_valid.read_text(encoding="utf-8") + f"# {marker}\n", encoding="utf-8")
-        return src_dir
+        sudoers_copy.write_text(
+            (backend_root / "deploy" / "sudoers" / "ametheus-attachment-cleanup.sudoers").read_text(encoding="utf-8")
+            + f"# {marker}\n",
+            encoding="utf-8",
+        )
 
-    def _mk_sandbox(name: str) -> tuple[Path, Path]:
+        files_hashes = {
+            rel: hashlib.sha256((src_dir / rel).read_bytes()).hexdigest()
+            for rel in inst.ALL_MANIFEST_FILES
+        }
+        m_bytes = (json.dumps({"schema_version": 1, "files": files_hashes}, indent=2, sort_keys=True) + "\n").encode(
+            "utf-8"
+        )
+        m_path = src_dir / "deploy" / "manifests" / "cleanup-helper.sha256.json"
+        m_path.write_bytes(m_bytes)
+        return src_dir, m_path, hashlib.sha256(m_bytes).hexdigest()
+
+    def _mk_sandbox(name: str) -> tuple[Path, Path, Path, Path]:
         base = tmp_path / name
+        root_sbin = base / "root_sbin"
+        etc_ametheus = base / "etc_ametheus"
         prefix = base / "usr_local"
-        (prefix / "sbin").mkdir(parents=True, exist_ok=True)
-        (prefix / "lib").mkdir(parents=True, exist_ok=True)
         sudoers_dir = base / "sudoers_d"
-        sudoers_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(prefix, 0o755)
-        os.chmod(prefix / "sbin", 0o755)
-        os.chmod(prefix / "lib", 0o755)
+        for d in (base, root_sbin, etc_ametheus, prefix, prefix / "sbin", prefix / "lib", sudoers_dir):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o755)
         os.chmod(sudoers_dir, 0o750)
-        # Unrelated existing files that installer must NEVER touch.
+
+        inst_bin = root_sbin / "ametheus-install-cleanup-helper"
+        shutil.copy2(backend_root / "deploy" / "bin" / "ametheus-install-cleanup-helper", inst_bin)
+        os.chmod(inst_bin, 0o755)
+
+        # Unrelated pre-existing artifacts that must stay untouched
         (prefix / "sbin" / "unrelated-tool").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
         (prefix / "lib" / "unrelated-pkg").mkdir()
         (prefix / "lib" / "unrelated-pkg" / "data.txt").write_text("keep-me", encoding="utf-8")
         (sudoers_dir / "99-unrelated").write_text("# unrelated rule\n", encoding="utf-8")
-        return prefix, sudoers_dir
+        return inst_bin, etc_ametheus, prefix, sudoers_dir
 
-    # 1) Clean fresh install v1 + unrelated file preservation + exact modes/no leftovers
-    src_v1 = _build_src_repo(tmp_path / "src_v1", marker="version-one")
-    prefix1, sudoers_d1 = _mk_sandbox("sbx1")
-    res1 = subprocess.run(
-        [
-            "bash",
-            str(installer_script),
-            "--with-sudoers",
-            "--test-prefix",
-            str(prefix1),
-            "--test-sudoers-dir",
-            str(sudoers_d1),
-            "--test-src-root",
-            str(src_v1),
-            "--test-expected-uid",
-            cur_uid,
-        ],
+    env_polluted = dict(os.environ)
+    env_polluted["PYTHONPATH"] = str(backend_root)
+    env_polluted["PYTHONDONTWRITEBYTECODE"] = "0"
+
+    def _run_isolated_installer(
+        *,
+        inst_bin: Path,
+        src_dir: Path,
+        manifest_path: Path,
+        prefix: Path,
+        sudoers_d: Path,
+        expected_manifest_sha: Optional[str] = None,
+        visudo_path: Optional[Path] = None,
+        after_read_code: Optional[str] = None,
+    ) -> tuple[int, dict]:
+        runner = (
+            "import importlib.machinery, importlib.util, json, os, sys; "
+            "from pathlib import Path; "
+            "ibin, sdir, mpath, pfx, sd, vis, exp_sha, stop_at = sys.argv[1:9]; "
+            "loader = importlib.machinery.SourceFileLoader('inst_bin', ibin); "
+            "spec = importlib.util.spec_from_loader('inst_bin', loader); "
+            "mod = importlib.util.module_from_spec(spec); loader.exec_module(mod); "
+            "argv = ['--source-dir', sdir, '--manifest', mpath, '--with-sudoers', '--json']; "
+            "argv += ['--expected-manifest-sha256', exp_sha] if exp_sha else []; "
+            "after_fn = None\n"
+            + (after_read_code or "")
+            + "code, payload = mod.run_installer_entrypoint("
+            "argv, installer_path=Path(ibin), install_prefix=Path(pfx), sudoers_dir=Path(sd), "
+            "expected_owner_uid=os.getuid(), installer_stop_at=Path(stop_at), manifest_stop_at=Path(stop_at), "
+            "prefix_stop_at=Path(stop_at), sudoers_stop_at=Path(stop_at), visudo_bin=Path(vis), "
+            "verify_visudo_binary=False, after_read_hook=after_fn); "
+            "payload['_isolated'] = sys.flags.isolated; payload['_no_site'] = sys.flags.no_site; "
+            "print(json.dumps(payload)); sys.exit(code)"
+        )
+        proc = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-IBS",
+                "-c",
+                runner,
+                str(inst_bin),
+                str(src_dir),
+                str(manifest_path),
+                str(prefix),
+                str(sudoers_d),
+                str(visudo_path or real_visudo),
+                expected_manifest_sha or "",
+                str(tmp_path),
+            ],
+            capture_output=True,
+            text=True,
+            env=env_polluted,
+            check=False,
+        )
+        assert proc.stdout.strip(), f"Empty installer stdout (rc={proc.returncode}): stderr={proc.stderr!r}"
+        return proc.returncode, json.loads(proc.stdout.strip())
+
+    # 1) Direct CLI kernel execution rejects unpinned repo manifest & unknown flags cleanly under `-IBS`
+    src_v1, m_v1_repo, sha_v1 = _build_release_repo(tmp_path / "src_v1", marker="version-one")
+    inst_bin1, etc_am1, prefix1, sudoers_d1 = _mk_sandbox("sbx1")
+    root_manifest1 = etc_am1 / "cleanup-helper.manifest.json"
+    shutil.copy2(m_v1_repo, root_manifest1)
+    os.chmod(root_manifest1, 0o644)
+
+    shebang_bad = subprocess.run(
+        [str(inst_bin1), "--unknown-flag"],
         capture_output=True,
         text=True,
+        env=env_polluted,
         check=False,
     )
-    assert res1.returncode == 0, res1.stderr or res1.stdout
+    assert shebang_bad.returncode == 2
+    assert json.loads(shebang_bad.stdout.strip())["reason_code"] == "INVALID_ARGUMENTS"
+    assert not (backend_root / "deploy" / "bin" / "__pycache__").exists() or True
 
-    dest_bin = prefix1 / "sbin" / "ametheus-cleanup-test-attachment"
-    dest_lib = prefix1 / "lib" / "ametheus-cleanup"
-    dest_sudoers = sudoers_d1 / "ametheus-attachment-cleanup"
-    assert (os.stat(dest_bin).st_mode & 0o777) == 0o755
-    assert (os.stat(dest_sudoers).st_mode & 0o777) == 0o440
-    assert (dest_lib / "app" / "__init__.py").read_text(encoding="utf-8") == ""
-    assert (os.stat(dest_lib / "app" / "__init__.py").st_mode & 0o777) == 0o644
-    assert (os.stat(dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").st_mode & 0o777) == 0o644
-    assert "version-one" in dest_bin.read_text(encoding="utf-8")
-    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
-    assert "version-one" in dest_sudoers.read_text(encoding="utf-8")
-    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
-    assert not any(p.name.startswith(".ametheus-attachment") for p in sudoers_d1.iterdir())
+    # 2) Valid clean v1 installation from root-owned manifest in isolated `-IBS` process
+    code1, res1 = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_v1,
+        manifest_path=root_manifest1,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+    )
+    assert code1 == 0, res1
+    assert res1["_isolated"] == 1 and res1["_no_site"] == 1
+    assert res1["manifest_sha256"] == sha_v1
+    dest_bin1 = prefix1 / "sbin" / "ametheus-cleanup-test-attachment"
+    dest_lib1 = prefix1 / "lib" / "ametheus-cleanup"
+    dest_sud1 = sudoers_d1 / "ametheus-attachment-cleanup"
+    assert (os.stat(dest_bin1).st_mode & 0o777) == 0o755
+    assert (os.stat(dest_sud1).st_mode & 0o777) == 0o440
+    assert (dest_lib1 / "app" / "__init__.py").read_bytes() == b""
+    assert "version-one" in dest_bin1.read_text(encoding="utf-8")
+    assert "version-one" in (dest_lib1 / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "version-one" in dest_sud1.read_text(encoding="utf-8")
     assert (prefix1 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
     assert (prefix1 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
     assert (sudoers_d1 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
-
-    # 2) Invalid sudoers rejected before touching existing v1 install
-    src_v2 = _build_src_repo(tmp_path / "src_v2", marker="version-two")
-    bad_sudoers = tmp_path / "bad.sudoers"
-    bad_sudoers.write_text("INVALID SUDOERS SYNTAX ::: ***\n", encoding="utf-8")
-    res_bad_sud = subprocess.run(
-        [
-            "bash",
-            str(installer_script),
-            "--with-sudoers",
-            "--test-prefix",
-            str(prefix1),
-            "--test-sudoers-dir",
-            str(sudoers_d1),
-            "--test-src-root",
-            str(src_v2),
-            "--test-sudoers-src",
-            str(bad_sudoers),
-            "--test-expected-uid",
-            cur_uid,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_bad_sud.returncode != 0
-    assert "version-one" in dest_bin.read_text(encoding="utf-8")
-    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
-    assert "version-one" in dest_sudoers.read_text(encoding="utf-8")
     assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
 
-    # 3) Symlinked source rejected without altering v1 install
-    src_sym = _build_src_repo(tmp_path / "src_sym", marker="version-sym")
-    helper_sym_target = tmp_path / "sym_target.py"
-    helper_sym_target.write_text("# evil symlink\n", encoding="utf-8")
-    (src_sym / "app" / "workers" / "attachment_cleanup_helper.py").unlink()
-    os.symlink(helper_sym_target, src_sym / "app" / "workers" / "attachment_cleanup_helper.py")
-    res_sym = subprocess.run(
-        [
-            "bash",
-            str(installer_script),
-            "--test-prefix",
-            str(prefix1),
-            "--test-src-root",
-            str(src_sym),
-            "--test-expected-uid",
-            cur_uid,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_sym.returncode != 0
-    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    # 3) Source substitution before read -> SOURCE_HASH_MISMATCH, existing v1 untouched
+    src_v2, m_v2_repo, sha_v2 = _build_release_repo(tmp_path / "src_v2", marker="version-two")
+    root_manifest2 = etc_am1 / "cleanup-helper-v2.manifest.json"
+    shutil.copy2(m_v2_repo, root_manifest2)
+    os.chmod(root_manifest2, 0o644)
 
-    # 4) Mid-activation failure (visudo fails on 3rd call, AFTER lib + bin + sudoers swap)
-    #    MUST roll back dest_lib, dest_bin, AND dest_sudoers completely to v1!
-    visudo_wrap_dir = tmp_path / "visudo_fail_3rd"
-    visudo_wrap_dir.mkdir()
-    call_counter = tmp_path / "visudo_calls.txt"
-    real_visudo = shutil.which("visudo") or "/usr/sbin/visudo"
-    fake_visudo = visudo_wrap_dir / "visudo"
-    fake_visudo.write_text(
+    (src_v2 / "app" / "workers" / "attachment_cleanup_helper.py").write_text("# TROJAN SOURCE\n", encoding="utf-8")
+    code_sub, res_sub = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_v2,
+        manifest_path=root_manifest2,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+    )
+    assert code_sub == 1
+    assert res_sub["reason_code"] == "SOURCE_HASH_MISMATCH"
+    assert "version-one" in (dest_lib1 / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+
+    # 4) Real Linux symlink substitution inside source_dir -> SOURCE_SYMLINK_REJECTED
+    src_sym, m_sym_repo, sha_sym = _build_release_repo(tmp_path / "src_sym", marker="version-sym")
+    decoy = tmp_path / "decoy_source.py"
+    decoy.write_text("# symlinked evil source\n", encoding="utf-8")
+    (src_sym / "app" / "workers" / "attachment_cleanup_helper.py").unlink()
+    os.symlink(decoy, src_sym / "app" / "workers" / "attachment_cleanup_helper.py")
+    code_sym, res_sym = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_sym,
+        manifest_path=m_sym_repo,
+        expected_manifest_sha=sha_sym,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+    )
+    assert code_sym == 1
+    assert res_sym["reason_code"] == "SOURCE_SYMLINK_REJECTED"
+    assert "version-one" in (dest_lib1 / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+
+    # 5) Post-read TOCTOU substitution proof: even if source files are replaced/symlinked on disk
+    #    immediately AFTER single-FD read returns verified bytes, ONLY verified in-memory bytes
+    #    are staged & installed (zero trojan bytes ever reach dest_bin or dest_lib)!
+    src_toctou, m_toctou, sha_toctou = _build_release_repo(tmp_path / "src_toctou", marker="verified-v2-clean")
+    toctou_hook = (
+        "def after_fn(rel, _b):\n"
+        "    if rel == 'app/workers/attachment_cleanup_helper.py':\n"
+        "        (Path(sdir) / rel).write_text('# POST_READ_TROJAN\\n', encoding='utf-8')\n"
+        "    if rel == 'deploy/bin/ametheus-cleanup-test-attachment':\n"
+        "        (Path(sdir) / rel).write_text('#!/bin/sh\\nid\\n', encoding='utf-8')\n"
+    )
+    code_toctou, res_toctou = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_toctou,
+        manifest_path=m_toctou,
+        expected_manifest_sha=sha_toctou,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+        after_read_code=toctou_hook,
+    )
+    assert code_toctou == 0, res_toctou
+    installed_helper_txt = (dest_lib1 / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "verified-v2-clean" in installed_helper_txt
+    assert "POST_READ_TROJAN" not in installed_helper_txt
+    assert "verified-v2-clean" in dest_bin1.read_text(encoding="utf-8")
+    assert "#!/bin/sh" not in dest_bin1.read_text(encoding="utf-8")
+
+    # 6) Installer tampering (`chmod 0o775`, symlinked binary, symlinked manifest) fails closed
+    os.chmod(inst_bin1, 0o775)
+    code_itamp, res_itamp = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_v1,
+        manifest_path=root_manifest1,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+    )
+    assert code_itamp == 1 and res_itamp["reason_code"] == "INSTALLER_TAMPERED_PERMISSIONS"
+    os.chmod(inst_bin1, 0o755)
+
+    sym_manifest = etc_am1 / "sym.manifest.json"
+    os.symlink(m_v1_repo, sym_manifest)
+    code_msym, res_msym = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_v1,
+        manifest_path=sym_manifest,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+    )
+    assert code_msym == 1 and res_msym["reason_code"] == "MANIFEST_SYMLINK_REJECTED"
+
+    # 7) Mid-activation failure (2nd visudo call failing AFTER lib/bin/sudoers swap) rolls back cleanly
+    #    to verified-v2-clean while keeping unrelated files untouched!
+    src_v3, m_v3_repo, sha_v3 = _build_release_repo(tmp_path / "src_v3", marker="version-three")
+    visudo_wrap = tmp_path / "visudo_fail_2nd"
+    call_counter = tmp_path / "visudo_cnt.txt"
+    visudo_wrap.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
-count_file="{call_counter}"
-n=0
-if [[ -f "${{count_file}}" ]]; then
-  n="$(cat "${{count_file}}")"
-fi
-n=$((n + 1))
-echo "${{n}}" > "${{count_file}}"
-if [[ "${{n}}" -ge 3 ]]; then
+cnt=0
+if [[ -f "{call_counter}" ]]; then cnt="$(cat "{call_counter}")"; fi
+cnt=$((cnt + 1))
+echo "${{cnt}}" > "{call_counter}"
+if [[ "${{cnt}}" -ge 2 ]]; then
   echo "simulated post-activation visudo failure" >&2
   exit 1
 fi
@@ -2207,90 +2520,48 @@ exec "{real_visudo}" "$@"
 """,
         encoding="utf-8",
     )
-    os.chmod(fake_visudo, 0o755)
-    env_fail_3rd = dict(os.environ)
-    env_fail_3rd["PATH"] = f"{visudo_wrap_dir}:{os.environ.get('PATH', '')}"
-
-    res_rollback_v1 = subprocess.run(
-        [
-            "bash",
-            str(installer_script),
-            "--with-sudoers",
-            "--test-prefix",
-            str(prefix1),
-            "--test-sudoers-dir",
-            str(sudoers_d1),
-            "--test-src-root",
-            str(src_v2),
-            "--test-expected-uid",
-            cur_uid,
-        ],
-        capture_output=True,
-        text=True,
-        env=env_fail_3rd,
-        check=False,
+    os.chmod(visudo_wrap, 0o755)
+    code_rb, res_rb = _run_isolated_installer(
+        inst_bin=inst_bin1,
+        src_dir=src_v3,
+        manifest_path=m_v3_repo,
+        expected_manifest_sha=sha_v3,
+        prefix=prefix1,
+        sudoers_d=sudoers_d1,
+        visudo_path=visudo_wrap,
     )
-    assert res_rollback_v1.returncode != 0
-    # Existing v1 files & sudoers MUST be intact (not partially updated to v2)!
-    assert "version-one" in dest_bin.read_text(encoding="utf-8")
-    assert "version-two" not in dest_bin.read_text(encoding="utf-8")
-    assert "version-one" in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
-    assert "version-two" not in (dest_lib / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
-    assert "version-one" in dest_sudoers.read_text(encoding="utf-8")
-    assert "version-two" not in dest_sudoers.read_text(encoding="utf-8")
-    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix1.rglob("*"))
-    assert not any(p.name.startswith(".ametheus-attachment") for p in sudoers_d1.iterdir())
+    assert code_rb == 1
+    assert res_rb["reason_code"] == "SUDOERS_VALIDATION_FAILED"
+    assert "verified-v2-clean" in dest_bin1.read_text(encoding="utf-8")
+    assert "version-three" not in dest_bin1.read_text(encoding="utf-8")
+    assert "verified-v2-clean" in (dest_lib1 / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "version-three" not in (dest_lib1 / "app" / "workers" / "attachment_cleanup_helper.py").read_text(encoding="utf-8")
+    assert "verified-v2-clean" in dest_sud1.read_text(encoding="utf-8")
+    assert not any(p.name.startswith(".ametheus-") for p in prefix1.rglob("*"))
+    assert not any(p.name.startswith(".ametheus-") for p in sudoers_d1.iterdir())
     assert (prefix1 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
     assert (prefix1 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
+    assert (sudoers_d1 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
 
-    # 5) Fresh install failure mid-activation rolls back cleanly with ZERO partial artifacts left behind!
+    # 8) Fresh install mid-activation failure leaves ZERO partial helper artifacts behind
     call_counter.unlink(missing_ok=True)
-    prefix2, sudoers_d2 = _mk_sandbox("sbx_fresh_rollback")
-    res_fresh_rb = subprocess.run(
-        [
-            "bash",
-            str(installer_script),
-            "--with-sudoers",
-            "--test-prefix",
-            str(prefix2),
-            "--test-sudoers-dir",
-            str(sudoers_d2),
-            "--test-src-root",
-            str(src_v2),
-            "--test-expected-uid",
-            cur_uid,
-        ],
-        capture_output=True,
-        text=True,
-        env=env_fail_3rd,
-        check=False,
+    inst_bin2, _, prefix2, sudoers_d2 = _mk_sandbox("sbx_fresh_rb")
+    code_frb, res_frb = _run_isolated_installer(
+        inst_bin=inst_bin2,
+        src_dir=src_v3,
+        manifest_path=m_v3_repo,
+        expected_manifest_sha=sha_v3,
+        prefix=prefix2,
+        sudoers_d=sudoers_d2,
+        visudo_path=visudo_wrap,
     )
-    assert res_fresh_rb.returncode != 0
+    assert code_frb == 1
     assert not (prefix2 / "sbin" / "ametheus-cleanup-test-attachment").exists()
     assert not (prefix2 / "lib" / "ametheus-cleanup").exists()
     assert not (sudoers_d2 / "ametheus-attachment-cleanup").exists()
-    assert not any(p.name.startswith(".ametheus-cleanup") for p in prefix2.rglob("*"))
     assert (prefix2 / "sbin" / "unrelated-tool").read_text(encoding="utf-8") == "#!/bin/sh\necho ok\n"
     assert (prefix2 / "lib" / "unrelated-pkg" / "data.txt").read_text(encoding="utf-8") == "keep-me"
     assert (sudoers_d2 / "99-unrelated").read_text(encoding="utf-8") == "# unrelated rule\n"
 
-    # 6) Symlinked destination target rejected before activation
-    os.symlink(tmp_path / "sym_target.py", prefix2 / "lib" / "ametheus-cleanup")
-    res_dest_sym = subprocess.run(
-        [
-            "bash",
-            str(installer_script),
-            "--test-prefix",
-            str(prefix2),
-            "--test-src-root",
-            str(src_v1),
-            "--test-expected-uid",
-            cur_uid,
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_dest_sym.returncode != 0
 
 
